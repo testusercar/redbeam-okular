@@ -2,32 +2,47 @@ name: Windows package
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
+    inputs:
+      architecture:
+        description: Package architecture to check
+        required: true
+        default: x64
+        type: choice
+        options:
+          - x64
+          - arm64
+      craft-root:
+        description: Existing KDE Craft root on the runner
+        required: true
+        default: C:\CraftRootX64
+        type: string
 
 jobs:
-  package:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: windows-latest
-            craft-root: C:\CraftRootX64
-          - arch: arm64
-            runner: windows-11-arm
-            craft-root: C:\CraftRootArm64
-    runs-on: ${{ matrix.runner }}
+  package-existing-craft-root:
+    runs-on: ${{ inputs.architecture == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Package existing Craft qmerge image
+      - name: Check Craft root
+        id: craft
         shell: pwsh
         run: |
-          Write-Host "This workflow expects a prepared KDE Craft root for ${{ matrix.arch }}."
-          Write-Host "Bootstrapping full KDE Craft/Okular in hosted CI can be slow; self-hosted or cached runners are recommended."
-          .\packaging\windows\package-portable.ps1 -Architecture ${{ matrix.arch }} -CraftRoot '${{ matrix.craft-root }}' -OutDir artifacts -Version $env:GITHUB_REF_NAME
+          $okular = Join-Path '${{ inputs.craft-root }}' 'bin\okular.exe'
+          if (Test-Path $okular) {
+            "available=true" >> $env:GITHUB_OUTPUT
+            Write-Host "Found qmerged Okular runtime at $okular"
+          } else {
+            "available=false" >> $env:GITHUB_OUTPUT
+            Write-Host "No prepared KDE Craft runtime found at $okular."
+            Write-Host "This workflow is intentionally manual-only. GitHub-hosted runners do not include the large Craft roots used for release builds."
+            Write-Host "Use local/self-hosted runners for release packaging, or upload locally built ZIPs to a GitHub Release."
+          }
+      - name: Package existing Craft qmerge image
+        if: steps.craft.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          .\packaging\windows\package-portable.ps1 -Architecture ${{ inputs.architecture }} -CraftRoot '${{ inputs.craft-root }}' -OutDir artifacts -Version $env:GITHUB_REF_NAME
       - uses: actions/upload-artifact@v4
+        if: steps.craft.outputs.available == 'true'
         with:
-          name: redbeam-okular-windows-${{ matrix.arch }}
+          name: redbeam-okular-windows-${{ inputs.architecture }}
           path: artifacts\*
