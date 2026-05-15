@@ -1,0 +1,33 @@
+name: Windows package
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            craft-root: C:\CraftRootX64
+          - arch: arm64
+            runner: windows-11-arm
+            craft-root: C:\CraftRootArm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package existing Craft qmerge image
+        shell: pwsh
+        run: |
+          Write-Host "This workflow expects a prepared KDE Craft root for ${{ matrix.arch }}."
+          Write-Host "Bootstrapping full KDE Craft/Okular in hosted CI can be slow; self-hosted or cached runners are recommended."
+          .\packaging\windows\package-portable.ps1 -Architecture ${{ matrix.arch }} -CraftRoot '${{ matrix.craft-root }}' -OutDir artifacts -Version $env:GITHUB_REF_NAME
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redbeam-okular-windows-${{ matrix.arch }}
+          path: artifacts\*

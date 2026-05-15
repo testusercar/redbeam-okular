@@ -1,0 +1,32 @@
+CMakeLists.txt.user*
+*.kdev4
+*.swp
+/build*/
+.cmake/
+
+# LSP & IDE
+/.clang-format
+/compile_commands.json
+.clangd
+.cache
+.idea
+.qtcreator
+/cmake-build*
+
+# Flatpak
+.flatpak-builder
+build-dir
+.DS_Store
+
+# Packaging/release outputs
+/artifacts/
+/packaging/windows/out/
+/packaging/windows/_staging/
+*.zip
+*.zip.sha256
+
+# Redbeam release/package outputs
+artifacts/
+*.sha256
+Redbeam-Okular-*-portable/
+Redbeam-Okular-*-portable.zip

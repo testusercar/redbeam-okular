@@ -1,0 +1,74 @@
+<!DOCTYPE okularQuickAnnotatingTools>
+<!--
+Refer to tools.xml for the documentation of the attribues not documented here.
+
+Tool
+  [id]              {int = unique id identifying the quick tool}
+-->
+<quickAnnotatingTools>
+    <tool id="1" type="highlight" name="Yellow Highlighter" default="true">
+        <engine type="TextSelector" color="#ffff00">
+            <annotation type="Highlight" color="#ffffff00"/>
+        </engine>
+    </tool>
+    <tool id="2" type="highlight" name="Green Highlighter" default="true">
+        <engine type="TextSelector" color="#00ff00">
+            <annotation type="Highlight" color="#ff00ff00"/>
+        </engine>
+    </tool>
+    <tool id="3" type="underline">
+        <engine type="TextSelector" color="#ff0000">
+            <annotation type="Underline" color="#ffff0000"/>
+        </engine>
+    </tool>
+    <tool id="4" type="typewriter" name="Insert Text" default="true">
+        <engine type="PickPoint" block="true">
+            <annotation type="Typewriter" color="#00ffffff" textColor="#000000" width="0"/>
+        </engine>
+    </tool>
+    <tool id="5" type="note-inline">
+        <engine type="PickPoint" color="#ffff00" hoverIcon="tool-note-inline" block="true">
+            <annotation type="FreeText" color="#ffffff00" textColor="#ff000000"/>
+        </engine>
+    </tool>
+    <tool id="6" type="note-linked">
+        <engine type="PickPoint" color="#ffff00" hoverIcon="tool-note">
+            <annotation type="Text" color="#ffffff00" icon="Note" />
+        </engine>
+    </tool>
+    <tool id="7" type="rectangle" name="Redbeam Rectangle" default="true">
+        <engine type="PickPoint" color="#ff5500" block="true">
+            <annotation type="GeomSquare" width="2" color="#ffff5500" innerColor="#ff5500" opacity="0.20" contents="Redbeam Rectangle Area" uniqueName="redbeam-area-rectangle" />
+        </engine>
+    </tool>
+    <tool id="8" type="polygon" name="Redbeam Area Shape" default="true">
+        <engine type="PolyLine" color="#007eee" points="-1">
+            <annotation type="Line" width="2" color="#ff007eee" innerColor="#007eee" opacity="0.20" contents="Redbeam Polygon Area" uniqueName="redbeam-area-polygon" />
+        </engine>
+    </tool>
+    <tool id="9" type="polyline" name="Redbeam Polyline" default="true">
+        <engine type="PolyLine" color="#0057ff" points="0">
+            <annotation type="Line" width="2" color="#ff0057ff" contents="Redbeam Length" uniqueName="redbeam-measure-length" redbeamMeasure="length" showCaption="1" />
+        </engine>
+    </tool>
+    <tool id="10" type="dimension" name="Redbeam Dimension" default="true">
+        <engine type="PolyLine" color="#ff5500" points="2">
+            <annotation type="Line" width="2" color="#ffff5500" startStyle="9" endStyle="9" showCaption="1" intent="2" contents="Redbeam Dimension" uniqueName="redbeam-measure-dimension" redbeamMeasure="dimension" />
+        </engine>
+    </tool>
+    <tool id="11" type="rectangle" name="Redbeam Rectangle Cutout" default="true">
+        <engine type="PickPoint" color="#ff6a00" block="true">
+            <annotation type="GeomSquare" width="2" color="#ffff6a00" innerColor="#ff6a00" opacity="0.20" contents="Redbeam Rectangle Cutout" uniqueName="redbeam-cutout-rectangle" />
+        </engine>
+    </tool>
+    <tool id="12" type="polygon" name="Redbeam Shape Cutout" default="true">
+        <engine type="PolyLine" color="#ff6a00" points="-1">
+            <annotation type="Line" width="2" color="#ffff6a00" innerColor="#ff6a00" opacity="0.20" contents="Redbeam Polygon Cutout" uniqueName="redbeam-cutout-polygon" />
+        </engine>
+    </tool>
+    <tool id="13" type="dimension" name="Redbeam Calibrate Scale" default="true">
+        <engine type="PolyLine" color="#8a2be2" points="2">
+            <annotation type="Line" width="2" color="#ff8a2be2" startStyle="9" endStyle="9" showCaption="1" intent="2" contents="Redbeam Calibration" uniqueName="redbeam-calibration" redbeamMeasure="calibration" />
+        </engine>
+    </tool>
+</quickAnnotatingTools>
