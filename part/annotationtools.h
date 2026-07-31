@@ -14,6 +14,7 @@
 
 #include "core/area.h"
 
+class QKeyEvent;
 class QMouseEvent;
 class QTabletEvent;
 class PageViewItem;
@@ -36,7 +37,7 @@ public:
     AnnotatorEngine &operator=(const AnnotatorEngine &) = delete;
 
     // enum definitions
-    enum EventType { Press, Move, Release };
+    enum EventType { Press, Move, Release, DoubleClick };
     enum Button { None, Left, Right };
     /** To tell the annotator engine about modifier keys and other special wishes */
     struct Modifiers {
@@ -47,6 +48,11 @@ public:
     virtual QRect event(EventType type, Button button, Modifiers modifiers, double nX, double nY, double xScale, double yScale, const Okular::Page *page) = 0;
     virtual void paint(QPainter *painter, double xScale, double yScale, const QRect &clipRect) = 0;
     virtual QList<Okular::Annotation *> end() = 0;
+    virtual bool keyEvent(QKeyEvent *event)
+    {
+        Q_UNUSED(event)
+        return false;
+    }
 
     // query creation state
     // PageViewItem * editingItem() const { return m_lockedItem; }
@@ -64,6 +70,10 @@ public:
     static void decodeEvent(const QTabletEvent *tabletEvent, EventType *eventType, Button *button);
 
     virtual QCursor cursor() const;
+    virtual bool handlesRightButton() const
+    {
+        return false;
+    }
 
 protected:
     PageViewItem *item()

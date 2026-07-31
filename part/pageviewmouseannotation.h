@@ -79,6 +79,9 @@ public:
     /* Process a mouse press event. eventPos: Mouse position in content area coordinates. */
     void routeMousePressEvent(PageViewItem *pageViewItem, const QPoint eventPos);
 
+    /* Process a right-click on an editable polygon edge. Returns true if consumed. */
+    bool routeRightClickEvent(PageViewItem *pageViewItem, const QPoint eventPos);
+
     /* Process a mouse release event. */
     void routeMouseReleaseEvent();
 
@@ -93,6 +96,8 @@ public:
 
     /* Process a paint event. */
     void routePaint(QPainter *painter, const QRect paintRect);
+
+    void selectPageAnnotations(int pageNumber);
 
     /* Cancel the current selection or action, if any. */
     void cancel();
@@ -123,7 +128,7 @@ public:
     /* Forward DocumentObserver::notifySetup to this method. */
     void updateAnnotationPointers();
 
-    enum MouseAnnotationState { StateInactive, StateFocused, StateMoving, StateResizing };
+    enum MouseAnnotationState { StateInactive, StateFocused, StateMoving, StateResizing, StateVertexMoving };
 
     enum ResizeHandleFlag {
         RH_None = 0,
@@ -146,6 +151,13 @@ private:
     void performCommand(const QPoint newPos);
     void finishCommand();
     void updateViewport(const AnnotationDescription &ad) const;
+    bool isEditablePolygon(const AnnotationDescription &ad) const;
+    int getVertexAt(const QPoint eventPos, const AnnotationDescription &ad) const;
+    int getEdgeAt(const QPoint eventPos, const AnnotationDescription &ad, Okular::NormalizedPoint *insertPoint = nullptr) const;
+    QRect getVertexHandleRect(int vertexIndex, const AnnotationDescription &ad) const;
+    void setPolygonVertex(const Okular::NormalizedPoint &point);
+    void insertPolygonVertex(int edgeIndex, const Okular::NormalizedPoint &point, const AnnotationDescription &ad);
+    static void updateLineAnnotationBounds(Okular::LineAnnotation *lineAnnotation);
     ResizeHandle getHandleAt(const QPoint eventPos, const AnnotationDescription &ad) const;
     QRect getHandleRect(ResizeHandle handle, const AnnotationDescription &ad) const;
     static void handleToAdjust(const QPointF dIn, QPointF &dOut1, QPointF &dOut2, MouseAnnotation::ResizeHandle handle, Okular::Rotation rotation);
@@ -160,11 +172,14 @@ private:
     /* Remember which annotation is currently focused/modified. */
     MouseAnnotationState m_state;
     MouseAnnotation::ResizeHandle m_handle;
+    int m_vertexIndex = -1;
+    bool m_vertexEditPrepared = false;
     AnnotationDescription m_focusedAnnotation;
 
     /* Mouse tracking, always kept up to date with the latest mouse position and annotation under mouse cursor. */
     AnnotationDescription m_mouseOverAnnotation;
     QPoint m_mousePosition; // in page view item coordinates
+    QList<AnnotationDescription> m_multiSelection;
 
     QList<ResizeHandle> m_resizeHandleList;
 };

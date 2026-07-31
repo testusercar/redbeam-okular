@@ -47,6 +47,7 @@ public:
 private:
     Okular::DocumentPrivate *m_docPriv;
     Okular::Annotation *m_annotation;
+    QString m_annotationUniqueName;
     int m_pageNumber;
     bool m_done;
 };
@@ -64,6 +65,7 @@ public:
 private:
     Okular::DocumentPrivate *m_docPriv;
     Okular::Annotation *m_annotation;
+    QString m_annotationUniqueName;
     int m_pageNumber;
     bool m_done;
 };
@@ -81,6 +83,7 @@ public:
 private:
     Okular::DocumentPrivate *m_docPriv;
     Okular::Annotation *m_annotation;
+    QString m_annotationUniqueName;
     int m_pageNumber;
     QDomNode m_prevProperties;
     QDomNode m_newProperties;
@@ -102,6 +105,7 @@ public:
 private:
     Okular::DocumentPrivate *m_docPriv;
     Okular::Annotation *m_annotation;
+    QString m_annotationUniqueName;
     int m_pageNumber;
     Okular::NormalizedPoint m_delta;
     bool m_completeDrag;
@@ -122,6 +126,7 @@ public:
 private:
     Okular::DocumentPrivate *m_docPriv;
     Okular::Annotation *m_annotation;
+    QString m_annotationUniqueName;
     int m_pageNumber;
     Okular::NormalizedPoint m_delta1;
     Okular::NormalizedPoint m_delta2;
@@ -175,6 +180,7 @@ public:
 private:
     Okular::DocumentPrivate *m_docPriv;
     Okular::Annotation *m_annotation;
+    QString m_annotationUniqueName;
     int m_pageNumber;
 };
 

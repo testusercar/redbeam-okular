@@ -2,6 +2,11 @@ add_definitions( -DKDESRCDIR="${CMAKE_CURRENT_SOURCE_DIR}/" )
 
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/..)
 
+ecm_add_test(redbeamdocumentidentitytest.cpp ../part/redbeamdocumentidentity.cpp
+    TEST_NAME "redbeamdocumentidentitytest"
+    LINK_LIBRARIES Qt6::Test Qt6::Core
+)
+
 macro(add_conf_unittest _source)
   set(_test ${_source} ../part/editdrawingtooldialog.cpp)
   get_filename_component(_name ${_source} NAME_WE)

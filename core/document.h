@@ -416,6 +416,12 @@ public:
     QString pageSizeString(int page) const;
 
     /**
+     * Returns the physical page size in inches for the given @p page, or an
+     * invalid QSizeF if the generator does not expose page-size metrics.
+     */
+    QSizeF pageSizeInches(int page) const;
+
+    /**
      * Returns the gui client of the generator, if it provides one.
      */
     KXMLGUIClient *guiClient();

@@ -25,33 +25,49 @@
 #include "config-okular.h"
 
 // qt/kde includes
+#include <QAbstractItemView>
 #include <QApplication>
+#include <QComboBox>
 #include <QContextMenuEvent>
+#include <QCryptographicHash>
+#include <QDateTime>
 #if HAVE_DBUS
 #include <QDBusConnection>
 #endif // HAVE_DBUS
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QFrame>
 #include <QInputDialog>
 #include <QJsonArray>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLayout>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMimeDatabase>
 #include <QPrintDialog>
 #include <QPrintPreviewDialog>
 #include <QPrinter>
+#include <QPointer>
 #include <QScopedValueRollback>
 #include <QScrollBar>
+#include <QSettings>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <QWidgetAction>
+#include <QWindow>
 
 #include <KAboutPluginDialog>
 #include <KActionCollection>
@@ -101,6 +117,7 @@
 #include "core/generator.h"
 #include "core/page.h"
 #include "core/printoptionswidget.h"
+#include "core/utils.h"
 #include "drawingtoolactions.h"
 #include "embeddedfilesdialog.h"
 #include "extensions.h"
@@ -112,9 +129,14 @@
 #include "okmenutitle.h"
 #include "pagesizelabel.h"
 #include "pageview.h"
+#include "pageviewannotator.h"
 #include "preferencesdialog.h"
 #include "presentationwidget.h"
 #include "propertiesdialog.h"
+#include "redbeamautomationbridge.h"
+#include "redbeamscalecontext.h"
+#include "redbeamscopehud.h"
+#include "redbeamscopepanel.h"
 #include "searchwidget.h"
 #include "settings.h"
 #include "side_reviews.h"
@@ -123,8 +145,11 @@
 #include "thumbnaillist.h"
 #include "toc.h"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 #ifdef OKULAR_KEEP_FILE_OPEN
 class FileKeeper
@@ -287,6 +312,227 @@ static QString detectConfigFileName(const QVariantList &args)
     return QString();
 }
 
+static QList<QPair<QString, double>> redbeamScalePresetFeetPerDrawingInch()
+{
+    return {
+        {QStringLiteral("1/32\" = 1'-0\""), 32.0},
+        {QStringLiteral("1/16\" = 1'-0\""), 16.0},
+        {QStringLiteral("3/32\" = 1'-0\""), 32.0 / 3.0},
+        {QStringLiteral("1/8\" = 1'-0\""), 8.0},
+        {QStringLiteral("3/16\" = 1'-0\""), 16.0 / 3.0},
+        {QStringLiteral("1/4\" = 1'-0\""), 4.0},
+        {QStringLiteral("3/8\" = 1'-0\""), 8.0 / 3.0},
+        {QStringLiteral("1/2\" = 1'-0\""), 2.0},
+        {QStringLiteral("3/4\" = 1'-0\""), 4.0 / 3.0},
+        {QStringLiteral("1\" = 1'-0\""), 1.0},
+        {QStringLiteral("1\" = 10'"), 10.0},
+        {QStringLiteral("1\" = 20'"), 20.0},
+        {QStringLiteral("1\" = 30'"), 30.0},
+        {QStringLiteral("1\" = 40'"), 40.0},
+        {QStringLiteral("1\" = 50'"), 50.0},
+        {QStringLiteral("1\" = 60'"), 60.0},
+        {QStringLiteral("1:10"), 10.0 / 12.0},
+        {QStringLiteral("1:20"), 20.0 / 12.0},
+        {QStringLiteral("1:25"), 25.0 / 12.0},
+        {QStringLiteral("1:50"), 50.0 / 12.0},
+        {QStringLiteral("1:75"), 75.0 / 12.0},
+        {QStringLiteral("1:100"), 100.0 / 12.0},
+        {QStringLiteral("1:125"), 125.0 / 12.0},
+        {QStringLiteral("1:200"), 200.0 / 12.0},
+        {QStringLiteral("1:250"), 250.0 / 12.0},
+        {QStringLiteral("1:500"), 500.0 / 12.0},
+    };
+}
+
+static QString redbeamCustomScaleComboData()
+{
+    return QStringLiteral("redbeam-custom-scale");
+}
+
+static QString redbeamFormatScaleFeet(double feet)
+{
+    if (feet <= 0.0 || !std::isfinite(feet)) {
+        return QStringLiteral("--");
+    }
+
+    int totalEighths = qMax(1, qRound(feet * 12.0 * 8.0));
+    const int feetPart = totalEighths / (12 * 8);
+    totalEighths -= feetPart * 12 * 8;
+    const int inchPart = totalEighths / 8;
+    int eighthPart = totalEighths % 8;
+    if (eighthPart == 0) {
+        return QStringLiteral("%1'-%2\"").arg(feetPart).arg(inchPart);
+    }
+    int denominator = 8;
+    while (eighthPart % 2 == 0 && denominator > 1) {
+        eighthPart /= 2;
+        denominator /= 2;
+    }
+    return QStringLiteral("%1'-%2 %3/%4\"").arg(feetPart).arg(inchPart).arg(eighthPart).arg(denominator);
+}
+
+static QString redbeamScaleLabelForFeetPerDrawingInch(double feetPerDrawingInch)
+{
+    return QStringLiteral("1\" = %1").arg(redbeamFormatScaleFeet(feetPerDrawingInch));
+}
+
+static bool redbeamScaleCalibrationMatches(double expectedCalibration, double currentCalibration)
+{
+    return expectedCalibration > 0.0 && currentCalibration > 0.0 && qAbs(expectedCalibration - currentCalibration) / expectedCalibration <= 0.001;
+}
+
+static constexpr int RedbeamAutosaveDelayMs = 4000;
+static constexpr int RedbeamAutosaveStartupGraceMs = 10000;
+
+static bool redbeamAutosavePathLooksCloudSynced(const QString &path)
+{
+    const QString normalized = QDir::fromNativeSeparators(path).toLower();
+    return normalized.contains(QStringLiteral("/onedrive")) || normalized.contains(QStringLiteral("/sharepoint")) || normalized.contains(QStringLiteral("/dropbox"))
+        || normalized.contains(QStringLiteral("/google drive")) || normalized.contains(QStringLiteral("/box/")) || normalized.contains(QStringLiteral("/teams/"))
+        || normalized.contains(QStringLiteral(" team site -"));
+}
+
+namespace Okular
+{
+static QUrl resolveSymlinksIfFileExists(const QUrl &saveUrl);
+}
+
+static void redbeamPartSaveLog(const QString &message)
+{
+    static QFile logFile(QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/redbeam-scope.log"));
+    if (!logFile.isOpen()) {
+        (void)logFile.open(QIODevice::Append | QIODevice::Text);
+    }
+    if (logFile.isOpen()) {
+        logFile.write((QDateTime::currentDateTime().toString(Qt::ISODateWithMs) + QStringLiteral(" part-save ") + message + QLatin1Char('\n')).toUtf8());
+        logFile.flush();
+    }
+}
+
+static void redbeamPartUiLog(const QString &message)
+{
+    static QFile logFile(QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/redbeam-scope.log"));
+    if (!logFile.isOpen()) {
+        (void)logFile.open(QIODevice::Append | QIODevice::Text);
+    }
+    if (logFile.isOpen()) {
+        logFile.write((QDateTime::currentDateTime().toString(Qt::ISODateWithMs) + QStringLiteral(" part-ui ") + message + QLatin1Char('\n')).toUtf8());
+        logFile.flush();
+    }
+}
+
+struct RedbeamPartViewportSnapshot {
+    Okular::DocumentViewport viewport;
+    int horizontalScroll = 0;
+    int verticalScroll = 0;
+    bool valid = false;
+};
+
+static RedbeamPartViewportSnapshot redbeamPartCaptureViewport(Okular::Document *document, PageView *pageView)
+{
+    RedbeamPartViewportSnapshot snapshot;
+    if (!document || !pageView) {
+        return snapshot;
+    }
+
+    snapshot.viewport = document->viewport();
+    snapshot.horizontalScroll = pageView->horizontalScrollBar() ? pageView->horizontalScrollBar()->value() : 0;
+    snapshot.verticalScroll = pageView->verticalScrollBar() ? pageView->verticalScrollBar()->value() : 0;
+    snapshot.valid = snapshot.viewport.isValid();
+    return snapshot;
+}
+
+static void redbeamPartRestoreViewportScrollbars(PageView *pageView, const RedbeamPartViewportSnapshot &snapshot, const QString &reason)
+{
+    if (!snapshot.valid || !pageView) {
+        return;
+    }
+
+    const int beforeHorizontal = pageView->horizontalScrollBar() ? pageView->horizontalScrollBar()->value() : -1;
+    const int beforeVertical = pageView->verticalScrollBar() ? pageView->verticalScrollBar()->value() : -1;
+    if (pageView->horizontalScrollBar()) {
+        pageView->horizontalScrollBar()->setValue(qBound(pageView->horizontalScrollBar()->minimum(), snapshot.horizontalScroll, pageView->horizontalScrollBar()->maximum()));
+    }
+    if (pageView->verticalScrollBar()) {
+        pageView->verticalScrollBar()->setValue(qBound(pageView->verticalScrollBar()->minimum(), snapshot.verticalScroll, pageView->verticalScrollBar()->maximum()));
+    }
+    if (pageView->viewport()) {
+        pageView->viewport()->update();
+    }
+
+    const int afterHorizontal = pageView->horizontalScrollBar() ? pageView->horizontalScrollBar()->value() : -1;
+    const int afterVertical = pageView->verticalScrollBar() ? pageView->verticalScrollBar()->value() : -1;
+    if (beforeHorizontal != afterHorizontal || beforeVertical != afterVertical) {
+        redbeamPartSaveLog(QStringLiteral("viewport-restore reason=%1 page=%2 h=%3->%4 targetH=%5 v=%6->%7 targetV=%8")
+                               .arg(reason)
+                               .arg(snapshot.viewport.pageNumber)
+                               .arg(beforeHorizontal)
+                               .arg(afterHorizontal)
+                               .arg(snapshot.horizontalScroll)
+                               .arg(beforeVertical)
+                               .arg(afterVertical)
+                               .arg(snapshot.verticalScroll));
+    }
+}
+
+static void redbeamPartRestoreViewport(Okular::Document *document, PageView *pageView, const RedbeamPartViewportSnapshot &snapshot, const QString &reason)
+{
+    if (snapshot.valid && document) {
+        document->setViewport(snapshot.viewport, nullptr, false, false);
+    }
+    redbeamPartRestoreViewportScrollbars(pageView, snapshot, reason);
+    if (!snapshot.valid || !pageView) {
+        return;
+    }
+    QPointer<PageView> guardedPageView(pageView);
+    QTimer::singleShot(0, pageView, [guardedPageView, snapshot, reason]() {
+        if (!guardedPageView) {
+            return;
+        }
+        redbeamPartRestoreViewportScrollbars(guardedPageView.data(), snapshot, reason + QStringLiteral("-deferred"));
+    });
+}
+
+static QString redbeamCalibrationPagePresetSettingsKey(const QString &documentPath, int pageNumber)
+{
+    return QStringLiteral("%1/page-%2/presetFeetPerDrawingInch").arg(Redbeam::calibrationSettingsPrefix(documentPath)).arg(pageNumber);
+}
+
+static double redbeamPageCalibrationFeetPerPdfPoint(Okular::Document *document, const QString &documentPath, int pageNumber)
+{
+    const Redbeam::ScaleContext context = Redbeam::scaleContextForPage(document, pageNumber);
+    return Redbeam::calibrationFeetPerPdfPoint(documentPath, pageNumber, context);
+}
+
+static double redbeamPageCalibrationPresetFeetPerDrawingInch(const QString &documentPath, int pageNumber)
+{
+    QSettings settings;
+    bool ok = false;
+    const double value = settings.value(redbeamCalibrationPagePresetSettingsKey(documentPath, pageNumber), 0.0).toDouble(&ok);
+    return ok && value > 0.0 ? value : 0.0;
+}
+
+static void redbeamSetPageCalibrationPresetFeetPerDrawingInch(const QString &documentPath, int pageNumber, double value)
+{
+    QSettings settings;
+    if (pageNumber < 0 || value <= 0.0 || !std::isfinite(value)) {
+        settings.remove(redbeamCalibrationPagePresetSettingsKey(documentPath, pageNumber));
+        return;
+    }
+    settings.setValue(redbeamCalibrationPagePresetSettingsKey(documentPath, pageNumber), value);
+}
+
+static double redbeamScalePresetFeetPerPdfPoint(double feetPerDrawingInch)
+{
+    return Redbeam::presetFeetPerPdfPoint(feetPerDrawingInch);
+}
+
+static void redbeamSetPageCalibrationFeetPerPdfPoint(Okular::Document *document, const QString &documentPath, int pageNumber, double value, const QString &reason)
+{
+    const Redbeam::ScaleContext context = Redbeam::scaleContextForPage(document, pageNumber);
+    Redbeam::setCalibrationFeetPerPdfPoint(documentPath, pageNumber, value, reason, context);
+}
+
 #undef OKULAR_KEEP_FILE_OPEN
 
 #ifdef OKULAR_KEEP_FILE_OPEN
@@ -301,6 +547,232 @@ int Okular::Part::numberOfParts = 0;
 
 namespace Okular
 {
+namespace
+{
+QString commandPaletteLabel(const QAction *action)
+{
+    QString label = action->iconText().isEmpty() ? action->text() : action->iconText();
+    label.remove(QLatin1Char('&'));
+    return label.trimmed();
+}
+
+QString commandPaletteShortcut(const QAction *action)
+{
+    const QList<QKeySequence> shortcuts = action->shortcuts();
+    if (!shortcuts.isEmpty() && !shortcuts.constFirst().isEmpty()) {
+        return shortcuts.constFirst().toString(QKeySequence::NativeText);
+    }
+    return action->shortcut().toString(QKeySequence::NativeText);
+}
+
+bool isCommandPaletteAction(const QAction *action)
+{
+    return action && !action->isSeparator() && action->isEnabled() && !action->menu() && !qobject_cast<const QWidgetAction *>(action) && !commandPaletteLabel(action).isEmpty();
+}
+
+bool isCommandPaletteShortcut(const QKeyEvent *event)
+{
+    if (!event || (event->key() != Qt::Key_K && event->key() != Qt::Key_P)) {
+        return false;
+    }
+
+    const Qt::KeyboardModifiers modifiers = event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+    return modifiers == Qt::ControlModifier;
+}
+
+struct CommandPaletteEntry {
+    QAction *action = nullptr;
+    QString label;
+    QString shortcut;
+    QString keywords;
+};
+
+class CommandPalettePopup final : public QFrame
+{
+public:
+    explicit CommandPalettePopup(QWidget *parent = nullptr)
+        : QFrame(parent)
+    {
+        setObjectName(QStringLiteral("okularCommandPalette"));
+        setAttribute(Qt::WA_DeleteOnClose, false);
+        setAutoFillBackground(true);
+        setFrameShape(QFrame::StyledPanel);
+        setFrameShadow(QFrame::Raised);
+
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(12, 12, 12, 12);
+        layout->setSpacing(8);
+
+        m_filterEdit = new QLineEdit(this);
+        m_filterEdit->setPlaceholderText(i18nc("@info:placeholder", "Type to search actions"));
+        m_filterEdit->installEventFilter(this);
+        layout->addWidget(m_filterEdit);
+
+        m_results = new QListWidget(this);
+        m_results->setAlternatingRowColors(true);
+        m_results->setFocusPolicy(Qt::NoFocus);
+        m_results->setSelectionMode(QAbstractItemView::SingleSelection);
+        m_results->setUniformItemSizes(true);
+        layout->addWidget(m_results);
+
+        connect(m_filterEdit, &QLineEdit::textChanged, this, &CommandPalettePopup::updateResults);
+        connect(m_filterEdit, &QLineEdit::returnPressed, this, &CommandPalettePopup::triggerCurrentAction);
+        connect(m_results, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
+            triggerAction(item);
+        });
+        connect(m_results, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+            triggerAction(item);
+        });
+    }
+
+    void setEntries(QList<CommandPaletteEntry> entries)
+    {
+        m_entries = std::move(entries);
+    }
+
+    void showCentered(QWidget *anchor)
+    {
+        if (!anchor) {
+            return;
+        }
+
+        const int preferredWidth = std::clamp(anchor->width() - 48, 360, 640);
+        const int preferredHeight = std::clamp(anchor->height() / 2, 240, 420);
+        resize(preferredWidth, preferredHeight);
+
+        int x = (anchor->width() - width()) / 2;
+        int y = std::clamp(anchor->height() / 10, 24, 72);
+        const int minX = 12;
+        const int maxX = std::max(minX, anchor->width() - width() - 12);
+        const int minY = 12;
+        const int maxY = std::max(minY, anchor->height() - height() - 12);
+        x = std::clamp(x, minX, maxX);
+        y = std::clamp(y, minY, maxY);
+        move(x, y);
+
+        {
+            const QSignalBlocker blocker(m_filterEdit);
+            m_filterEdit->clear();
+        }
+        updateResults();
+        show();
+        raise();
+        m_filterEdit->setFocus(Qt::ShortcutFocusReason);
+    }
+
+protected:
+    bool event(QEvent *event) override
+    {
+        if (event->type() == QEvent::WindowDeactivate) {
+            hide();
+        }
+        return QFrame::event(event);
+    }
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_filterEdit && event->type() == QEvent::KeyPress) {
+            auto *keyEvent = static_cast<QKeyEvent *>(event);
+            switch (keyEvent->key()) {
+            case Qt::Key_Down:
+                moveSelection(+1);
+                return true;
+            case Qt::Key_Up:
+                moveSelection(-1);
+                return true;
+            case Qt::Key_PageDown:
+                moveSelection(+8);
+                return true;
+            case Qt::Key_PageUp:
+                moveSelection(-8);
+                return true;
+            case Qt::Key_Escape:
+                hide();
+                return true;
+            default:
+                break;
+            }
+        } else if (watched == m_filterEdit && event->type() == QEvent::FocusOut) {
+            QTimer::singleShot(0, this, [this]() {
+                QWidget *focusWidget = QApplication::focusWidget();
+                if (!focusWidget || (focusWidget != this && !isAncestorOf(focusWidget))) {
+                    hide();
+                }
+            });
+        }
+        return QFrame::eventFilter(watched, event);
+    }
+
+private:
+    void updateResults()
+    {
+        const QStringList needles = m_filterEdit->text().simplified().toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+
+        m_results->clear();
+        for (const CommandPaletteEntry &entry : m_entries) {
+            bool matches = true;
+            for (const QString &needle : needles) {
+                if (!entry.keywords.contains(needle)) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (!matches) {
+                continue;
+            }
+
+            auto *item = new QListWidgetItem(entry.action->icon(), entry.shortcut.isEmpty() ? entry.label : i18nc("@item:inlist action with shortcut", "%1 (%2)", entry.label, entry.shortcut), m_results);
+            item->setData(Qt::UserRole, QVariant::fromValue<quintptr>(reinterpret_cast<quintptr>(entry.action)));
+            item->setToolTip(entry.action->toolTip().isEmpty() ? entry.action->whatsThis() : entry.action->toolTip());
+        }
+
+        if (m_results->count() == 0) {
+            auto *emptyItem = new QListWidgetItem(i18nc("@item:inlist", "No matching actions"), m_results);
+            emptyItem->setFlags(emptyItem->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
+            return;
+        }
+
+        m_results->setCurrentRow(0);
+    }
+
+    void moveSelection(int delta)
+    {
+        if (m_results->count() == 0 || !m_results->item(0)->flags().testFlag(Qt::ItemIsSelectable)) {
+            return;
+        }
+
+        const int currentRow = std::max(0, m_results->currentRow());
+        const int nextRow = std::clamp(currentRow + delta, 0, m_results->count() - 1);
+        m_results->setCurrentRow(nextRow);
+        m_results->scrollToItem(m_results->currentItem());
+    }
+
+    void triggerCurrentAction()
+    {
+        triggerAction(m_results->currentItem());
+    }
+
+    void triggerAction(QListWidgetItem *item)
+    {
+        if (!item) {
+            return;
+        }
+
+        QAction *action = reinterpret_cast<QAction *>(item->data(Qt::UserRole).value<quintptr>());
+        if (!action) {
+            return;
+        }
+
+        hide();
+        QTimer::singleShot(0, action, &QAction::trigger);
+    }
+
+    QList<CommandPaletteEntry> m_entries;
+    QLineEdit *m_filterEdit = nullptr;
+    QListWidget *m_results = nullptr;
+};
+}
+
 Part::Part(QObject *parent, const QVariantList &args)
     : KParts::ReadWritePart(parent)
     , m_tempfile(nullptr)
@@ -350,6 +822,9 @@ Part::Part(QObject *parent, const QVariantList &args)
 
     m_sidebar = new Sidebar(widget());
     setWidget(m_sidebar);
+    if (qApp) {
+        qApp->installEventFilter(this);
+    }
     connect(m_sidebar, &Sidebar::urlsDropped, this, &Part::handleDroppedUrls);
 
     // build the document
@@ -410,6 +885,8 @@ Part::Part(QObject *parent, const QVariantList &args)
     // [left toolbox: Bookmarks] | []
     m_bookmarkList = new BookmarkList(m_document, nullptr);
     m_sidebar->addItem(m_bookmarkList, QIcon::fromTheme(QStringLiteral("bookmarks")), i18n("Bookmarks"));
+
+    m_redbeamScopeStore = new RedbeamScopeStore(this);
 
     // [left toolbox optional item: Signature Panel] | []
     m_signaturePanel = new SignaturePanel(m_document, nullptr);
@@ -492,7 +969,16 @@ Part::Part(QObject *parent, const QVariantList &args)
     m_signatureInProgressMessage->addAction(finishSigningAction);
     rightLayout->addWidget(m_signatureInProgressMessage);
 #endif
-    m_pageView = new PageView(rightContainer, m_document);
+    auto *contentSplitter = new QSplitter(Qt::Horizontal, rightContainer);
+    contentSplitter->setChildrenCollapsible(false);
+    rightLayout->addWidget(contentSplitter, 1);
+
+    auto *documentPane = new QWidget(nullptr);
+    auto *documentPaneLayout = new QVBoxLayout(documentPane);
+    documentPaneLayout->setContentsMargins(0, 0, 0, 0);
+    documentPaneLayout->setSpacing(0);
+
+    m_pageView = new PageView(documentPane, m_document);
     rightContainer->setFocusProxy(m_pageView);
     QMetaObject::invokeMethod(m_pageView, "setFocus", Qt::QueuedConnection); // usability setting
     //    m_splitter->setFocusProxy(m_pageView);
@@ -506,12 +992,12 @@ Part::Part(QObject *parent, const QVariantList &args)
     connect(m_document, &Document::notice, this, &Part::noticeMessage);
     connect(m_document, &Document::sourceReferenceActivated, this, &Part::slotHandleActivatedSourceReference);
     connect(m_pageView.data(), &PageView::fitWindowToPage, this, &Part::fitWindowToPage);
-    rightLayout->addWidget(m_pageView);
+    documentPaneLayout->addWidget(m_pageView);
     m_layers->setPageView(m_pageView);
     m_signaturePanel->setPageView(m_pageView);
-    m_findBar = new FindBar(m_document, rightContainer);
-    rightLayout->addWidget(m_findBar);
-    m_bottomBar = new QWidget(rightContainer);
+    m_findBar = new FindBar(m_document, documentPane);
+    documentPaneLayout->addWidget(m_findBar);
+    m_bottomBar = new QWidget(documentPane);
     QHBoxLayout *bottomBarLayout = new QHBoxLayout(m_bottomBar);
     m_pageSizeLabel = new PageSizeLabel(m_bottomBar, m_document);
     bottomBarLayout->setContentsMargins(0, 0, 0, 0);
@@ -521,7 +1007,24 @@ Part::Part(QObject *parent, const QVariantList &args)
     m_miniBar = new MiniBar(m_bottomBar, m_miniBarLogic);
     bottomBarLayout->addWidget(m_miniBar);
     bottomBarLayout->addWidget(m_pageSizeLabel);
-    rightLayout->addWidget(m_bottomBar);
+    documentPaneLayout->addWidget(m_bottomBar);
+
+    m_redbeamScopePanel = new RedbeamScopePanel(m_redbeamScopeStore, m_document, m_pageView, m_pageView ? m_pageView->annotator() : nullptr, nullptr);
+    connect(m_redbeamScopePanel, &RedbeamScopePanel::documentContextHydrated, this, [this](const QString &documentPath, int generation) {
+        if (documentPath == realUrl().toDisplayString(QUrl::PreferLocalFile)) {
+            redbeamCompleteDocumentContextHydration(documentPath, generation);
+            updateRedbeamScalePresetCombo();
+        }
+    });
+    m_redbeamScopePanel->setMinimumWidth(280);
+    m_redbeamScopePanel->setMaximumWidth(330);
+    m_redbeamScopeHud = new RedbeamScopeHud(m_redbeamScopeStore, m_pageView, m_pageView ? m_pageView->annotator() : nullptr, documentPane);
+    m_redbeamScopeHud->setScopePanel(m_redbeamScopePanel);
+    contentSplitter->addWidget(documentPane);
+    contentSplitter->addWidget(m_redbeamScopePanel);
+    contentSplitter->setStretchFactor(0, 1);
+    contentSplitter->setStretchFactor(1, 0);
+    contentSplitter->setSizes({1200, 320});
 
     m_pageNumberTool = new MiniBar(nullptr, m_miniBarLogic);
 
@@ -531,6 +1034,8 @@ Part::Part(QObject *parent, const QVariantList &args)
     connect(m_pageView.data(), &PageView::escPressed, m_findBar, &FindBar::resetSearch);
     connect(m_pageNumberTool, &MiniBar::forwardKeyPressEvent, m_pageView, &PageView::externalKeyPressEvent);
     connect(m_pageView.data(), &PageView::requestOpenNewlySignedFile, this, &Part::requestOpenNewlySignedFile);
+
+    updateRedbeamScopeDocumentContext();
 #if HAVE_NEW_SIGNATURE_API
     connect(m_pageView.data(), &PageView::signingStarted, this, [this] { m_signatureInProgressMessage->setVisible(true); });
 #endif
@@ -570,6 +1075,10 @@ Part::Part(QObject *parent, const QVariantList &args)
     m_dirtyHandler = new QTimer(this);
     m_dirtyHandler->setSingleShot(true);
     connect(m_dirtyHandler, &QTimer::timeout, this, [this] { slotAttemptReload(); });
+
+    m_redbeamAutosaveTimer = new QTimer(this);
+    m_redbeamAutosaveTimer->setSingleShot(true);
+    connect(m_redbeamAutosaveTimer, &QTimer::timeout, this, &Part::redbeamRunAutosave);
 
     m_maxRecentItems = Okular::Settings::maxRecentItems();
 
@@ -615,6 +1124,8 @@ Part::Part(QObject *parent, const QVariantList &args)
     if (m_embedMode == NativeShellMode) {
         m_sidebar->setAutoFillBackground(false);
     }
+
+    m_redbeamAutomationBridge = new RedbeamAutomationBridge(this);
 
 #ifdef OKULAR_KEEP_FILE_OPEN
     m_keeper = new FileKeeper();
@@ -738,6 +1249,7 @@ void Part::setupViewerActions()
     m_findPrev = KStandardAction::findPrev(this, SLOT(slotFindPrev()), ac);
     m_findPrev->setEnabled(false);
 
+    m_commandPalette = nullptr;
     m_save = nullptr;
     m_saveAs = nullptr;
     m_openContainingFolder = nullptr;
@@ -781,6 +1293,7 @@ void Part::setupViewerActions()
     m_showPresentation = nullptr;
 
     m_exportAs = nullptr;
+    m_redbeamTakeoffExport = nullptr;
     m_exportAsMenu = nullptr;
     m_exportAsText = nullptr;
     m_exportAsDocArchive = nullptr;
@@ -809,6 +1322,36 @@ void Part::setupViewerActions()
     m_closeFindBar->setText(i18n("Close &Find Bar"));
     ac->setDefaultShortcut(m_closeFindBar, QKeySequence(Qt::Key_Escape));
     m_closeFindBar->setEnabled(false);
+
+    m_redbeamScalePresetCombo = new QComboBox(nullptr);
+    m_redbeamScalePresetCombo->setObjectName(QStringLiteral("redbeamScalePresetCombo"));
+    m_redbeamScalePresetCombo->setToolTip(i18n("Apply a Redbeam drawing scale preset to the current page only."));
+    m_redbeamScalePresetCombo->setMaximumWidth(220);
+    m_redbeamScalePresetCombo->addItem(i18n("Scale"), QVariant());
+    for (const auto &preset : redbeamScalePresetFeetPerDrawingInch()) {
+        // Store drawing-scale feet per plotted inch. Convert to Okular page
+        // units only when applying because Okular page coordinates are scaled
+        // by the generator DPI, not fixed 72-point PDF units.
+        m_redbeamScalePresetCombo->addItem(preset.first, preset.second);
+    }
+    connect(m_redbeamScalePresetCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &Part::slotRedbeamScalePresetSelected);
+    QWidgetAction *redbeamScalePreset = new QWidgetAction(ac);
+    redbeamScalePreset->setText(i18n("Redbeam Scale"));
+    redbeamScalePreset->setDefaultWidget(m_redbeamScalePresetCombo);
+    ac->addAction(QStringLiteral("redbeam_preset_scale"), redbeamScalePreset);
+
+    QAction *redbeamManualCalibration = ac->addAction(QStringLiteral("redbeam_manual_calibration"));
+    redbeamManualCalibration->setText(i18n("Redbeam Manual Calibration"));
+    redbeamManualCalibration->setIcon(QIcon::fromTheme(QStringLiteral("measure")));
+    redbeamManualCalibration->setToolTip(i18n("Draw a calibration line and enter its real-world length for the current page."));
+    connect(redbeamManualCalibration, &QAction::triggered, this, [this]() {
+        if (!m_pageView || !m_pageView->annotator()) {
+            return;
+        }
+        constexpr int RedbeamCalibrateScaleToolId = 19;
+        m_pageView->annotator()->activateBuiltinTool(RedbeamCalibrateScaleToolId, PageViewAnnotator::ShowTip::Yes);
+        m_pageView->setFocus();
+    });
 
     QWidgetAction *pageno = new QWidgetAction(ac);
     pageno->setText(i18n("Page Number"));
@@ -869,6 +1412,22 @@ void Part::setupActions()
     connect(m_selectCurrentPage, &QAction::triggered, m_pageView, &PageView::slotSelectPage);
     m_selectCurrentPage->setEnabled(false);
 
+    m_commandPalette = ac->addAction(QStringLiteral("command_palette"));
+    m_commandPalette->setText(i18nc("@action", "Command Palette…"));
+    m_commandPalette->setIcon(QIcon::fromTheme(QStringLiteral("search")));
+    m_commandPalette->setToolTip(i18n("Search and run available actions"));
+    m_commandPalette->setWhatsThis(i18n("Opens a searchable list of available actions, including their shortcuts."));
+    // Ctrl+K/Ctrl+P are consumed in Part::eventFilter(). Do not also register
+    // them as QAction shortcuts: the shell Print action and XMLGUI shortcut
+    // resolution can otherwise see the same key sequence in multi-window/focus
+    // transitions before the palette has a chance to open in-place.
+    m_commandPalette->setShortcuts(QList<QKeySequence>());
+    m_commandPalette->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    if (widget()) {
+        widget()->addAction(m_commandPalette);
+    }
+    connect(m_commandPalette, &QAction::triggered, this, &Part::slotShowCommandPalette);
+
     m_save = KStandardAction::save(this, [this] { saveFile(); }, ac);
 
     m_save->setEnabled(false);
@@ -919,6 +1478,13 @@ void Part::setupActions()
     m_exportAsMenu->addAction(m_exportAsText);
     m_exportAs->setEnabled(false);
     m_exportAsText->setEnabled(false);
+
+    m_redbeamTakeoffExport = ac->addAction(QStringLiteral("file_redbeam_takeoff_export"));
+    m_redbeamTakeoffExport->setText(i18n("Redbeam Takeoff Export…"));
+    m_redbeamTakeoffExport->setIcon(QIcon::fromTheme(QStringLiteral("document-export")));
+    m_redbeamTakeoffExport->setToolTip(i18n("Create a Redbeam takeoff report PDF and TSV sidecar."));
+    connect(m_redbeamTakeoffExport, &QAction::triggered, this, &Part::slotRedbeamTakeoffExport);
+    m_redbeamTakeoffExport->setEnabled(false);
 
 #if HAVE_PURPOSE
     m_share = ac->addAction(QStringLiteral("file_share"));
@@ -981,6 +1547,10 @@ void Part::setupActions()
 
 Part::~Part()
 {
+    if (qApp) {
+        qApp->removeEventFilter(this);
+    }
+
 #if HAVE_DBUS
     QDBusConnection::sessionBus().unregisterObject(m_registerDbusName);
 #endif // HAVE_DBUS
@@ -990,6 +1560,9 @@ Part::~Part()
     if (m_document->isOpened()) {
         Part::closeUrl(false);
     }
+
+    delete m_redbeamAutomationBridge;
+    m_redbeamAutomationBridge = nullptr;
 
     delete m_toc;
     delete m_layers;
@@ -1125,7 +1698,17 @@ void Part::setModified(bool modified)
 {
     KParts::ReadWritePart::setModified(modified);
 
-    if (modified && !m_save->isEnabled()) {
+    if (modified) {
+        redbeamScheduleAutosave(QStringLiteral("modified"));
+    } else if (m_redbeamAutosaveTimer && m_redbeamAutosaveTimer->isActive()) {
+        redbeamPartSaveLog(QStringLiteral("autosave-cancel reason=clean"));
+        m_redbeamAutosaveTimer->stop();
+    }
+
+    const bool saveEnabled = m_save && m_save->isEnabled();
+    const bool saveAsEnabled = m_saveAs && m_saveAs->isEnabled();
+    const bool documentCanSave = m_document && m_document->canSaveChanges();
+    if (modified && !saveEnabled && !saveAsEnabled && !documentCanSave) {
         if (!m_warnedAboutModifyingUnsaveableDocument) {
             m_warnedAboutModifyingUnsaveableDocument = true;
             KMessageBox::information(widget(),
@@ -1282,10 +1865,125 @@ void Part::notifySetup(const QList<Okular::Page *> & /*pages*/, int setupFlags)
         return;
     }
 
+    updateRedbeamScopeDocumentContext();
     rebuildBookmarkMenu();
     updateAboutBackendAction();
     m_findBar->resetSearch();
     m_searchWidget->setEnabled(m_document->supportsSearching());
+}
+
+void Part::updateRedbeamScopeDocumentContext()
+{
+    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+    if (!documentPath.isEmpty() && m_redbeamExpectedDocumentContextPath != documentPath) {
+        redbeamBeginDocumentContextHydration(documentPath, QStringLiteral("document-context"));
+    }
+    redbeamDisarmAutosave(QStringLiteral("document-context"));
+    if (m_pageView) {
+        m_pageView->setProperty("redbeamDocumentPath", documentPath);
+    }
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->setDocumentPath(documentPath);
+    }
+    updateRedbeamScalePresetCombo();
+    if (!documentPath.isEmpty()) {
+        redbeamArmAutosaveAfterStartupGrace(QStringLiteral("document-context"));
+    }
+}
+
+void Part::slotRedbeamScalePresetSelected(int index)
+{
+    if (!m_redbeamScalePresetCombo || !m_document || index <= 0) {
+        return;
+    }
+    bool ok = false;
+    const double feetPerDrawingInch = m_redbeamScalePresetCombo->itemData(index).toDouble(&ok);
+    if (!ok || feetPerDrawingInch <= 0.0) {
+        return;
+    }
+
+    const int pageNumber = static_cast<int>(m_document->currentPage());
+    const double feetPerPdfPoint = redbeamScalePresetFeetPerPdfPoint(feetPerDrawingInch);
+    if (feetPerPdfPoint <= 0.0 || !std::isfinite(feetPerPdfPoint)) {
+        return;
+    }
+
+    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+    const Redbeam::ScaleContext scaleContext = Redbeam::scaleContextForPage(m_document, pageNumber);
+    redbeamPartUiLog(QStringLiteral("scale-preset page=%1 presetFeetPerDrawingInch=%2 canonicalFeetPerPdfPoint=%3 %4 doc=%5")
+                         .arg(pageNumber)
+                         .arg(feetPerDrawingInch, 0, 'g', 16)
+                         .arg(feetPerPdfPoint, 0, 'g', 16)
+                         .arg(Redbeam::scaleContextDiagnostic(scaleContext), documentPath));
+    redbeamSetPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber, feetPerPdfPoint, QStringLiteral("scale-preset"));
+    redbeamSetPageCalibrationPresetFeetPerDrawingInch(documentPath, pageNumber, feetPerDrawingInch);
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->setPageCalibrationFeetPerPdfPoint(pageNumber, feetPerPdfPoint, QStringLiteral("scale-preset"));
+        m_redbeamScopePanel->refreshScopeViews();
+    }
+    displayInfoMessage(i18n("Redbeam scale %1 applied to page %2.", m_redbeamScalePresetCombo->itemText(index), pageNumber + 1), KMessageWidget::Information, 2500);
+}
+
+void Part::updateRedbeamScalePresetCombo()
+{
+    if (!m_redbeamScalePresetCombo) {
+        return;
+    }
+    const QSignalBlocker blocker(m_redbeamScalePresetCombo);
+    const QString customScaleData = redbeamCustomScaleComboData();
+    for (int index = m_redbeamScalePresetCombo->count() - 1; index >= 0; --index) {
+        if (m_redbeamScalePresetCombo->itemData(index).toString() == customScaleData) {
+            m_redbeamScalePresetCombo->removeItem(index);
+        }
+    }
+    m_redbeamScalePresetCombo->setCurrentIndex(0);
+    if (!m_document || m_document->pages() == 0) {
+        return;
+    }
+
+    const int pageNumber = static_cast<int>(m_document->currentPage());
+    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+    const double currentCalibration = redbeamPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber);
+    if (currentCalibration <= 0.0) {
+        return;
+    }
+
+    const double storedPreset = redbeamPageCalibrationPresetFeetPerDrawingInch(documentPath, pageNumber);
+    if (storedPreset > 0.0) {
+        const double expectedCalibration = redbeamScalePresetFeetPerPdfPoint(storedPreset);
+        if (redbeamScaleCalibrationMatches(expectedCalibration, currentCalibration)) {
+            for (int index = 1; index < m_redbeamScalePresetCombo->count(); ++index) {
+                bool ok = false;
+                const double itemPreset = m_redbeamScalePresetCombo->itemData(index).toDouble(&ok);
+                if (ok && qAbs(itemPreset - storedPreset) <= 1e-9) {
+                    m_redbeamScalePresetCombo->setCurrentIndex(index);
+                    return;
+                }
+            }
+        }
+    }
+
+    for (int index = 1; index < m_redbeamScalePresetCombo->count(); ++index) {
+        bool ok = false;
+        const double itemPreset = m_redbeamScalePresetCombo->itemData(index).toDouble(&ok);
+        if (!ok || itemPreset <= 0.0) {
+            continue;
+        }
+        const double expectedCalibration = redbeamScalePresetFeetPerPdfPoint(itemPreset);
+        if (redbeamScaleCalibrationMatches(expectedCalibration, currentCalibration)) {
+            m_redbeamScalePresetCombo->setCurrentIndex(index);
+            return;
+        }
+    }
+
+    const double feetPerDrawingInch = Redbeam::feetPerDrawingInchForCalibration(currentCalibration);
+    if (feetPerDrawingInch <= 0.0 || !std::isfinite(feetPerDrawingInch)) {
+        m_redbeamScalePresetCombo->insertItem(1, i18n("Custom"), customScaleData);
+    } else {
+        const QString scaleLabel = redbeamScaleLabelForFeetPerDrawingInch(feetPerDrawingInch);
+        m_redbeamScalePresetCombo->insertItem(1, i18n("Custom [%1]", scaleLabel), customScaleData);
+    }
+    m_redbeamScalePresetCombo->setCurrentIndex(1);
 }
 
 void Part::notifyViewportChanged(bool /*smoothMove*/)
@@ -1293,8 +1991,24 @@ void Part::notifyViewportChanged(bool /*smoothMove*/)
     updateViewActions();
 }
 
+void Part::notifyCurrentPageChanged(int previous, int current)
+{
+    Q_UNUSED(previous)
+    Q_UNUSED(current)
+    updateRedbeamScalePresetCombo();
+}
+
 void Part::notifyPageChanged(int page, int flags)
 {
+    if (flags & Okular::DocumentObserver::Annotations) {
+        updateRedbeamScalePresetCombo();
+        if (m_redbeamScopePanel) {
+            m_redbeamScopePanel->syncPageCalibrationFromRuntime(page, QStringLiteral("annotations"));
+            m_redbeamScopePanel->refreshScopeViews();
+        }
+        redbeamScheduleAutosave(QStringLiteral("annotations page=%1").arg(page));
+    }
+
     if (!(flags & Okular::DocumentObserver::Bookmark)) {
         return;
     }
@@ -1708,6 +2422,9 @@ bool Part::openFile()
     if (m_exportAs) {
         m_exportAs->setEnabled(ok);
     }
+    if (m_redbeamTakeoffExport) {
+        m_redbeamTakeoffExport->setEnabled(ok);
+    }
 #if HAVE_PURPOSE
     if (m_share) {
         m_share->setEnabled(ok);
@@ -1824,6 +2541,8 @@ bool Part::openUrl(const QUrl &_url, bool swapInsteadOfOpening)
         m_urlWithFragment.clear();
     }
 
+    redbeamBeginDocumentContextHydration(url.toDisplayString(QUrl::PreferLocalFile), QStringLiteral("open-url"));
+
     // this calls in sequence the 'closeUrl' and 'openFile' methods
     bool openOk = KParts::ReadWritePart::openUrl(url);
 
@@ -1918,6 +2637,8 @@ bool Part::closeUrl(bool promptToSave)
         return true; // pretend it worked
     }
 
+    redbeamDisarmAutosave(QStringLiteral("close"));
+
     m_document->setHistoryClean(true);
 
     if (!m_temporaryLocalFile.isNull() && m_temporaryLocalFile != localFilePath()) {
@@ -1943,6 +2664,9 @@ bool Part::closeUrl(bool promptToSave)
     }
     if (m_exportAs) {
         m_exportAs->setEnabled(false);
+    }
+    if (m_redbeamTakeoffExport) {
+        m_redbeamTakeoffExport->setEnabled(false);
     }
     if (m_exportAsText) {
         m_exportAsText->setEnabled(false);
@@ -2333,6 +3057,48 @@ void Part::enableSidebarSignaturesItem(bool enable)
     m_sidebar->addItem(m_signaturePanel, QIcon::fromTheme(QStringLiteral("application-pkcs7-signature")), i18n("Signatures"));
 }
 
+void Part::slotShowCommandPalette()
+{
+    if (m_commandPalettePopup && m_commandPalettePopup->isVisible()) {
+        m_commandPalettePopup->hide();
+        return;
+    }
+
+    QList<CommandPaletteEntry> entries;
+    const QList<QAction *> actions = actionCollection()->actions();
+    entries.reserve(actions.size());
+
+    for (QAction *action : actions) {
+        if (!isCommandPaletteAction(action) || action == m_commandPalette) {
+            continue;
+        }
+
+        const QString label = commandPaletteLabel(action);
+        const QString shortcut = commandPaletteShortcut(action);
+        entries.append({action,
+                        label,
+                        shortcut,
+                        QStringList{label, shortcut, action->toolTip(), action->whatsThis(), action->statusTip()}.join(QLatin1Char(' ')).toLower()});
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const CommandPaletteEntry &lhs, const CommandPaletteEntry &rhs) {
+        return QString::localeAwareCompare(lhs.label, rhs.label) < 0;
+    });
+
+    QWidget *anchor = widget();
+    if (!anchor) {
+        return;
+    }
+
+    auto *popup = static_cast<CommandPalettePopup *>(m_commandPalettePopup.data());
+    if (!popup) {
+        popup = new CommandPalettePopup(anchor);
+        m_commandPalettePopup = popup;
+    }
+    popup->setEntries(std::move(entries));
+    popup->showCentered(anchor);
+}
+
 void Part::slotShowFindBar()
 {
     m_findBar->show();
@@ -2578,6 +3344,269 @@ void Part::slotFindPrev()
     }
 }
 
+void Part::redbeamBeginDocumentContextHydration(const QString &documentPath, const QString &reason)
+{
+    ++m_redbeamDocumentContextLoadGeneration;
+    m_redbeamExpectedDocumentContextPath = documentPath;
+    m_redbeamHydratedDocumentContextPath.clear();
+    m_redbeamHydratedDocumentContextLoadGeneration = 0;
+    m_redbeamDocumentContextPending = true;
+    redbeamDisarmAutosave(QStringLiteral("document-context-%1").arg(reason));
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->beginDocumentContextHydration(documentPath, reason);
+    }
+    redbeamPartUiLog(QStringLiteral("document-context-begin gen=%1 reason=%2 doc=%3").arg(m_redbeamDocumentContextLoadGeneration).arg(reason, documentPath));
+}
+
+void Part::redbeamCompleteDocumentContextHydration(const QString &documentPath, int panelGeneration)
+{
+    if (documentPath.isEmpty() || documentPath != realUrl().toDisplayString(QUrl::PreferLocalFile)) {
+        return;
+    }
+    const bool panelRestoreComplete = m_redbeamScopePanel && m_redbeamScopePanel->hasCompletedDocumentContextRestore(documentPath, panelGeneration);
+    if (!panelRestoreComplete) {
+        redbeamPartUiLog(QStringLiteral("document-context-complete-ignored loadGen=%1 panelGen=%2 panelCompletedGen=%3 restoreComplete=false doc=%4")
+                             .arg(m_redbeamDocumentContextLoadGeneration)
+                             .arg(panelGeneration)
+                             .arg(m_redbeamScopePanel ? m_redbeamScopePanel->documentContextRestoreCompletedGeneration() : 0)
+                             .arg(documentPath));
+        return;
+    }
+    m_redbeamHydratedDocumentContextPath = documentPath;
+    m_redbeamHydratedDocumentContextLoadGeneration = m_redbeamDocumentContextLoadGeneration;
+    m_redbeamDocumentContextPending = false;
+    redbeamPartUiLog(QStringLiteral("document-context-complete loadGen=%1 panelGen=%2 panelCompletedGen=%3 restoreComplete=true doc=%4")
+                         .arg(m_redbeamHydratedDocumentContextLoadGeneration)
+                         .arg(panelGeneration)
+                         .arg(m_redbeamScopePanel ? m_redbeamScopePanel->documentContextRestoreCompletedGeneration() : 0)
+                         .arg(documentPath));
+}
+
+QString Part::redbeamDocumentContextGateReason(const QString &documentPath) const
+{
+    if (documentPath.isEmpty()) {
+        return QStringLiteral("document-path-empty");
+    }
+    if (m_redbeamExpectedDocumentContextPath != documentPath) {
+        return QStringLiteral("redbeam-document-context-not-started");
+    }
+    if (m_redbeamDocumentContextPending) {
+        if (m_redbeamScopePanel && m_redbeamScopePanel->documentContextHydrationPath() == documentPath) {
+            return QStringLiteral("redbeam-restore-pending");
+        }
+        return QStringLiteral("redbeam-document-context-not-started");
+    }
+    if (m_redbeamHydratedDocumentContextPath != documentPath || m_redbeamHydratedDocumentContextLoadGeneration != m_redbeamDocumentContextLoadGeneration) {
+        return QStringLiteral("redbeam-document-context-not-started");
+    }
+    return QString();
+}
+
+void Part::redbeamDisarmAutosave(const QString &reason)
+{
+    ++m_redbeamAutosaveArmGeneration;
+    m_redbeamAutosaveArmed = false;
+    m_redbeamLastAutosaveSuppressDiagnostic.clear();
+    if (m_redbeamAutosaveTimer) {
+        m_redbeamAutosaveTimer->stop();
+    }
+    redbeamPartSaveLog(QStringLiteral("autosave-disarm reason=%1").arg(reason));
+}
+
+void Part::redbeamArmAutosaveAfterStartupGrace(const QString &reason)
+{
+    const int generation = ++m_redbeamAutosaveArmGeneration;
+    redbeamPartSaveLog(QStringLiteral("autosave-arm-pending reason=%1 delayMs=%2 target=%3").arg(reason).arg(RedbeamAutosaveStartupGraceMs).arg(url().toDisplayString(QUrl::PreferLocalFile)));
+    QTimer::singleShot(RedbeamAutosaveStartupGraceMs, this, [this, generation, reason]() {
+        if (generation != m_redbeamAutosaveArmGeneration) {
+            return;
+        }
+        m_redbeamAutosaveArmed = true;
+        m_redbeamLastAutosaveSuppressDiagnostic.clear();
+        redbeamPartSaveLog(QStringLiteral("autosave-arm reason=%1 target=%2").arg(reason, url().toDisplayString(QUrl::PreferLocalFile)));
+    });
+}
+
+QString Part::redbeamAutosaveSuppressionReason() const
+{
+    if (m_redbeamAutosaveInProgress) {
+        return QStringLiteral("in-progress");
+    }
+    if (m_isReloading || m_swapInsteadOfOpening) {
+        return QStringLiteral("reload");
+    }
+    if (m_redbeamScopePanel) {
+        const QString panelReason = m_redbeamScopePanel->autosaveSuppressionReason();
+        if (!panelReason.isEmpty()) {
+            return panelReason;
+        }
+    }
+    if (!m_redbeamAutosaveArmed) {
+        return QStringLiteral("startup-grace");
+    }
+    return QString();
+}
+
+void Part::redbeamLogAutosaveSuppressed(const QString &reason, const QString &trigger)
+{
+    const QString diagnostic = QStringLiteral("reason=%1 trigger=%2 target=%3").arg(reason, trigger, url().toDisplayString(QUrl::PreferLocalFile));
+    if (diagnostic == m_redbeamLastAutosaveSuppressDiagnostic) {
+        return;
+    }
+    m_redbeamLastAutosaveSuppressDiagnostic = diagnostic;
+    redbeamPartSaveLog(QStringLiteral("autosave-suppress %1").arg(diagnostic));
+}
+
+bool Part::redbeamHasAutosaveContent() const
+{
+    if (m_redbeamScopeStore && !m_redbeamScopeStore->scopes().isEmpty()) {
+        return true;
+    }
+    if (!m_document) {
+        return false;
+    }
+
+    for (uint pageIndex = 0; pageIndex < m_document->pages(); ++pageIndex) {
+        const Okular::Page *page = m_document->page(pageIndex);
+        if (!page) {
+            continue;
+        }
+        for (const Okular::Annotation *annotation : page->annotations()) {
+            if (!annotation) {
+                continue;
+            }
+            if (annotation->uniqueName().startsWith(QStringLiteral("redbeam-")) || annotation->contents().contains(QStringLiteral("Redbeam"), Qt::CaseInsensitive)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool Part::redbeamCanAutosaveCurrentDocument(QString *reason) const
+{
+    const auto reject = [reason](const QString &value) {
+        if (reason) {
+            *reason = value;
+        }
+        return false;
+    };
+
+    if (m_redbeamAutosaveInProgress) {
+        return reject(QStringLiteral("in-progress"));
+    }
+    if (!m_document) {
+        return reject(QStringLiteral("no-document"));
+    }
+    if (!isModified()) {
+        return reject(QStringLiteral("clean"));
+    }
+    if (m_embedMode == PrintPreviewMode) {
+        return reject(QStringLiteral("print-preview"));
+    }
+    if (!url().isLocalFile()) {
+        return reject(QStringLiteral("non-local-url"));
+    }
+    if (localFilePath().isEmpty()) {
+        return reject(QStringLiteral("no-local-file"));
+    }
+    if (m_documentOpenWithPassword) {
+        return reject(QStringLiteral("password-protected"));
+    }
+    if (!m_document->canSaveChanges()) {
+        return reject(QStringLiteral("cannot-save-changes"));
+    }
+    if (!redbeamHasAutosaveContent()) {
+        return reject(QStringLiteral("no-redbeam-content"));
+    }
+
+    const QSettings settings;
+    if (!settings.value(QStringLiteral("Redbeam/autosaveCloudSynced"), false).toBool() && redbeamAutosavePathLooksCloudSynced(localFilePath())) {
+        return reject(QStringLiteral("cloud-synced-target"));
+    }
+
+    const QUrl realSaveUrl = resolveSymlinksIfFileExists(url());
+    if (!realSaveUrl.isLocalFile()) {
+        return reject(QStringLiteral("non-local-target"));
+    }
+
+    const QFileInfo targetInfo(realSaveUrl.toLocalFile());
+    if (!targetInfo.exists()) {
+        return reject(QStringLiteral("target-missing"));
+    }
+    if (!targetInfo.isWritable()) {
+        return reject(QStringLiteral("target-read-only"));
+    }
+
+    const QFileInfo backingInfo(localFilePath());
+    if (backingInfo.exists() && m_fileLastModified.isValid() && m_fileLastModified != backingInfo.lastModified()) {
+        return reject(QStringLiteral("external-modified"));
+    }
+
+    bool wontSaveForms = false;
+    bool wontSaveAnnotations = false;
+    checkNativeSaveDataLoss(&wontSaveForms, &wontSaveAnnotations);
+    if (wontSaveForms || wontSaveAnnotations) {
+        return reject(QStringLiteral("native-data-loss forms=%1 annotations=%2")
+                          .arg(wontSaveForms ? QStringLiteral("true") : QStringLiteral("false"), wontSaveAnnotations ? QStringLiteral("true") : QStringLiteral("false")));
+    }
+
+    if (reason) {
+        *reason = QString();
+    }
+    return true;
+}
+
+void Part::redbeamScheduleAutosave(const QString &reason)
+{
+    const QString suppressionReason = redbeamAutosaveSuppressionReason();
+    if (!suppressionReason.isEmpty()) {
+        redbeamLogAutosaveSuppressed(suppressionReason, reason);
+        return;
+    }
+
+    QString skipReason;
+    if (!redbeamCanAutosaveCurrentDocument(&skipReason)) {
+        if (skipReason == QLatin1String("cloud-synced-target")) {
+            redbeamLogAutosaveSuppressed(skipReason, reason);
+        }
+        if (m_redbeamAutosaveTimer && m_redbeamAutosaveTimer->isActive() && (skipReason == QLatin1String("clean") || skipReason == QLatin1String("external-modified") || skipReason == QLatin1String("target-read-only") || skipReason == QLatin1String("cloud-synced-target"))) {
+            redbeamPartSaveLog(QStringLiteral("autosave-cancel reason=%1").arg(skipReason));
+            m_redbeamAutosaveTimer->stop();
+        }
+        return;
+    }
+
+    if (!m_redbeamAutosaveTimer) {
+        return;
+    }
+
+    redbeamPartSaveLog(QStringLiteral("autosave-schedule reason=%1 delayMs=%2 target=%3").arg(reason).arg(RedbeamAutosaveDelayMs).arg(url().toDisplayString(QUrl::PreferLocalFile)));
+    m_redbeamAutosaveTimer->start(RedbeamAutosaveDelayMs);
+}
+
+void Part::redbeamRunAutosave()
+{
+    const QString suppressionReason = redbeamAutosaveSuppressionReason();
+    if (!suppressionReason.isEmpty()) {
+        redbeamLogAutosaveSuppressed(suppressionReason, QStringLiteral("timer"));
+        return;
+    }
+
+    QString skipReason;
+    if (!redbeamCanAutosaveCurrentDocument(&skipReason)) {
+        redbeamPartSaveLog(QStringLiteral("autosave-skip reason=%1").arg(skipReason));
+        return;
+    }
+
+    QScopedValueRollback<bool> autosaveGuard(m_redbeamAutosaveInProgress, true);
+    const QString target = url().toDisplayString(QUrl::PreferLocalFile);
+    redbeamPartSaveLog(QStringLiteral("autosave-start target=%1").arg(target));
+    const bool ok = saveAs(url(), RedbeamAutosaveNoPrompt);
+    redbeamPartSaveLog(QStringLiteral("autosave-%1 target=%2").arg(ok && !isModified() ? QStringLiteral("success") : QStringLiteral("failure"), target));
+}
+
 bool Part::saveFile()
 {
     if (!isModified()) {
@@ -2663,6 +3692,8 @@ static QUrl resolveSymlinksIfFileExists(const QUrl &saveUrl)
 
 bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
 {
+    const bool redbeamAutosave = flags.testFlag(RedbeamAutosaveNoPrompt);
+
     // TODO When we get different saving backends we need to query the backend
     // as to if it can save changes even if the open file has been modified,
     // since we only have poppler as saving backend for now we're skipping that check
@@ -2676,6 +3707,10 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     {
         const QFileInfo fi(localFilePath());
         if (fi.exists() && m_fileLastModified != fi.lastModified() && saveUrl == realUrl()) {
+            if (redbeamAutosave) {
+                redbeamPartSaveLog(QStringLiteral("autosave-skip reason=external-modified"));
+                return false;
+            }
             const int res = KMessageBox::warningTwoActionsCancel(widget(),
                                                                  xi18nc("@info",
                                                                         "The file <filename>%1</filename> has been modified by another program. If you save now, any "
@@ -2697,6 +3732,10 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
 
     bool hasUserAcceptedReload = false;
     if (m_documentOpenWithPassword) {
+        if (redbeamAutosave) {
+            redbeamPartSaveLog(QStringLiteral("autosave-skip reason=password-protected"));
+            return false;
+        }
         const int res = KMessageBox::warningContinueCancel(
             widget(),
             i18n("The current document is protected with a password.<br />In order to save, the file needs to be reloaded. You will be asked for the password again and your undo/redo history will be lost.<br />Do you want to continue?"),
@@ -2715,21 +3754,35 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     }
 
     bool setModifiedAfterSave = false;
+    bool redbeamAnnotationsStrippedForNativeSave = false;
+    bool redbeamSkipPostSaveReload = false;
+    bool redbeamRestoreAfterCopyAndSwap = false;
+    bool redbeamDirectSwapAfterCopySucceeded = false;
+    RedbeamPartViewportSnapshot redbeamSaveViewport;
 
     QString tmpFileName;
     // don't turn the file_copy that use this to a file_move
     // doesn't work on Windows
     bool deleteTmpFileName = false;
     {
-        // Own scope for the QTemporaryFile since we only care about the random name
-        // we need to destroy it so the file gets deleted otherwise windows will complain
-        // when trying to save over it because the file is still open
-        QTemporaryFile tf;
+        // Own scope for the QTemporaryFile since we only care about the random name.
+        // Give Poppler a .pdf suffix: some Windows/Poppler save paths report only a
+        // generic OpenOutputError against extensionless QTemporaryFile names.
+        // Destroy/close/remove it before pdfConverter writes, otherwise Windows may
+        // keep the temp handle locked.
+        QTemporaryFile tf(QDir::tempPath() + QLatin1String("/okular-redbeam-XXXXXX.pdf"));
+        tf.setAutoRemove(false);
         if (!tf.open()) {
-            KMessageBox::information(widget(), i18n("Could not open the temporary file for saving."));
+            if (redbeamAutosave) {
+                redbeamPartSaveLog(QStringLiteral("autosave-failure reason=temp-open-failed"));
+            } else {
+                KMessageBox::information(widget(), i18n("Could not open the temporary file for saving."));
+            }
             return false;
         }
         tmpFileName = tf.fileName();
+        tf.close();
+        QFile::remove(tmpFileName);
     }
 
     // Figure out the real save url, for symlinks we don't want to copy over the symlink but over the target file
@@ -2739,7 +3792,11 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     if (realSaveUrl.isLocalFile()) {
         const QFileInfo fi(realSaveUrl.toLocalFile());
         if (fi.exists() && !fi.isWritable()) {
-            KMessageBox::information(widget(), xi18nc("@info", "Could not overwrite <filename>%1</filename> because that file is read-only. Try saving to another location or changing that file's permissions.", realSaveUrl.toLocalFile()));
+            if (redbeamAutosave) {
+                redbeamPartSaveLog(QStringLiteral("autosave-skip reason=target-read-only target=%1").arg(realSaveUrl.toLocalFile()));
+            } else {
+                KMessageBox::information(widget(), xi18nc("@info", "Could not overwrite <filename>%1</filename> because that file is read-only. Try saving to another location or changing that file's permissions.", realSaveUrl.toLocalFile()));
+            }
             return false;
         }
     }
@@ -2750,6 +3807,10 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     // Does the user want a .okular archive?
     if (flags & SaveAsOkularArchive) {
         if (!hasUserAcceptedReload && !m_document->canSwapBackingFile()) {
+            if (redbeamAutosave) {
+                redbeamPartSaveLog(QStringLiteral("autosave-skip reason=archive-reload-required"));
+                return false;
+            }
             const int res = KMessageBox::warningContinueCancel(widget(),
                                                                i18n("After saving, the current document format requires the file to be reloaded. Your undo/redo history will be lost.<br />Do you want to continue?"),
                                                                i18n("Save - Warning"),
@@ -2766,7 +3827,11 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
         }
 
         if (!m_document->saveDocumentArchive(tmpFileName)) {
-            KMessageBox::information(widget(), i18n("File could not be saved in '%1'. Try to save it to another location.", tmpFileName));
+            if (redbeamAutosave) {
+                redbeamPartSaveLog(QStringLiteral("autosave-failure reason=archive-save-failed tmp=%1").arg(tmpFileName));
+            } else {
+                KMessageBox::information(widget(), i18n("File could not be saved in '%1'. Try to save it to another location.", tmpFileName));
+            }
             return false;
         }
 
@@ -2785,6 +3850,10 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
             listOfwontSaves << i18n("User annotations");
         }
         if (!listOfwontSaves.isEmpty()) {
+            if (redbeamAutosave) {
+                redbeamPartSaveLog(QStringLiteral("autosave-skip reason=native-data-loss items=%1").arg(listOfwontSaves.join(QLatin1Char(','))));
+                return false;
+            }
             if (saveUrl == url()) {
                 // Save
                 const QString warningMessageString = i18n("You are about to save changes, but the current file format does not support saving the following elements. Please use the <i>Okular document archive</i> format to preserve them.");
@@ -2830,17 +3899,72 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
         }
 
         if (m_document->canSaveChanges()) {
-            // If the generator supports saving changes, save them
+            // If the generator supports saving changes, save them.
+            // Redbeam stores its authoritative project payload in hidden
+            // annotations, then strips visible Redbeam annotations before
+            // native PDF conversion so fragile closed polygon annotations do
+            // not crash the Poppler converter. The payload recreates them on
+            // reopen.
+            if (m_redbeamScopePanel) {
+                redbeamSaveViewport = redbeamPartCaptureViewport(m_document, m_pageView);
+                redbeamPartSaveLog(QStringLiteral("prepare-enter target=%1 tmp=%2 viewportValid=%3 page=%4 h=%5 v=%6")
+                                       .arg(realSaveUrl.toDisplayString(),
+                                            tmpFileName,
+                                            redbeamSaveViewport.valid ? QStringLiteral("true") : QStringLiteral("false"))
+                                       .arg(redbeamSaveViewport.viewport.pageNumber)
+                                       .arg(redbeamSaveViewport.horizontalScroll)
+                                       .arg(redbeamSaveViewport.verticalScroll));
+                redbeamAnnotationsStrippedForNativeSave = m_redbeamScopePanel->prepareManagedAnnotationsForNativeSave();
+                redbeamPartSaveLog(QStringLiteral("prepare-exit stripped=%1").arg(redbeamAnnotationsStrippedForNativeSave ? QStringLiteral("true") : QStringLiteral("false")));
+            }
 
             QString errorText;
+            redbeamPartSaveLog(QStringLiteral("saveChanges-enter stripped=%1").arg(redbeamAnnotationsStrippedForNativeSave ? QStringLiteral("true") : QStringLiteral("false")));
             if (!m_document->saveChanges(tmpFileName, &errorText)) {
-                if (errorText.isEmpty()) {
+                redbeamPartSaveLog(QStringLiteral("saveChanges-fail tmp=%1 exists=%2 size=%3 error=%4")
+                                       .arg(tmpFileName)
+                                       .arg(QFile::exists(tmpFileName) ? QStringLiteral("true") : QStringLiteral("false"))
+                                       .arg(QFile::exists(tmpFileName) ? QFileInfo(tmpFileName).size() : -1)
+                                       .arg(errorText));
+                if (redbeamAnnotationsStrippedForNativeSave && m_redbeamScopePanel) {
+                    m_redbeamScopePanel->restoreManagedAnnotationsFromPayload();
+                }
+                QFile::remove(tmpFileName);
+                if (redbeamAutosave) {
+                    redbeamPartSaveLog(QStringLiteral("autosave-failure reason=saveChanges tmp=%1 error=%2").arg(tmpFileName, errorText));
+                } else if (errorText.isEmpty()) {
                     KMessageBox::information(widget(), i18n("File could not be saved in '%1'. Try to save it to another location.", tmpFileName));
                 } else {
                     KMessageBox::information(widget(), i18n("File could not be saved in '%1'. %2", tmpFileName, errorText));
                 }
 
                 return false;
+            }
+            redbeamPartSaveLog(QStringLiteral("saveChanges-ok tmp=%1").arg(tmpFileName));
+
+            if (redbeamAnnotationsStrippedForNativeSave && m_redbeamScopePanel) {
+                // The temp PDF already contains the authoritative embedded Redbeam payload.
+                const QFileInfo targetInfo(realSaveUrl.toLocalFile());
+                const QFileInfo currentInfo(url().toLocalFile());
+                redbeamSkipPostSaveReload = realSaveUrl.isLocalFile() && url().isLocalFile() && targetInfo.canonicalFilePath() == currentInfo.canonicalFilePath();
+
+                if (redbeamSkipPostSaveReload) {
+                    // Same-file Redbeam saves must not leave Poppler pointing at the old
+                    // file after we overwrite it. That stale backing state is what makes
+                    // the *next* saveChanges() return OpenOutputError/zero-byte temp files.
+                    // Keep managed annotations stripped through the copy, swap Poppler to
+                    // the newly written file, then recreate Redbeam overlays from payload.
+                    redbeamRestoreAfterCopyAndSwap = true;
+                    redbeamPartSaveLog(QStringLiteral("restore-deferred same-file=true"));
+                } else {
+                    // Normal Save As: restore before copy because the current open document
+                    // is not being overwritten and does not need a same-file backing swap.
+                    redbeamPartSaveLog(QStringLiteral("restore-enter skipReload=false"));
+                    m_redbeamScopePanel->restoreManagedAnnotationsFromPayload();
+                    redbeamPartRestoreViewport(m_document, m_pageView, redbeamSaveViewport, QStringLiteral("save-restore-before-copy"));
+                    redbeamPartSaveLog(QStringLiteral("restore-exit"));
+                    redbeamAnnotationsStrippedForNativeSave = false;
+                }
             }
 
             copyJob = KIO::file_copy(QUrl::fromLocalFile(tmpFileName), realSaveUrl, -1, KIO::Overwrite);
@@ -2856,7 +3980,11 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
                 // extract and give us the real file
 
                 if (!m_document->extractArchivedFile(tmpFileName)) {
-                    KMessageBox::information(widget(), i18n("File could not be saved in '%1'. Try to save it to another location.", tmpFileName));
+                    if (redbeamAutosave) {
+                        redbeamPartSaveLog(QStringLiteral("autosave-failure reason=archive-extract-failed tmp=%1").arg(tmpFileName));
+                    } else {
+                        KMessageBox::information(widget(), i18n("File could not be saved in '%1'. Try to save it to another location.", tmpFileName));
+                    }
                     return false;
                 }
 
@@ -2877,7 +4005,11 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
                             srcUrl = KUrl::fromPath(tempFile->fileName());
 #else
                         const QString msg = i18n("Okular cannot copy %1 to the specified location.\n\nThe document does not exist anymore.", localFilePath());
-                        KMessageBox::error(widget(), msg);
+                        if (redbeamAutosave) {
+                            redbeamPartSaveLog(QStringLiteral("autosave-failure reason=source-missing path=%1").arg(localFilePath()));
+                        } else {
+                            KMessageBox::error(widget(), msg);
+                        }
                         return false;
 #endif
                     } else {
@@ -2911,8 +4043,45 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     };
 
     KJobWidgets::setWindow(copyJob, widget());
-    if (!copyJob->exec()) {
-        KMessageBox::information(widget(), i18n("File could not be saved in '%1'. Error: '%2'. Try to save it to another location.", saveUrl.toDisplayString(), copyJob->errorString()));
+    redbeamPartSaveLog(QStringLiteral("copy-enter"));
+    bool copySucceeded = copyJob->exec();
+    redbeamPartSaveLog(QStringLiteral("copy-exit ok=%1").arg(copySucceeded ? QStringLiteral("true") : QStringLiteral("false")));
+    QString copyErrorString = copyJob->errorString();
+    QString fallbackErrorString;
+    if (!copySucceeded && realSaveUrl.isLocalFile() && QFile::exists(tmpFileName)) {
+        const QString targetPath = realSaveUrl.toLocalFile();
+        const QString stagingPath = targetPath + QStringLiteral(".redbeam-save-tmp");
+        QFile::remove(stagingPath);
+        if (!QFile::copy(tmpFileName, stagingPath)) {
+            fallbackErrorString = i18n("Fallback copy to '%1' also failed.", stagingPath);
+        } else if (QFile::exists(targetPath) && !QFile::remove(targetPath)) {
+            fallbackErrorString = i18n("Fallback could not replace '%1'. Windows is likely still locking the destination PDF.", targetPath);
+            QFile::remove(stagingPath);
+        } else if (!QFile::rename(stagingPath, targetPath)) {
+            if (QFile::copy(stagingPath, targetPath)) {
+                QFile::remove(stagingPath);
+                copySucceeded = true;
+                copyErrorString.clear();
+            } else {
+                fallbackErrorString = i18n("Fallback could not rename '%1' to '%2'. The saved PDF was left at '%1'.", stagingPath, targetPath);
+            }
+        } else {
+            copySucceeded = true;
+            copyErrorString.clear();
+        }
+    }
+
+    if (!copySucceeded) {
+        const QString details = fallbackErrorString.isEmpty() ? copyErrorString : i18n("%1 %2", copyErrorString, fallbackErrorString);
+        if (redbeamAutosave) {
+            redbeamPartSaveLog(QStringLiteral("autosave-failure reason=copy target=%1 error=%2").arg(saveUrl.toDisplayString(), details));
+        } else {
+            KMessageBox::information(widget(), i18n("File could not be saved in '%1'. Error: '%2'. Try Save As to a new file, or close anything else that may be locking the destination PDF.", saveUrl.toDisplayString(), details));
+        }
+
+        if (redbeamAnnotationsStrippedForNativeSave && m_redbeamScopePanel) {
+            m_redbeamScopePanel->restoreManagedAnnotationsFromPayload();
+        }
 
         // Restore watcher
         if (url().isLocalFile()) {
@@ -2925,6 +4094,31 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     }
     deleteTmpFileFunction();
 
+    if (redbeamRestoreAfterCopyAndSwap && m_redbeamScopePanel) {
+        if (m_document->canSwapBackingFile() && !m_documentOpenWithPassword && realSaveUrl.isLocalFile()) {
+            // Redbeam restore/remove operations add temporary undo commands that can make
+            // Document::swapBackingFile refuse to refresh page references. A save boundary
+            // is an acceptable point to clear that transient history for reliability.
+            m_document->clearHistory();
+            redbeamPartSaveLog(QStringLiteral("reload-direct-swap-enter path=%1").arg(realSaveUrl.toLocalFile()));
+            redbeamDirectSwapAfterCopySucceeded = m_document->swapBackingFile(realSaveUrl.toLocalFile(), realSaveUrl);
+            redbeamPartSaveLog(QStringLiteral("reload-direct-swap-exit ok=%1").arg(redbeamDirectSwapAfterCopySucceeded ? QStringLiteral("true") : QStringLiteral("false")));
+        } else {
+            redbeamPartSaveLog(QStringLiteral("reload-direct-swap-skip canSwap=%1 password=%2 local=%3")
+                                   .arg(m_document->canSwapBackingFile() ? QStringLiteral("true") : QStringLiteral("false"))
+                                   .arg(m_documentOpenWithPassword ? QStringLiteral("true") : QStringLiteral("false"))
+                                   .arg(realSaveUrl.isLocalFile() ? QStringLiteral("true") : QStringLiteral("false")));
+        }
+
+        redbeamPartSaveLog(QStringLiteral("restore-enter afterCopy=true directSwap=%1").arg(redbeamDirectSwapAfterCopySucceeded ? QStringLiteral("true") : QStringLiteral("false")));
+        m_redbeamScopePanel->restoreManagedAnnotationsFromPayload();
+        redbeamPartRestoreViewport(m_document, m_pageView, redbeamSaveViewport, QStringLiteral("save-restore-after-copy"));
+        redbeamPartSaveLog(QStringLiteral("restore-exit afterCopy=true"));
+        m_document->clearHistory();
+        redbeamAnnotationsStrippedForNativeSave = false;
+        redbeamRestoreAfterCopyAndSwap = false;
+    }
+
     m_document->setHistoryClean(true);
 
     if (m_document->isDocdataMigrationNeeded()) {
@@ -2934,10 +4128,20 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
     bool reloadedCorrectly = true;
 
     // Make the generator use the new file instead of the old one
-    if (m_document->canSwapBackingFile() && !m_documentOpenWithPassword) {
+    if (redbeamSkipPostSaveReload) {
+        redbeamPartSaveLog(QStringLiteral("reload-skip-redbeam-same-file directSwap=%1").arg(redbeamDirectSwapAfterCopySucceeded ? QStringLiteral("true") : QStringLiteral("false")));
+        if (url().isLocalFile()) {
+            const QFileInfo savedInfo(localFilePath());
+            if (savedInfo.exists()) {
+                m_fileLastModified = savedInfo.lastModified();
+                redbeamPartSaveLog(QStringLiteral("last-modified-refresh %1").arg(m_fileLastModified.toString(Qt::ISODateWithMs)));
+            }
+        }
+    } else if (m_document->canSwapBackingFile() && !m_documentOpenWithPassword) {
         QWidget *currentSidebarItem = m_sidebar->currentItem();
         // this calls openFile internally, which in turn actually calls
         // m_document->swapBackingFile() instead of the regular loadDocument
+        redbeamPartSaveLog(QStringLiteral("reload-swap-enter"));
         if (openUrl(saveUrl, true /* swapInsteadOfOpening */)) {
             if (setModifiedAfterSave) {
                 m_document->setHistoryClean(false);
@@ -2945,6 +4149,7 @@ bool Part::saveAs(const QUrl &saveUrl, SaveAsFlags flags)
         } else {
             reloadedCorrectly = false;
         }
+        redbeamPartSaveLog(QStringLiteral("reload-swap-exit ok=%1").arg(reloadedCorrectly ? QStringLiteral("true") : QStringLiteral("false")));
 
         if (m_sidebar->currentItem() != currentSidebarItem) {
             m_sidebar->setCurrentItem(currentSidebarItem);
@@ -3003,13 +4208,23 @@ void Part::checkNativeSaveDataLoss(bool *out_wontSaveForms, bool *out_wontSaveAn
     }
 
     if (!m_document->canSaveChanges(Document::SaveAnnotationsCapability)) {
-        /* Set wontSaveAnnotations only if there are local annotations */
+        /* Set wontSaveAnnotations only if there are unmanaged local annotations */
         const int pagecount = m_document->pages();
+        const auto isManagedRedbeamAnnotation = [](const Okular::Annotation *annotation) {
+            if (!annotation) {
+                return false;
+            }
+            const QString uniqueName = annotation->uniqueName();
+            return uniqueName.startsWith(QStringLiteral("redbeam-area-")) || uniqueName.startsWith(QStringLiteral("redbeam-cutout-")) || uniqueName.startsWith(QStringLiteral("redbeam-pattern-"))
+                || uniqueName.startsWith(QStringLiteral("redbeam-markup-")) || uniqueName.startsWith(QStringLiteral("redbeam-layout-baffle")) || uniqueName.startsWith(QStringLiteral("redbeam-layout-joint"))
+                || uniqueName.startsWith(QStringLiteral("redbeam-layout-endcap")) || uniqueName.startsWith(QStringLiteral("redbeam-layout-connector")) || uniqueName.startsWith(QStringLiteral("redbeam-measure-"))
+                || uniqueName.startsWith(QStringLiteral("redbeam-calibration"));
+        };
 
         for (int pageno = 0; pageno < pagecount; ++pageno) {
             const QList<Okular::Annotation *> annotations = m_document->page(pageno)->annotations();
             for (const Okular::Annotation *ann : annotations) {
-                if (!(ann->flags() & Okular::Annotation::External)) {
+                if (!(ann->flags() & Okular::Annotation::External) && !isManagedRedbeamAnnotation(ann)) {
                     wontSaveAnnotations = true;
                     break;
                 }
@@ -3520,6 +4735,15 @@ void Part::slotExportAs(QAction *act)
     }
 }
 
+void Part::slotRedbeamTakeoffExport()
+{
+    if (!m_redbeamScopePanel) {
+        KMessageBox::information(widget(), i18n("Redbeam scope panel is not available."));
+        return;
+    }
+    m_redbeamScopePanel->exportTakeoffPackage();
+}
+
 void Part::slotReload()
 {
     // stop the dirty handler timer, otherwise we may conflict with the
@@ -3839,12 +5063,74 @@ void Part::rebuildBookmarkMenu(bool unplugActions)
     m_nextBookmark->setEnabled(havebookmarks);
 }
 
+bool Part::canHandleCommandPaletteShortcut(QObject *receiver)
+{
+    QWidget *partWidget = widget();
+    if (!partWidget || !partWidget->isVisible() || !m_commandPalette || !m_commandPalette->isEnabled()) {
+        return false;
+    }
+
+    QWidget *partWindow = partWidget->window();
+    if (!partWindow || !partWindow->isActiveWindow() || QApplication::activeModalWidget()) {
+        return false;
+    }
+
+    const auto isInCommandPalette = [this](const QWidget *candidate) {
+        return candidate && m_commandPalettePopup && (candidate == m_commandPalettePopup || m_commandPalettePopup->isAncestorOf(candidate));
+    };
+    const auto isInThisPart = [partWidget](const QWidget *candidate) {
+        return candidate && (candidate == partWidget || partWidget->isAncestorOf(candidate));
+    };
+
+    QWidget *receiverWidget = qobject_cast<QWidget *>(receiver);
+    if (isInCommandPalette(receiverWidget) || isInThisPart(receiverWidget)) {
+        return true;
+    }
+
+    QWidget *focusWidget = QApplication::focusWidget();
+    if (focusWidget) {
+        return isInCommandPalette(focusWidget) || isInThisPart(focusWidget);
+    }
+
+    // After external AppActivate/SendKeys automation, Windows can deliver the
+    // key event to the active shell window before Qt restores a child focus
+    // widget. In that narrow no-focus case, let the one visible Part in the
+    // active window handle the palette shortcut.
+    return receiverWidget && receiverWidget->window() == partWindow;
+}
+
 bool Part::eventFilter(QObject *watched, QEvent *event)
 {
     switch (event->type()) {
+    case QEvent::ShortcutOverride: {
+        auto *keyEvent = static_cast<QKeyEvent *>(event);
+        if (isCommandPaletteShortcut(keyEvent) && canHandleCommandPaletteShortcut(watched)) {
+            event->accept();
+            return true;
+        }
+        break;
+    }
+    case QEvent::KeyPress: {
+        auto *keyEvent = static_cast<QKeyEvent *>(event);
+        if (isCommandPaletteShortcut(keyEvent) && canHandleCommandPaletteShortcut(watched)) {
+            event->accept();
+            if (!keyEvent->isAutoRepeat()) {
+                redbeamPartUiLog(QStringLiteral("command-palette-shortcut key=%1 document=%2")
+                                     .arg(keyEvent->key() == Qt::Key_K ? QStringLiteral("Ctrl+K") : QStringLiteral("Ctrl+P"))
+                                     .arg(realUrl().toDisplayString(QUrl::PreferLocalFile)));
+                slotShowCommandPalette();
+            }
+            return true;
+        }
+        break;
+    }
     case QEvent::ContextMenu: {
+        auto *menu = qobject_cast<QMenu *>(watched);
+        if (!menu) {
+            break;
+        }
+
         QContextMenuEvent *e = static_cast<QContextMenuEvent *>(event);
-        QMenu *menu = static_cast<QMenu *>(watched);
 
         QScopedPointer<QMenu> ctxMenu(new QMenu);
 

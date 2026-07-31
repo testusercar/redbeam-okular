@@ -7,10 +7,20 @@
 #include "toc.h"
 
 // qt/kde includes
+#include <QComboBox>
 #include <QContextMenuEvent>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLayout>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QSignalBlocker>
 #include <QTreeView>
+#include <QUrl>
 #include <qdom.h>
 
 #include <KLineEdit>
@@ -21,10 +31,31 @@
 
 // local includes
 #include "core/action.h"
+#include "core/annotations.h"
+#include "core/page.h"
 #include "gui/tocmodel.h"
 #include "ktreeviewsearchline.h"
 #include "pageitemdelegate.h"
 #include "settings.h"
+
+namespace
+{
+QString redbeamTocScopeSlug(const QString &value)
+{
+    QString slug = value.trimmed().toLower();
+    slug.replace(QRegularExpression(QStringLiteral("[^a-z0-9]+")), QStringLiteral("-"));
+    slug.remove(QRegularExpression(QStringLiteral("^-+|-+$")));
+    return slug.left(64);
+}
+
+QString redbeamTocDocumentFingerprint(const QString &documentPath)
+{
+    if (documentPath.isEmpty()) {
+        return QStringLiteral("no-document");
+    }
+    return QString::fromLatin1(QCryptographicHash::hash(documentPath.toUtf8(), QCryptographicHash::Sha1).toHex());
+}
+}
 
 TOC::TOC(QWidget *parent, Okular::Document *document)
     : QWidget(parent)
@@ -45,6 +76,13 @@ TOC::TOC(QWidget *parent, Okular::Document *document)
     m_searchLine->setRegularExpression(Okular::Settings::self()->contentsSearchRegularExpression());
     connect(m_searchLine, &KTreeViewSearchLine::searchOptionsChanged, this, &TOC::saveSearchOptions);
 
+    m_scopeFilterCombo = new QComboBox(this);
+    m_scopeFilterCombo->setToolTip(i18n("Show only Contents entries whose destination page has Redbeam markups for the selected scope."));
+    m_scopeFilterCombo->addItem(i18n("All Redbeam scopes"), QString());
+    m_scopeFilterCombo->setVisible(false);
+    connect(m_scopeFilterCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &TOC::slotScopeFilterChanged);
+    mainlay->addWidget(m_scopeFilterCombo);
+
     m_treeView = new QTreeView(this);
     mainlay->addWidget(m_treeView);
     m_model = new TOCModel(document, m_treeView);
@@ -52,7 +90,11 @@ TOC::TOC(QWidget *parent, Okular::Document *document)
     m_treeView->setSortingEnabled(false);
     m_treeView->setRootIsDecorated(true);
     m_treeView->setAlternatingRowColors(true);
-    m_treeView->setItemDelegate(new PageItemDelegate(m_treeView));
+    m_treeView->setTextElideMode(Qt::ElideRight);
+    m_treeView->setUniformRowHeights(true);
+    m_treeView->setIndentation(14);
+    m_treeView->setProperty("redbeamSingleLineContents", true);
+    m_treeView->setItemDelegate(new PageItemDelegate(m_treeView, m_document));
     m_treeView->header()->hide();
     m_treeView->setSelectionBehavior(QAbstractItemView::SelectRows);
     connect(m_treeView, &QTreeView::clicked, this, &TOC::slotExecuted);
@@ -81,17 +123,50 @@ void TOC::notifySetup(const QList<Okular::Page *> & /*pages*/, int setupFlags)
             // Make sure we clear the reload old model data
             m_model->setOldModelData(nullptr, QList<QModelIndex>());
         }
+        refreshScopeFilterCombo();
         Q_EMIT hasTOC(false);
         return;
     }
 
     m_model->fill(syn);
+    refreshScopeFilterCombo();
+    applyScopeFilter();
     Q_EMIT hasTOC(!m_model->isEmpty());
 }
 
 void TOC::notifyCurrentPageChanged(int, int)
 {
     m_model->setCurrentViewport(m_document->viewport());
+    refreshScopeFilterCombo();
+    applyScopeFilter();
+}
+
+void TOC::notifyPageChanged(int page, int flags)
+{
+    if (!(flags & Okular::DocumentObserver::Annotations) || !m_treeView) {
+        return;
+    }
+
+    if (auto *delegate = qobject_cast<PageItemDelegate *>(m_treeView->itemDelegate())) {
+        delegate->clearScopeMarkerCache(page);
+    }
+    refreshScopeFilterCombo();
+    applyScopeFilter();
+    m_treeView->viewport()->update();
+}
+
+void TOC::notifyContentsCleared(int flags)
+{
+    if (!(flags & Okular::DocumentObserver::Annotations) || !m_treeView) {
+        return;
+    }
+
+    if (auto *delegate = qobject_cast<PageItemDelegate *>(m_treeView->itemDelegate())) {
+        delegate->clearScopeMarkerCache();
+    }
+    refreshScopeFilterCombo();
+    applyScopeFilter();
+    m_treeView->viewport()->update();
 }
 
 void TOC::prepareForReload()
@@ -123,6 +198,8 @@ void TOC::finishReload()
 {
     m_treeView->setModel(m_model);
     m_model->setParent(m_treeView);
+    refreshScopeFilterCombo();
+    applyScopeFilter();
 }
 
 QList<QModelIndex> TOC::expandedNodes(const QModelIndex &parent) const
@@ -175,6 +252,98 @@ void TOC::saveSearchOptions()
     Okular::Settings::setContentsSearchRegularExpression(m_searchLine->regularExpression());
     Okular::Settings::setContentsSearchCaseSensitive(m_searchLine->caseSensitivity() == Qt::CaseSensitive ? true : false);
     Okular::Settings::self()->save();
+}
+
+void TOC::slotScopeFilterChanged()
+{
+    applyScopeFilter();
+}
+
+void TOC::refreshScopeFilterCombo()
+{
+    if (!m_scopeFilterCombo || !m_document) {
+        return;
+    }
+
+    const QString currentScope = m_scopeFilterCombo->currentData().toString();
+    QSignalBlocker blocker(m_scopeFilterCombo);
+    m_scopeFilterCombo->clear();
+    m_scopeFilterCombo->addItem(i18n("All Redbeam scopes"), QString());
+
+    const QString documentPath = m_document->currentDocument().toDisplayString(QUrl::PreferLocalFile);
+    QSettings settings;
+    const QByteArray raw = settings.value(QStringLiteral("Redbeam/ScopeSidebar/%1/scopes").arg(redbeamTocDocumentFingerprint(documentPath))).toByteArray();
+    const QJsonArray scopes = QJsonDocument::fromJson(raw).array();
+    for (const QJsonValue &value : scopes) {
+        const QJsonObject object = value.toObject();
+        const QString id = object.value(QStringLiteral("id")).toString();
+        const QString label = object.value(QStringLiteral("label")).toString();
+        if (id.isEmpty() || label.isEmpty()) {
+            continue;
+        }
+        m_scopeFilterCombo->addItem(label, redbeamTocScopeSlug(id));
+    }
+
+    const int restoredIndex = m_scopeFilterCombo->findData(currentScope);
+    m_scopeFilterCombo->setCurrentIndex(restoredIndex >= 0 ? restoredIndex : 0);
+    m_scopeFilterCombo->setVisible(m_scopeFilterCombo->count() > 1);
+}
+
+void TOC::applyScopeFilter()
+{
+    if (!m_scopeFilterCombo || !m_model || !m_treeView) {
+        return;
+    }
+
+    const QString scopeSlug = m_scopeFilterCombo->currentData().toString();
+    const int rows = m_model->rowCount(QModelIndex());
+    for (int row = 0; row < rows; ++row) {
+        const QModelIndex index = m_model->index(row, 0, QModelIndex());
+        const bool match = indexOrChildMatchesScope(index, scopeSlug);
+        const bool hide = !scopeSlug.isEmpty() && !match;
+        m_treeView->setRowHidden(row, QModelIndex(), hide);
+    }
+}
+
+bool TOC::indexOrChildMatchesScope(const QModelIndex &index, const QString &scopeSlug) const
+{
+    if (!index.isValid()) {
+        return false;
+    }
+
+    bool ok = false;
+    const int pageIndex = index.data(TOCModel::PageRole).toString().toInt(&ok) - 1;
+    if (ok && pageContainsScope(pageIndex, scopeSlug)) {
+        return true;
+    }
+
+    const int childRows = m_model->rowCount(index);
+    bool childMatch = false;
+    for (int row = 0; row < childRows; ++row) {
+        const QModelIndex child = m_model->index(row, 0, index);
+        const bool match = indexOrChildMatchesScope(child, scopeSlug);
+        m_treeView->setRowHidden(row, index, !scopeSlug.isEmpty() && !match);
+        childMatch = childMatch || match;
+    }
+    return childMatch;
+}
+
+bool TOC::pageContainsScope(int pageIndex, const QString &scopeSlug) const
+{
+    if (!m_document || scopeSlug.isEmpty() || pageIndex < 0 || pageIndex >= static_cast<int>(m_document->pages())) {
+        return false;
+    }
+    const Okular::Page *page = m_document->page(pageIndex);
+    if (!page) {
+        return false;
+    }
+    const QString marker = QStringLiteral("-scope-%1-").arg(scopeSlug);
+    for (const Okular::Annotation *annotation : page->annotations()) {
+        if (annotation && annotation->uniqueName().contains(marker) && annotation->uniqueName().startsWith(QStringLiteral("redbeam-"))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void TOC::contextMenuEvent(QContextMenuEvent *e)

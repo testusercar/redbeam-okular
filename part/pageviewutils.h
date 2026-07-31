@@ -116,11 +116,14 @@ protected:
 private:
     QRect computeTextRect(const QString &message, int extra_width) const;
     void computeSizeAndResize();
+    void showFullMessage();
     QString m_message;
     QString m_details;
     QIcon m_symbol;
+    Icon m_icon = Info;
     QTimer *m_timer;
     int m_lineSpacing;
+    bool m_contentClipped = false;
 };
 
 #endif

@@ -9,6 +9,7 @@
 // qt / kde includes
 #include <QApplication>
 #include <QDebug>
+#include <QFontMetrics>
 #include <QIcon>
 #include <QPainter>
 #include <QPalette>
@@ -32,6 +33,7 @@
 #include "guiutils.h"
 #include "settings.h"
 #include "settings_core.h"
+#include "part/redbeamoverlaymanager.h"
 
 Q_GLOBAL_STATIC_WITH_ARGS(QPixmap, busyPixmap, (QIcon::fromTheme(QLatin1String("okular")).pixmap(48)))
 
@@ -43,6 +45,267 @@ inline QPen buildPen(const Okular::Annotation *ann, double width, const QColor &
     c.setAlphaF(ann->style().opacity());
     QPen p(QBrush(c), width, ann->style().lineStyle() == Okular::Annotation::Dashed ? Qt::DashLine : Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin);
     return p;
+}
+
+static bool redbeamAnnotationContentsMatch(const Okular::Annotation *annotation, const QString &needle)
+{
+    return annotation && annotation->contents().contains(QStringLiteral("Redbeam"), Qt::CaseInsensitive) && annotation->contents().contains(needle, Qt::CaseInsensitive);
+}
+
+static bool redbeamIsCutoutAnnotation(const Okular::Annotation *annotation)
+{
+    if (!annotation) {
+        return false;
+    }
+    const QString uniqueName = annotation->uniqueName();
+    return uniqueName.startsWith(QStringLiteral("redbeam-cutout-")) || redbeamAnnotationContentsMatch(annotation, QStringLiteral("Cutout"));
+}
+
+static bool redbeamIsAreaMaskAnnotation(const Okular::Annotation *annotation)
+{
+    if (!annotation) {
+        return false;
+    }
+    const QString uniqueName = annotation->uniqueName();
+    return uniqueName.startsWith(QStringLiteral("redbeam-area-")) || redbeamAnnotationContentsMatch(annotation, QStringLiteral("Area"));
+}
+
+static bool redbeamIsMaskAnnotation(const Okular::Annotation *annotation)
+{
+    return redbeamIsAreaMaskAnnotation(annotation) || redbeamIsCutoutAnnotation(annotation);
+}
+
+static QPainterPath redbeamAnnotationPath(const Okular::Annotation *annotation, int scaledWidth, int scaledHeight, const QRect &scaledCrop)
+{
+    QPainterPath path;
+    if (!annotation) {
+        return path;
+    }
+
+    if (annotation->subType() == Okular::Annotation::ALine) {
+        const auto *line = static_cast<const Okular::LineAnnotation *>(annotation);
+        QList<Okular::NormalizedPoint> points = line->transformedLinePoints();
+        if (points.isEmpty()) {
+            points = line->linePoints();
+        }
+        if (!points.isEmpty()) {
+            path.moveTo(points.first().x * scaledWidth - scaledCrop.left(), points.first().y * scaledHeight - scaledCrop.top());
+            for (int i = 1; i < points.count(); ++i) {
+                path.lineTo(points[i].x * scaledWidth - scaledCrop.left(), points[i].y * scaledHeight - scaledCrop.top());
+            }
+            path.closeSubpath();
+        }
+        if (path.isEmpty()) {
+            const QRectF rect = annotation->transformedBoundingRectangle().geometry(scaledWidth, scaledHeight).translated(-scaledCrop.topLeft());
+            if (!rect.isEmpty()) {
+                path.addRect(rect);
+            }
+        }
+    } else if (annotation->subType() == Okular::Annotation::AGeom) {
+        const QRectF rect = annotation->transformedBoundingRectangle().geometry(scaledWidth, scaledHeight).translated(-scaledCrop.topLeft());
+        const auto *geom = static_cast<const Okular::GeomAnnotation *>(annotation);
+        if (geom->geometricalType() == Okular::GeomAnnotation::InscribedSquare) {
+            path.addRect(rect);
+        } else {
+            path.addEllipse(rect);
+        }
+    }
+
+    return path;
+}
+
+static QColor redbeamMaskFillColor(const Okular::Annotation *annotation)
+{
+    QColor color;
+    if (annotation->subType() == Okular::Annotation::ALine) {
+        const auto *line = static_cast<const Okular::LineAnnotation *>(annotation);
+        color = line->lineInnerColor().isValid() ? line->lineInnerColor() : line->style().color();
+    } else if (annotation->subType() == Okular::Annotation::AGeom) {
+        const auto *geom = static_cast<const Okular::GeomAnnotation *>(annotation);
+        color = geom->geometricalInnerColor().isValid() ? geom->geometricalInnerColor() : geom->style().color();
+    } else {
+        color = annotation->style().color();
+    }
+    if (!color.isValid()) {
+        color = QColor(QStringLiteral("#007eee"));
+    }
+    color.setAlphaF(qBound(0.04, annotation->style().opacity(), 0.26));
+    return color;
+}
+
+static QString redbeamAnnotationMeasurementLabel(const Okular::Annotation *annotation)
+{
+    if (!annotation) {
+        return QString();
+    }
+    QString contents = annotation->contents().simplified();
+    if (!contents.startsWith(QStringLiteral("Redbeam "), Qt::CaseInsensitive) || !contents.contains(QLatin1Char(':'))) {
+        return QString();
+    }
+    contents.remove(0, QStringLiteral("Redbeam ").size());
+    return contents;
+}
+
+static void redbeamDrawMeasurementLabel(QPainter *painter, const QPainterPath &path, const QString &label)
+{
+    if (!painter || path.isEmpty() || label.isEmpty()) {
+        return;
+    }
+
+    const QPointF center = path.boundingRect().center();
+    QFont labelFont = painter->font();
+    labelFont.setBold(true);
+    labelFont.setPointSizeF(qMax(7.0, labelFont.pointSizeF() > 0.0 ? labelFont.pointSizeF() * 0.88 : 8.0));
+
+    painter->save();
+    painter->setFont(labelFont);
+    const QFontMetricsF metrics(labelFont);
+    const QRectF textRect = metrics.boundingRect(label);
+    QRectF box(center.x() - textRect.width() / 2.0 - 5.0, center.y() - textRect.height() / 2.0 - 3.0, textRect.width() + 10.0, textRect.height() + 6.0);
+    QColor bg(Qt::white);
+    bg.setAlphaF(0.78);
+    QColor border(QStringLiteral("#1b5f9e"));
+    border.setAlphaF(0.85);
+    painter->setPen(QPen(border, 1.0));
+    painter->setBrush(bg);
+    painter->drawRoundedRect(box, 4.0, 4.0);
+    painter->setPen(QColor(QStringLiteral("#12324a")));
+    painter->drawText(box, Qt::AlignCenter, label);
+    painter->restore();
+}
+
+static QList<Okular::Annotation *> redbeamCombinedAnnotations(const QList<Okular::Annotation *> &bufferedAnnotations, const QList<Okular::Annotation *> &unbufferedAnnotations)
+{
+    QList<Okular::Annotation *> annotations = bufferedAnnotations;
+    annotations.append(unbufferedAnnotations);
+    return annotations;
+}
+
+static void redbeamDrawMaskAnnotations(QPainter *painter,
+                                       const QList<Okular::Annotation *> &bufferedAnnotations,
+                                       const QList<Okular::Annotation *> &unbufferedAnnotations,
+                                       int scaledWidth,
+                                       int scaledHeight,
+                                       const QRect &scaledCrop)
+{
+    if (!painter) {
+        return;
+    }
+
+    QList<Okular::Annotation *> annotations = redbeamCombinedAnnotations(bufferedAnnotations, unbufferedAnnotations);
+
+    QPainterPath cutoutPath;
+    for (const auto *annotation : std::as_const(annotations)) {
+        if (redbeamIsCutoutAnnotation(annotation)) {
+            cutoutPath = cutoutPath.united(redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop));
+        }
+    }
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing);
+
+    for (const auto *annotation : std::as_const(annotations)) {
+        if (!redbeamIsAreaMaskAnnotation(annotation)) {
+            continue;
+        }
+        const QPainterPath areaPath = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        if (areaPath.isEmpty()) {
+            continue;
+        }
+        const QPainterPath visibleArea = cutoutPath.isEmpty() ? areaPath : areaPath.subtracted(cutoutPath);
+        painter->setPen(QPen(annotation->style().color().isValid() ? annotation->style().color() : QColor(QStringLiteral("#007eee")), 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter->setBrush(redbeamMaskFillColor(annotation));
+        painter->drawPath(visibleArea);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawPath(areaPath);
+    }
+
+    for (const auto *annotation : std::as_const(annotations)) {
+        if (!redbeamIsCutoutAnnotation(annotation)) {
+            continue;
+        }
+        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        if (path.isEmpty()) {
+            continue;
+        }
+        QColor cutoutColor = annotation->style().color().isValid() ? annotation->style().color() : QColor(QStringLiteral("#ff6a00"));
+        cutoutColor.setAlphaF(0.95);
+        QPen cutoutPen(cutoutColor, 2, Qt::DashLine, Qt::RoundCap, Qt::RoundJoin);
+        cutoutPen.setDashPattern({6.0, 4.0});
+        painter->setPen(cutoutPen);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawPath(path);
+    }
+
+    for (const auto *annotation : std::as_const(annotations)) {
+        const QString label = redbeamAnnotationMeasurementLabel(annotation);
+        if (label.isEmpty()) {
+            continue;
+        }
+        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        redbeamDrawMeasurementLabel(painter, path, label);
+    }
+
+    painter->restore();
+}
+
+static void redbeamDrawMaskAnnotationOutlines(QPainter *painter,
+                                              const QList<Okular::Annotation *> &bufferedAnnotations,
+                                              const QList<Okular::Annotation *> &unbufferedAnnotations,
+                                              int scaledWidth,
+                                              int scaledHeight,
+                                              const QRect &scaledCrop)
+{
+    if (!painter) {
+        return;
+    }
+
+    const QList<Okular::Annotation *> annotations = redbeamCombinedAnnotations(bufferedAnnotations, unbufferedAnnotations);
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing);
+
+    for (const auto *annotation : std::as_const(annotations)) {
+        if (!redbeamIsAreaMaskAnnotation(annotation)) {
+            continue;
+        }
+        const QPainterPath areaPath = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        if (areaPath.isEmpty()) {
+            continue;
+        }
+        QColor color = annotation->style().color().isValid() ? annotation->style().color() : QColor(QStringLiteral("#007eee"));
+        color.setAlphaF(0.95);
+        painter->setPen(QPen(color, 2, Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawPath(areaPath);
+    }
+
+    for (const auto *annotation : std::as_const(annotations)) {
+        if (!redbeamIsCutoutAnnotation(annotation)) {
+            continue;
+        }
+        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        if (path.isEmpty()) {
+            continue;
+        }
+        QColor cutoutColor = annotation->style().color().isValid() ? annotation->style().color() : QColor(QStringLiteral("#ff6a00"));
+        cutoutColor.setAlphaF(0.95);
+        QPen cutoutPen(cutoutColor, 2, Qt::DashLine, Qt::SquareCap, Qt::MiterJoin);
+        cutoutPen.setDashPattern({6.0, 4.0});
+        painter->setPen(cutoutPen);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawPath(path);
+    }
+
+    for (const auto *annotation : std::as_const(annotations)) {
+        const QString label = redbeamAnnotationMeasurementLabel(annotation);
+        if (label.isEmpty()) {
+            continue;
+        }
+        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        redbeamDrawMeasurementLabel(painter, path, label);
+    }
+
+    painter->restore();
 }
 
 void PagePainter::paintPageOnPainter(QPainter *destPainter, const Okular::Page *page, Okular::DocumentObserver *observer, int flags, int scaledWidth, int scaledHeight, const QRect limits)
@@ -177,7 +440,7 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
                     continue;
                 }
 
-                if (annFlags & Okular::Annotation::ExternallyDrawn) {
+                if ((annFlags & Okular::Annotation::ExternallyDrawn) && !redbeamIsMaskAnnotation(ann)) {
                     // ExternallyDrawn annots are never rendered by PagePainter.
                     // Just paint the boundingRect if the annot is moved or resized.
                     if (annFlags & (Okular::Annotation::BeingMoved | Okular::Annotation::BeingResized)) {
@@ -372,6 +635,9 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
 
         // paint all buffered annotations in the page
         for (Okular::Annotation *a : std::as_const(bufferedAnnotations)) {
+            if (redbeamIsMaskAnnotation(a)) {
+                continue;
+            }
             const Okular::Annotation::SubType type = a->subType();
             QColor acolor = a->style().color();
             if (!acolor.isValid()) {
@@ -502,6 +768,9 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
     /** 5 -- MIXED FLOW. Draw ANNOTATIONS [OPAQUE ONES] on ACTIVE PAINTER  **/
     // iterate over annotations and paint AText, AGeom, AStamp
     for (Okular::Annotation *a : std::as_const(unbufferedAnnotations)) {
+        if (redbeamIsMaskAnnotation(a)) {
+            continue;
+        }
         // honor opacity settings on supported types
         const float opacity = a->style().color().alphaF() * a->style().opacity();
         // skip the annotation drawing if all the annotation is fully
@@ -544,7 +813,9 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
                 // Required as asking for a zero width pen results
                 // in a default width pen (1.0) being created
                 if (borderWidth != 0) {
-                    QPen pen(Qt::black, borderWidth);
+                    QColor borderColor = a->uniqueName().startsWith(QStringLiteral("redbeam-markup-callout")) && a->style().color().isValid() ? a->style().color() : QColor(Qt::black);
+                    borderColor.setAlpha(255);
+                    QPen pen(borderColor, borderWidth);
                     painter.setPen(pen);
                     painter.drawRect(0, 0, image.width() - 1, image.height() - 1);
                 }
@@ -603,7 +874,12 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
                     r.adjust(width, width, -width, -width);
                     const QColor color = geom->geometricalInnerColor();
                     mixedPainter->setPen(Qt::NoPen);
-                    mixedPainter->setBrush(QColor(color.red(), color.green(), color.blue(), opacity));
+                    if (redbeamIsCutoutAnnotation(geom)) {
+                        QColor hatchColor(color.red(), color.green(), color.blue(), std::max(72, int(opacity / 2)));
+                        mixedPainter->setBrush(QBrush(hatchColor, Qt::BDiagPattern));
+                    } else {
+                        mixedPainter->setBrush(QColor(color.red(), color.green(), color.blue(), opacity));
+                    }
                     if (geom->geometricalType() == Okular::GeomAnnotation::InscribedSquare) {
                         mixedPainter->drawRect(r);
                     } else {
@@ -631,6 +907,10 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
             mixedPainter->drawRect(annotBoundary);
         }
     }
+
+    redbeamDrawMaskAnnotations(mixedPainter, bufferedAnnotations, unbufferedAnnotations, scaledWidth, scaledHeight, scaledCrop);
+    RedbeamOverlayManager::paint(mixedPainter, page, scaledWidth, scaledHeight, scaledCrop);
+    redbeamDrawMaskAnnotationOutlines(mixedPainter, bufferedAnnotations, unbufferedAnnotations, scaledWidth, scaledHeight, scaledCrop);
 
     if (boundingRectOnlyAnn) {
         const QRect annotBoundary = boundingRectOnlyAnn->transformedBoundingRectangle().geometry(scaledWidth, scaledHeight).translated(-scaledCrop.topLeft());
@@ -1014,7 +1294,13 @@ LineAnnotPainter::LineAnnotPainter(const Okular::LineAnnotation *a, QSizeF pageS
     , linePen {buildPen(a, a->style().width(), a->style().color())}
 {
     if ((la->lineClosed() || la->transformedLinePoints().count() == 2) && la->lineInnerColor().isValid()) {
-        fillBrush = QBrush(la->lineInnerColor());
+        if (redbeamIsCutoutAnnotation(la)) {
+            QColor hatchColor = la->lineInnerColor();
+            hatchColor.setAlpha(72);
+            fillBrush = QBrush(hatchColor, Qt::BDiagPattern);
+        } else {
+            fillBrush = QBrush(la->lineInnerColor());
+        }
     }
 }
 

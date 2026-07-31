@@ -270,9 +270,11 @@ void AnnotationActionHandlerPrivate::updateConfigActions(const QString &annotTyp
     const bool isInlineNote = annotType == QStringLiteral("note-inline");
     const bool isText = isInlineNote || isTypewriter;
     const bool isPolygon = annotType == QStringLiteral("polygon");
+    const bool isPolyline = annotType == QStringLiteral("polyline");
+    const bool isDimension = annotType == QStringLiteral("dimension");
     const bool isShape = annotType == QStringLiteral("rectangle") || annotType == QStringLiteral("ellipse") || isPolygon;
     const bool isStraightLine = annotType == QStringLiteral("straight-line");
-    const bool isLine = annotType == QStringLiteral("ink") || isStraightLine;
+    const bool isLine = annotType == QStringLiteral("ink") || isStraightLine || isPolyline || isDimension;
     const bool isStamp = annotType == QStringLiteral("stamp");
 
     if (isTypewriter) {
@@ -288,7 +290,7 @@ void AnnotationActionHandlerPrivate::updateConfigActions(const QString &annotTyp
     aInnerColor->setEnabled(isShape);
     aOpacity->setEnabled(isAnnotationSelected);
     aFont->setEnabled(isText);
-    aConstrainRatioAndAngle->setEnabled(isStraightLine || isShape);
+    aConstrainRatioAndAngle->setEnabled(isStraightLine || isShape || isPolyline || isDimension);
     aAdvancedSettings->setEnabled(isAnnotationSelected);
 
     // set tooltips
@@ -330,7 +332,7 @@ void AnnotationActionHandlerPrivate::updateConfigActions(const QString &annotTyp
         aFont->setToolTip(i18nc("@info:tooltip", "Annotation font (Current annotation has no font)"));
     }
 
-    if (isStraightLine || isPolygon) {
+    if (isStraightLine || isPolygon || isPolyline || isDimension) {
         aConstrainRatioAndAngle->setToolTip(i18nc("@info:tooltip", "Constrain line angle to 15° steps"));
     } else if (isShape) {
         aConstrainRatioAndAngle->setToolTip(i18nc("@info:tooltip", "Constrain shape ratio to 1:1"));
@@ -569,6 +571,8 @@ AnnotationActionHandler::AnnotationActionHandler(PageViewAnnotator *parent, KAct
     KToggleAction *aRectangle = new KToggleAction(QIcon::fromTheme(QStringLiteral("draw-rectangle")), i18nc("@action:intoolbar Annotation tool", "Rectangle"), this);
     KToggleAction *aEllipse = new KToggleAction(QIcon::fromTheme(QStringLiteral("draw-ellipse")), i18nc("@action:intoolbar Annotation tool", "Ellipse"), this);
     KToggleAction *aPolygon = new KToggleAction(QIcon::fromTheme(QStringLiteral("draw-polyline")), i18nc("@action:intoolbar Annotation tool", "Polygon"), this);
+    KToggleAction *aPolyline = new KToggleAction(QIcon::fromTheme(QStringLiteral("draw-polyline")), i18nc("@action:intoolbar Annotation tool", "Polyline"), this);
+    KToggleAction *aDimension = new KToggleAction(QIcon::fromTheme(QStringLiteral("measure")), i18nc("@action:intoolbar Annotation tool", "Dimension"), this);
     d->aGeomShapes = new ToggleActionMenu(i18nc("@action", "Geometrical shapes"), this);
     d->aGeomShapes->setEnabled(true); // Need to explicitly set this once, or refreshActions() in part.cpp will disable this action
     d->aGeomShapes->setPopupMode(QToolButton::MenuButtonPopup);
@@ -577,6 +581,8 @@ AnnotationActionHandler::AnnotationActionHandler(PageViewAnnotator *parent, KAct
     d->aGeomShapes->addAction(aRectangle);
     d->aGeomShapes->addAction(aEllipse);
     d->aGeomShapes->addAction(aPolygon);
+    d->aGeomShapes->addAction(aPolyline);
+    d->aGeomShapes->addAction(aDimension);
     d->aGeomShapes->setDefaultAction(aArrow);
     connect(d->aGeomShapes->menu(), &QMenu::triggered, d->aGeomShapes, &ToggleActionMenu::setDefaultAction);
 
@@ -596,6 +602,8 @@ AnnotationActionHandler::AnnotationActionHandler(PageViewAnnotator *parent, KAct
     d->agTools->addAction(aRectangle);
     d->agTools->addAction(aEllipse);
     d->agTools->addAction(aPolygon);
+    d->agTools->addAction(aPolyline);
+    d->agTools->addAction(aDimension);
 
     d->textTools.append(aHighlighter);
     d->textTools.append(aUnderline);
@@ -736,6 +744,8 @@ AnnotationActionHandler::AnnotationActionHandler(PageViewAnnotator *parent, KAct
     ac->addAction(QStringLiteral("annotation_rectangle"), aRectangle);
     ac->addAction(QStringLiteral("annotation_ellipse"), aEllipse);
     ac->addAction(QStringLiteral("annotation_polygon"), aPolygon);
+    ac->addAction(QStringLiteral("annotation_polyline"), aPolyline);
+    ac->addAction(QStringLiteral("annotation_dimension"), aDimension);
     ac->addAction(QStringLiteral("annotation_geometrical_shape"), d->aGeomShapes);
     ac->addAction(QStringLiteral("annotation_stamp"), d->aStamp);
     ac->addAction(QStringLiteral("annotation_favorites"), d->aQuickTools);
@@ -801,6 +811,24 @@ void AnnotationActionHandler::setupAnnotationToolBarVisibilityAction()
     connect(primaryAnnotationToolBar, &QToolBar::visibilityChanged, d->aToolBarVisibility, &QAction::setChecked, Qt::UniqueConnection);
     connect(d->aToolBarVisibility, &QAction::toggled, primaryAnnotationToolBar, &KToolBar::setVisible, Qt::UniqueConnection);
     d->aShowToolBar->setEnabled(!primaryAnnotationToolBar->isVisible());
+}
+
+bool AnnotationActionHandler::activateBuiltinTool(int toolId)
+{
+    if (toolId <= 0) {
+        return false;
+    }
+
+    const QList<QAction *> tools = d->agTools->actions();
+    const int actionIndex = toolId - 1;
+    if (actionIndex >= 0 && actionIndex < tools.size()) {
+        if (QAction *action = tools.at(actionIndex)) {
+            action->setChecked(true);
+        }
+    }
+
+    d->selectTool(toolId);
+    return true;
 }
 
 void AnnotationActionHandler::reparseBuiltinToolsConfig()

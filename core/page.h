@@ -142,6 +142,12 @@ public:
     bool hasPixmap(DocumentObserver *observer, int width = -1, int height = -1, const NormalizedRect &rect = NormalizedRect()) const;
 
     /**
+     * Returns the closest rendered pixmap available for page-content snapping.
+     * Redbeam-only helper; the returned pixmap is owned by the page.
+     */
+    const QPixmap *redbeamNearestPixmap(DocumentObserver *observer, int width, int height) const;
+
+    /**
      * Sets the size of the page (in screen pixels) if there is a TilesManager.
      */
     void setPageSize(DocumentObserver *observer, int width, int height);

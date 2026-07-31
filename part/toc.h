@@ -15,6 +15,7 @@
 #include "okularpart_export.h"
 
 class QModelIndex;
+class QComboBox;
 class QTreeView;
 class KTreeViewSearchLine;
 class TOCModel;
@@ -37,6 +38,8 @@ public:
     // inherited from DocumentObserver
     void notifySetup(const QList<Okular::Page *> &pages, int setupFlags) override;
     void notifyCurrentPageChanged(int previous, int current) override;
+    void notifyPageChanged(int page, int flags) override;
+    void notifyContentsCleared(int flags) override;
 
     void reparseConfig();
 
@@ -57,16 +60,22 @@ Q_SIGNALS:
 private Q_SLOTS:
     void slotExecuted(const QModelIndex &);
     void saveSearchOptions();
+    void slotScopeFilterChanged();
 
 protected:
     void contextMenuEvent(QContextMenuEvent *e) override;
 
 private:
     QList<QModelIndex> expandedNodes(const QModelIndex &parent = QModelIndex()) const;
+    void refreshScopeFilterCombo();
+    void applyScopeFilter();
+    bool indexOrChildMatchesScope(const QModelIndex &index, const QString &scopeSlug) const;
+    bool pageContainsScope(int pageIndex, const QString &scopeSlug) const;
 
     Okular::Document *m_document;
     QTreeView *m_treeView;
     KTreeViewSearchLine *m_searchLine;
+    QComboBox *m_scopeFilterCombo;
     TOCModel *m_model;
 };
 

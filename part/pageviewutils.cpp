@@ -11,9 +11,18 @@
 
 // qt/kde includes
 #include <QApplication>
+#include <QClipboard>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QGuiApplication>
 #include <QMenu>
 #include <QPainter>
+#include <QPlainTextEdit>
+#include <QPushButton>
 #include <QTimer>
+#include <QVBoxLayout>
+
+#include <KLocalizedString>
 
 // local includes
 #include "core/form.h"
@@ -220,8 +229,10 @@ void PageViewMessage::display(const QString &message, const QString &details, Ic
     // set text
     m_message = message;
     m_details = details;
+    m_icon = icon;
     // reset vars
     m_lineSpacing = 0;
+    m_contentClipped = false;
 
     // load icon (if set)
     m_symbol = QIcon();
@@ -265,6 +276,8 @@ void PageViewMessage::display(const QString &message, const QString &details, Ic
     qobject_cast<QAbstractScrollArea *>(parentWidget())->viewport()->installEventFilter(this);
 }
 
+static constexpr int PageViewMessageTextFlags = Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap | Qt::TextWrapAnywhere;
+
 QRect PageViewMessage::computeTextRect(const QString &message, int extra_width) const
 // Return the QRect which embeds the text
 {
@@ -274,8 +287,10 @@ QRect PageViewMessage::computeTextRect(const QString &message, int extra_width) 
        twice the mean width of a character to ensure that the bounding box is
        really smaller than the container.
      */
-    const int boundingWidth = qobject_cast<QAbstractScrollArea *>(parentWidget())->viewport()->width() - 20 - (extra_width > 0 ? 2 + extra_width : 0) - 2 * charSize;
-    QRect textRect = fontMetrics().boundingRect(0, 0, boundingWidth, 0, Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, message);
+    const QAbstractScrollArea *scrollArea = qobject_cast<QAbstractScrollArea *>(parentWidget());
+    const int viewportWidth = scrollArea && scrollArea->viewport() ? scrollArea->viewport()->width() : parentWidget()->width();
+    const int boundingWidth = qMax(120, viewportWidth - 20 - (extra_width > 0 ? 2 + extra_width : 0) - 2 * charSize);
+    QRect textRect = fontMetrics().boundingRect(0, 0, boundingWidth, 0, PageViewMessageTextFlags, message);
     textRect.translate(-textRect.left(), -textRect.top());
     textRect.adjust(0, 0, 2, 2);
 
@@ -307,8 +322,18 @@ void PageViewMessage::computeSizeAndResize()
         height = qMax(height, symbolSize);
     }
 
+    const QAbstractScrollArea *scrollArea = qobject_cast<QAbstractScrollArea *>(parentWidget());
+    const int viewportHeight = scrollArea && scrollArea->viewport() ? scrollArea->viewport()->height() : parentWidget()->height();
+    const int maxHeight = qMax(80, viewportHeight - 20);
+    const int wantedHeight = height + 8;
+    m_contentClipped = wantedHeight > maxHeight;
+    if (m_contentClipped) {
+        height = qMax(symbolSize, maxHeight - 8);
+        width = qMax(width, fontMetrics().horizontalAdvance(i18n("Click to show full message.")) + symbolSize + 12);
+    }
+
     // resize widget
-    resize(QRect(0, 0, width + 10, height + 8).size());
+    resize(QRect(0, 0, width + 10, qMin(wantedHeight, maxHeight)).size());
 
     // if the layout is RtL, we can move it to the right place only after we
     // know how much size it will take
@@ -341,9 +366,11 @@ void PageViewMessage::paintEvent(QPaintEvent * /* e */)
         detailsRect = computeTextRect(m_details, symbolSize);
     }
 
+    const int footerHeight = m_contentClipped ? fontMetrics().height() + 8 : 0;
     int textXOffset = 0,
         // add 2 to account for the reduced drawRoundedRect later
-        textYOffset = (geometry().height() - textRect.height() - detailsRect.height() - m_lineSpacing + 2) / 2, iconXOffset = 0, iconYOffset = !m_symbol.isNull() ? (geometry().height() - symbolSize) / 2 : 0, shadowOffset = 1;
+        textYOffset = qMax(4, (geometry().height() - footerHeight - textRect.height() - detailsRect.height() - m_lineSpacing + 2) / 2), iconXOffset = 0,
+        iconYOffset = !m_symbol.isNull() ? qMax(4, (geometry().height() - footerHeight - symbolSize) / 2) : 0, shadowOffset = 1;
 
     if (layoutDirection() == Qt::RightToLeft) {
         iconXOffset = 2 + textRect.width();
@@ -366,14 +393,53 @@ void PageViewMessage::paintEvent(QPaintEvent * /* e */)
 
     const int xStartPoint = 5 + textXOffset;
     const int yStartPoint = textYOffset;
-    const int textDrawingFlags = Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap;
+    const int textDrawingFlags = PageViewMessageTextFlags;
 
     // draw text
     painter.setPen(palette().color(QPalette::WindowText));
+    painter.setClipRect(QRect(0, 0, width(), height() - footerHeight));
     painter.drawText(xStartPoint, yStartPoint, textRect.width(), textRect.height(), textDrawingFlags, m_message);
     if (!m_details.isEmpty()) {
         painter.drawText(xStartPoint + shadowOffset, yStartPoint + textRect.height() + m_lineSpacing, textRect.width(), detailsRect.height(), textDrawingFlags, m_details);
     }
+    painter.setClipping(false);
+
+    if (m_contentClipped) {
+        const QRect footerRect(2, height() - footerHeight - 2, width() - 4, footerHeight);
+        QColor footerColor = palette().color(QPalette::Window);
+        footerColor.setAlpha(235);
+        painter.fillRect(footerRect.adjusted(1, 1, -1, -1), footerColor);
+        QPen footerPen(palette().color(QPalette::Mid));
+        painter.setPen(footerPen);
+        painter.drawLine(footerRect.topLeft(), footerRect.topRight());
+        painter.setPen(palette().color(QPalette::WindowText));
+        painter.drawText(footerRect.adjusted(6, 2, -6, -2), Qt::AlignLeft | Qt::AlignVCenter, i18n("Click to show full message."));
+    }
+}
+
+void PageViewMessage::showFullMessage()
+{
+    QDialog dialog(parentWidget());
+    dialog.setWindowTitle(m_icon == Error ? i18n("Error Details") : i18n("Message Details"));
+    dialog.resize(qMin(900, qMax(520, parentWidget() ? parentWidget()->width() * 2 / 3 : 640)), qMin(650, qMax(360, parentWidget() ? parentWidget()->height() * 2 / 3 : 420)));
+
+    auto *layout = new QVBoxLayout(&dialog);
+
+    auto *textEdit = new QPlainTextEdit(&dialog);
+    textEdit->setReadOnly(true);
+    textEdit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+    textEdit->setPlainText(m_details.isEmpty() ? m_message : m_message + QStringLiteral("\n\n") + m_details);
+    layout->addWidget(textEdit, 1);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    auto *copyButton = buttons->addButton(i18n("Copy"), QDialogButtonBox::ActionRole);
+    connect(copyButton, &QPushButton::clicked, &dialog, [textEdit]() {
+        QGuiApplication::clipboard()->setText(textEdit->toPlainText());
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::accept);
+    layout->addWidget(buttons);
+
+    dialog.exec();
 }
 
 void PageViewMessage::mousePressEvent(QMouseEvent * /*e*/)
@@ -381,5 +447,9 @@ void PageViewMessage::mousePressEvent(QMouseEvent * /*e*/)
     if (m_timer) {
         m_timer->stop();
     }
+    const bool hasMoreContent = m_contentClipped || !m_details.isEmpty();
     hide();
+    if (hasMoreContent) {
+        showFullMessage();
+    }
 }

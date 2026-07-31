@@ -22,13 +22,17 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QCursor>
 #include <QDesktopServices>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QEventLoop>
 #include <QGestureEvent>
 #include <QImage>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QLoggingCategory>
 #include <QMenu>
 #include <QMimeData>
@@ -401,6 +405,8 @@ PageView::PageView(QWidget *parent, Okular::Document *document)
     viewport()->setFocusPolicy(Qt::StrongFocus);
     viewport()->setAttribute(Qt::WA_OpaquePaintEvent);
     viewport()->setAttribute(Qt::WA_NoSystemBackground);
+    viewport()->setAttribute(Qt::WA_AcceptTouchEvents, false);
+    setAttribute(Qt::WA_AcceptTouchEvents, false);
     viewport()->setMouseTracking(true);
     viewport()->setAutoFillBackground(false);
 
@@ -412,7 +418,7 @@ PageView::PageView(QWidget *parent, Okular::Document *document)
     prop.setScrollMetric(QScrollerProperties::AcceleratingFlickMaximumTime, 0.2); // Workaround for QTBUG-88249 (non-flick gestures recognized as accelerating flick)
     prop.setScrollMetric(QScrollerProperties::HorizontalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
     prop.setScrollMetric(QScrollerProperties::VerticalOvershootPolicy, QScrollerProperties::OvershootAlwaysOff);
-    prop.setScrollMetric(QScrollerProperties::DragStartDistance, 0.0);
+    prop.setScrollMetric(QScrollerProperties::DragStartDistance, 0.015);
     d->scroller->setScrollerProperties(prop);
 
     connect(d->scroller, &QScroller::stateChanged, this, [this](QScroller::State s) { slotRequestVisiblePixmaps(s); });
@@ -983,6 +989,109 @@ QPointF PageView::contentAreaPoint(const QPointF pos) const
     return pos + contentAreaPosition();
 }
 
+PageViewAnnotator *PageView::annotator() const
+{
+    return d->annotator;
+}
+
+QJsonObject PageView::redbeamAutomationViewportState() const
+{
+    QJsonObject state;
+    state[QStringLiteral("viewportWidth")] = viewport()->width();
+    state[QStringLiteral("viewportHeight")] = viewport()->height();
+    state[QStringLiteral("contentX")] = horizontalScrollBar()->value();
+    state[QStringLiteral("contentY")] = verticalScrollBar()->value();
+    state[QStringLiteral("contentWidth")] = contentAreaWidth();
+    state[QStringLiteral("contentHeight")] = contentAreaHeight();
+    state[QStringLiteral("zoomFactor")] = d->zoomFactor;
+    state[QStringLiteral("zoomMode")] = static_cast<int>(d->zoomMode);
+
+    QJsonArray visiblePages;
+    const QRect viewportContentRect(contentAreaPosition(), viewport()->size());
+    for (const PageViewItem *item : std::as_const(d->items)) {
+        if (!item || !item->isVisible()) {
+            continue;
+        }
+        const QRect itemRect = item->uncroppedGeometry();
+        const QRect visibleRect = itemRect.intersected(viewportContentRect);
+        if (visibleRect.isEmpty()) {
+            continue;
+        }
+
+        QJsonObject pageObject;
+        pageObject[QStringLiteral("page")] = item->pageNumber();
+        pageObject[QStringLiteral("pageWidthPoints")] = item->page() ? item->page()->width() : 0.0;
+        pageObject[QStringLiteral("pageHeightPoints")] = item->page() ? item->page()->height() : 0.0;
+        pageObject[QStringLiteral("zoomFactor")] = item->zoomFactor();
+
+        QJsonObject itemGeometry;
+        itemGeometry[QStringLiteral("x")] = itemRect.x();
+        itemGeometry[QStringLiteral("y")] = itemRect.y();
+        itemGeometry[QStringLiteral("width")] = itemRect.width();
+        itemGeometry[QStringLiteral("height")] = itemRect.height();
+        pageObject[QStringLiteral("contentGeometry")] = itemGeometry;
+
+        QJsonObject viewportRect;
+        viewportRect[QStringLiteral("x")] = visibleRect.x() - horizontalScrollBar()->value();
+        viewportRect[QStringLiteral("y")] = visibleRect.y() - verticalScrollBar()->value();
+        viewportRect[QStringLiteral("width")] = visibleRect.width();
+        viewportRect[QStringLiteral("height")] = visibleRect.height();
+        pageObject[QStringLiteral("viewportRect")] = viewportRect;
+
+        QJsonObject normalizedRect;
+        normalizedRect[QStringLiteral("left")] = qBound(0.0, item->absToPageX(visibleRect.left()), 1.0);
+        normalizedRect[QStringLiteral("top")] = qBound(0.0, item->absToPageY(visibleRect.top()), 1.0);
+        normalizedRect[QStringLiteral("right")] = qBound(0.0, item->absToPageX(visibleRect.right()), 1.0);
+        normalizedRect[QStringLiteral("bottom")] = qBound(0.0, item->absToPageY(visibleRect.bottom()), 1.0);
+        pageObject[QStringLiteral("normalizedRect")] = normalizedRect;
+
+        visiblePages.append(pageObject);
+    }
+    state[QStringLiteral("visiblePages")] = visiblePages;
+    return state;
+}
+
+bool PageView::redbeamAutomationGoToPage(int page, bool fitPage)
+{
+    if (page < 0 || page >= d->items.count()) {
+        return false;
+    }
+
+    Okular::DocumentViewport viewport(page);
+    d->document->setViewport(viewport, nullptr, false, true);
+
+    if (fitPage) {
+        updateZoom(ZoomFitPage);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+        d->document->setViewport(viewport, nullptr, false, true);
+    }
+
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    return true;
+}
+
+bool PageView::redbeamAutomationCenterOn(int page, const QRectF &normalizedRect, double zoomFactor)
+{
+    if (page < 0 || page >= d->items.count()) {
+        return false;
+    }
+
+    if (zoomFactor > 0.0) {
+        d->zoomFactor = static_cast<float>(zoomFactor);
+        updateZoom(ZoomRefreshCurrent);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    }
+
+    Okular::DocumentViewport viewport(page);
+    viewport.rePos.enabled = true;
+    viewport.rePos.normalizedX = qBound(0.0, normalizedRect.center().x(), 1.0);
+    viewport.rePos.normalizedY = qBound(0.0, normalizedRect.center().y(), 1.0);
+    viewport.rePos.pos = Okular::DocumentViewport::Center;
+    d->document->setViewport(viewport, nullptr, false, true);
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+    return true;
+}
+
 QString PageViewPrivate::selectedText() const
 {
     if (pagesWithTextSelection.isEmpty()) {
@@ -1124,6 +1233,15 @@ void PageView::copyTextSelection(TextCopyMode mode) const
 
 void PageView::selectAll()
 {
+    if (d->mouseMode == Okular::Settings::EnumMouseMode::Browse && d->mouseAnnotation) {
+        const int currentPage = d->document ? d->document->currentPage() : -1;
+        const Okular::Page *page = currentPage >= 0 && d->document ? d->document->page(currentPage) : nullptr;
+        if (page && !page->annotations().isEmpty()) {
+            d->mouseAnnotation->selectPageAnnotations(currentPage);
+            return;
+        }
+    }
+
     for (const PageViewItem *item : std::as_const(d->items)) {
         std::unique_ptr<Okular::RegularAreaRect> area = textSelectionForItem(item);
         d->pagesWithTextSelection.insert(item->pageNumber());
@@ -1740,6 +1858,10 @@ void PageView::setCapability(ViewCapability capability, const QVariant &option)
 // BEGIN widget events
 bool PageView::event(QEvent *event)
 {
+    if (event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchUpdate || event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel) {
+        event->ignore();
+        return true;
+    }
     if (event->type() == QEvent::Gesture) {
         return gestureEvent(static_cast<QGestureEvent *>(event));
     } else if (event->type() == QEvent::NativeGesture) {
@@ -2097,6 +2219,12 @@ void PageView::keyPressEvent(QKeyEvent *e)
         return;
     }
 
+    if (d->annotator && d->annotator->active()) {
+        if (d->annotator->routeKeyEvent(e)) {
+            return;
+        }
+    }
+
     // move/scroll page by using keys
     // When the shift key is held down, scroll ten times faster
     int stepsize = (e->modifiers() & Qt::ShiftModifier) ? 10 : 1;
@@ -2251,6 +2379,9 @@ void PageView::continuousZoomEnd()
 {
     // request pixmaps since it was disabled during drag
     slotRequestVisiblePixmaps();
+    if (d->annotator && d->annotator->active()) {
+        d->annotator->resetSnapAfterViewTransform();
+    }
 
     // the cursor may now be over a link.. update it
     updateCursor();
@@ -2258,6 +2389,10 @@ void PageView::continuousZoomEnd()
 
 void PageView::mouseMoveEvent(QMouseEvent *e)
 {
+    if (e->source() != Qt::MouseEventNotSynthesized) {
+        e->ignore();
+        return;
+    }
     d->previousMouseMovePos = e->globalPosition();
 
     // don't perform any mouse action when no document is shown
@@ -2388,6 +2523,10 @@ void PageView::mouseMoveEvent(QMouseEvent *e)
 
 void PageView::mousePressEvent(QMouseEvent *e)
 {
+    if (e->source() != Qt::MouseEventNotSynthesized) {
+        e->ignore();
+        return;
+    }
     // don't perform any mouse action when no document is shown
     if (d->items.isEmpty()) {
         return;
@@ -2624,6 +2763,10 @@ void PageView::mousePressEvent(QMouseEvent *e)
 
 void PageView::mouseReleaseEvent(QMouseEvent *e)
 {
+    if (e->source() != Qt::MouseEventNotSynthesized) {
+        e->ignore();
+        return;
+    }
     // stop the drag scrolling
     d->dragScrollTimer.stop();
 
@@ -2709,6 +2852,9 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
             }
         } else if (rightButton && !d->mouseAnnotation->isModified()) {
             if (pageItem && pageItem == pageItemPressPos && ((d->mousePressPos - e->globalPosition()).manhattanLength() < QApplication::startDragDistance())) {
+                if (d->mouseAnnotation->routeRightClickEvent(pageItem, eventPos)) {
+                    return;
+                }
                 QMenu *menu = createProcessLinkMenu(pageItem, eventPos);
 
                 const QRect &itemRect = pageItem->uncroppedGeometry();
@@ -3290,7 +3436,13 @@ void PageView::mouseDoubleClickEvent(QMouseEvent *e)
 {
     if (e->button() == Qt::LeftButton) {
         const QPoint eventPos = contentAreaPoint(e->pos());
-        const PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
+        PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
+
+        if (d->annotator && d->annotator->active()) {
+            updateCursor(eventPos);
+            d->annotator->routeMouseEvent(e, pageItem);
+            return;
+        }
 
         if (pageItem) {
             // find out normalized mouse coords inside current item
@@ -4138,6 +4290,9 @@ void PageView::updateZoom(ZoomMode newZoomMode)
         d->blockViewport = prevState;
         // request pixmaps
         slotRequestVisiblePixmaps();
+        if (d->annotator && d->annotator->active()) {
+            d->annotator->resetSnapAfterViewTransform();
+        }
         // update zoom text
         updateZoomText();
         // update actions checked state
@@ -5346,6 +5501,16 @@ void PageView::showNoSigningCertificatesDialog(bool nonDateValidCerts)
 Okular::Document *PageView::document() const
 {
     return d->document;
+}
+
+PageViewItem *PageView::pageViewItemForPage(int pageNumber) const
+{
+    for (PageViewItem *item : d->items) {
+        if (item && item->pageNumber() == pageNumber) {
+            return item;
+        }
+    }
+    return nullptr;
 }
 
 #if HAVE_NEW_SIGNATURE_API

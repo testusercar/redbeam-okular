@@ -53,9 +53,46 @@ Okular::NormalizedRect buildBoundingRectangleForButtons(const QList<Okular::Form
     return boundingRect;
 }
 
+static Annotation *findAnnotationOnPage(const QList<Page *> &pages, int pageNumber, const QString &annotationUniqueName)
+{
+    if (annotationUniqueName.isEmpty() || pageNumber < 0 || pageNumber >= pages.size()) {
+        return nullptr;
+    }
+
+    Page *page = pages.at(pageNumber);
+    return page ? page->annotation(annotationUniqueName) : nullptr;
+}
+
+static Annotation *findAnnotationInDocument(DocumentPrivate *docPriv, int pageNumber, const QString &annotationUniqueName)
+{
+    if (!docPriv) {
+        return nullptr;
+    }
+
+    return findAnnotationOnPage(docPriv->m_pagesVector, pageNumber, annotationUniqueName);
+}
+
+static bool isRedbeamManagedAnnotationName(const QString &annotationUniqueName)
+{
+    return annotationUniqueName.startsWith(QStringLiteral("redbeam-"));
+}
+
+static Annotation *resolveLiveAnnotationOrSafeFallback(DocumentPrivate *docPriv, int pageNumber, const QString &annotationUniqueName, Annotation *fallback)
+{
+    if (Annotation *annotation = findAnnotationInDocument(docPriv, pageNumber, annotationUniqueName)) {
+        return annotation;
+    }
+    // Redbeam managed annotations may be stripped/restored/recreated outside the
+    // undo command lifecycle. In that case the raw pointer stored by an older
+    // undo command can be dangling; never dereference it when no live annotation
+    // with the same stable unique name exists on the page.
+    return isRedbeamManagedAnnotationName(annotationUniqueName) ? nullptr : fallback;
+}
+
 AddAnnotationCommand::AddAnnotationCommand(Okular::DocumentPrivate *docPriv, Okular::Annotation *annotation, int pageNumber)
     : m_docPriv(docPriv)
     , m_annotation(annotation)
+    , m_annotationUniqueName(annotation ? annotation->uniqueName() : QString())
     , m_pageNumber(pageNumber)
     , m_done(false)
 {
@@ -64,13 +101,26 @@ AddAnnotationCommand::AddAnnotationCommand(Okular::DocumentPrivate *docPriv, Oku
 
 AddAnnotationCommand::~AddAnnotationCommand()
 {
-    if (!m_done) {
+    if (!m_done && !isRedbeamManagedAnnotationName(m_annotationUniqueName)) {
         delete m_annotation;
     }
 }
 
 void AddAnnotationCommand::undo()
 {
+    if (m_done) {
+        if (Annotation *annotation = findAnnotationInDocument(m_docPriv, m_pageNumber, m_annotationUniqueName)) {
+            m_annotation = annotation;
+        } else {
+            m_done = false;
+            return;
+        }
+    }
+
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_docPriv->performRemovePageAnnotation(m_pageNumber, m_annotation);
     m_done = false;
@@ -78,6 +128,16 @@ void AddAnnotationCommand::undo()
 
 void AddAnnotationCommand::redo()
 {
+    if (Annotation *annotation = findAnnotationInDocument(m_docPriv, m_pageNumber, m_annotationUniqueName)) {
+        m_annotation = annotation;
+        m_done = true;
+        return;
+    }
+
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_docPriv->performAddPageAnnotation(m_pageNumber, m_annotation);
     m_done = true;
@@ -88,11 +148,9 @@ bool AddAnnotationCommand::refreshInternalPageReferences(const QList<Okular::Pag
     if (m_done) {
         // We don't always update m_annotation because even if the annotation has been added to the document
         // it can have been removed later so the annotation pointer is stored inside a following RemoveAnnotationCommand
-        // and thus doesn't need updating because it didn't change
-        // because of the document reload
-        auto a = newPagesVector[m_pageNumber]->annotation(m_annotation->uniqueName());
-        if (a) {
-            m_annotation = a;
+        // and thus doesn't need updating because it didn't change because of the document reload.
+        if (Annotation *annotation = findAnnotationOnPage(newPagesVector, m_pageNumber, m_annotationUniqueName)) {
+            m_annotation = annotation;
         }
     }
 
@@ -102,6 +160,7 @@ bool AddAnnotationCommand::refreshInternalPageReferences(const QList<Okular::Pag
 RemoveAnnotationCommand::RemoveAnnotationCommand(Okular::DocumentPrivate *doc, Okular::Annotation *annotation, int pageNumber)
     : m_docPriv(doc)
     , m_annotation(annotation)
+    , m_annotationUniqueName(annotation ? annotation->uniqueName() : QString())
     , m_pageNumber(pageNumber)
     , m_done(false)
 {
@@ -110,13 +169,28 @@ RemoveAnnotationCommand::RemoveAnnotationCommand(Okular::DocumentPrivate *doc, O
 
 RemoveAnnotationCommand::~RemoveAnnotationCommand()
 {
-    if (m_done) {
+    if (m_done && !isRedbeamManagedAnnotationName(m_annotationUniqueName)) {
         delete m_annotation;
     }
 }
 
 void RemoveAnnotationCommand::undo()
 {
+    if (Annotation *annotation = findAnnotationInDocument(m_docPriv, m_pageNumber, m_annotationUniqueName)) {
+        m_annotation = annotation;
+        m_done = false;
+        return;
+    }
+
+    if (isRedbeamManagedAnnotationName(m_annotationUniqueName)) {
+        m_annotation = nullptr;
+        return;
+    }
+
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_docPriv->performAddPageAnnotation(m_pageNumber, m_annotation);
     m_done = false;
@@ -124,6 +198,21 @@ void RemoveAnnotationCommand::undo()
 
 void RemoveAnnotationCommand::redo()
 {
+    if (Annotation *annotation = findAnnotationInDocument(m_docPriv, m_pageNumber, m_annotationUniqueName)) {
+        m_annotation = annotation;
+    } else if (isRedbeamManagedAnnotationName(m_annotationUniqueName)) {
+        m_annotation = nullptr;
+        m_done = true;
+        return;
+    } else if (!m_done) {
+        m_done = true;
+        return;
+    }
+
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_docPriv->performRemovePageAnnotation(m_pageNumber, m_annotation);
     m_done = true;
@@ -134,11 +223,10 @@ bool RemoveAnnotationCommand::refreshInternalPageReferences(const QList<Okular::
     if (!m_done) {
         // We don't always update m_annotation because it can happen that the annotation remove has been undo
         // and that annotation addition has also been undone so the annotation pointer is stored inside
-        // a previous AddAnnotationCommand and thus doesn't need updating because it didn't change
-        // because of the document reload
-        auto a = newPagesVector[m_pageNumber]->annotation(m_annotation->uniqueName());
-        if (a) {
-            m_annotation = a;
+        // a previous AddAnnotationCommand and thus doesn't need updating because it didn't change because
+        // of the document reload.
+        if (Annotation *annotation = findAnnotationOnPage(newPagesVector, m_pageNumber, m_annotationUniqueName)) {
+            m_annotation = annotation;
         }
     }
 
@@ -148,6 +236,7 @@ bool RemoveAnnotationCommand::refreshInternalPageReferences(const QList<Okular::
 ModifyAnnotationPropertiesCommand::ModifyAnnotationPropertiesCommand(DocumentPrivate *docPriv, Annotation *annotation, int pageNumber, const QDomNode &oldProperties, const QDomNode &newProperties)
     : m_docPriv(docPriv)
     , m_annotation(annotation)
+    , m_annotationUniqueName(annotation ? annotation->uniqueName() : QString())
     , m_pageNumber(pageNumber)
     , m_prevProperties(oldProperties)
     , m_newProperties(newProperties)
@@ -157,6 +246,11 @@ ModifyAnnotationPropertiesCommand::ModifyAnnotationPropertiesCommand(DocumentPri
 
 void ModifyAnnotationPropertiesCommand::undo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_annotation->setAnnotationProperties(m_prevProperties);
     m_docPriv->performModifyPageAnnotation(m_pageNumber, m_annotation, true);
@@ -164,6 +258,11 @@ void ModifyAnnotationPropertiesCommand::undo()
 
 void ModifyAnnotationPropertiesCommand::redo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_annotation->setAnnotationProperties(m_newProperties);
     m_docPriv->performModifyPageAnnotation(m_pageNumber, m_annotation, true);
@@ -172,9 +271,8 @@ void ModifyAnnotationPropertiesCommand::redo()
 bool ModifyAnnotationPropertiesCommand::refreshInternalPageReferences(const QList<Okular::Page *> &newPagesVector)
 {
     // Same reason for not unconditionally updating m_annotation, the annotation pointer can be stored in an add/Remove command
-    auto a = newPagesVector[m_pageNumber]->annotation(m_annotation->uniqueName());
-    if (a) {
-        m_annotation = a;
+    if (Annotation *annotation = findAnnotationOnPage(newPagesVector, m_pageNumber, m_annotationUniqueName)) {
+        m_annotation = annotation;
     }
 
     return true;
@@ -183,6 +281,7 @@ bool ModifyAnnotationPropertiesCommand::refreshInternalPageReferences(const QLis
 TranslateAnnotationCommand::TranslateAnnotationCommand(DocumentPrivate *docPriv, Annotation *annotation, int pageNumber, const Okular::NormalizedPoint &delta, bool completeDrag)
     : m_docPriv(docPriv)
     , m_annotation(annotation)
+    , m_annotationUniqueName(annotation ? annotation->uniqueName() : QString())
     , m_pageNumber(pageNumber)
     , m_delta(delta)
     , m_completeDrag(completeDrag)
@@ -192,6 +291,11 @@ TranslateAnnotationCommand::TranslateAnnotationCommand(DocumentPrivate *docPriv,
 
 void TranslateAnnotationCommand::undo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(translateBoundingRectangle(minusDelta()), m_docPriv, m_pageNumber);
     m_annotation->translate(minusDelta());
     m_docPriv->performModifyPageAnnotation(m_pageNumber, m_annotation, true);
@@ -199,6 +303,11 @@ void TranslateAnnotationCommand::undo()
 
 void TranslateAnnotationCommand::redo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(translateBoundingRectangle(m_delta), m_docPriv, m_pageNumber);
     m_annotation->translate(m_delta);
     m_docPriv->performModifyPageAnnotation(m_pageNumber, m_annotation, true);
@@ -244,9 +353,8 @@ Okular::NormalizedRect TranslateAnnotationCommand::translateBoundingRectangle(co
 bool TranslateAnnotationCommand::refreshInternalPageReferences(const QList<Page *> &newPagesVector)
 {
     // Same reason for not unconditionally updating m_annotation, the annotation pointer can be stored in an add/Remove command
-    auto a = newPagesVector[m_pageNumber]->annotation(m_annotation->uniqueName());
-    if (a) {
-        m_annotation = a;
+    if (Annotation *annotation = findAnnotationOnPage(newPagesVector, m_pageNumber, m_annotationUniqueName)) {
+        m_annotation = annotation;
     }
 
     return true;
@@ -255,6 +363,7 @@ bool TranslateAnnotationCommand::refreshInternalPageReferences(const QList<Page 
 AdjustAnnotationCommand::AdjustAnnotationCommand(Okular::DocumentPrivate *docPriv, Okular::Annotation *annotation, int pageNumber, const Okular::NormalizedPoint &delta1, const Okular::NormalizedPoint &delta2, bool completeDrag)
     : m_docPriv(docPriv)
     , m_annotation(annotation)
+    , m_annotationUniqueName(annotation ? annotation->uniqueName() : QString())
     , m_pageNumber(pageNumber)
     , m_delta1(delta1)
     , m_delta2(delta2)
@@ -265,6 +374,11 @@ AdjustAnnotationCommand::AdjustAnnotationCommand(Okular::DocumentPrivate *docPri
 
 void AdjustAnnotationCommand::undo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     const NormalizedPoint minusDelta1 = Okular::NormalizedPoint(-m_delta1.x, -m_delta1.y);
     const NormalizedPoint minusDelta2 = Okular::NormalizedPoint(-m_delta2.x, -m_delta2.y);
     moveViewportIfBoundingRectNotFullyVisible(adjustBoundingRectangle(minusDelta1, minusDelta2), m_docPriv, m_pageNumber);
@@ -274,6 +388,11 @@ void AdjustAnnotationCommand::undo()
 
 void AdjustAnnotationCommand::redo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(adjustBoundingRectangle(m_delta1, m_delta2), m_docPriv, m_pageNumber);
     m_annotation->adjust(m_delta1, m_delta2);
     m_docPriv->performModifyPageAnnotation(m_pageNumber, m_annotation, true);
@@ -315,9 +434,8 @@ Okular::NormalizedRect AdjustAnnotationCommand::adjustBoundingRectangle(const Ok
 bool AdjustAnnotationCommand::refreshInternalPageReferences(const QList<Page *> &newPagesVector)
 {
     // Same reason for not unconditionally updating m_annotation, the annotation pointer can be stored in an add/Remove command
-    auto a = newPagesVector[m_pageNumber]->annotation(m_annotation->uniqueName());
-    if (a) {
-        m_annotation = a;
+    if (Annotation *annotation = findAnnotationOnPage(newPagesVector, m_pageNumber, m_annotationUniqueName)) {
+        m_annotation = annotation;
     }
 
     return true;
@@ -393,6 +511,7 @@ EditAnnotationContentsCommand::EditAnnotationContentsCommand(DocumentPrivate *do
     : EditTextCommand(newContents, newCursorPos, prevContents, prevCursorPos, prevAnchorPos)
     , m_docPriv(docPriv)
     , m_annotation(annotation)
+    , m_annotationUniqueName(annotation ? annotation->uniqueName() : QString())
     , m_pageNumber(pageNumber)
 {
     setText(i18nc("Edit an annotation's text contents", "edit annotation contents"));
@@ -400,6 +519,11 @@ EditAnnotationContentsCommand::EditAnnotationContentsCommand(DocumentPrivate *do
 
 void EditAnnotationContentsCommand::undo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_docPriv->performSetAnnotationContents(m_prevContents, m_annotation, m_pageNumber);
     Q_EMIT m_docPriv->m_parent->annotationContentsChangedByUndoRedo(m_annotation, m_prevContents, m_prevCursorPos, m_prevAnchorPos);
@@ -407,6 +531,11 @@ void EditAnnotationContentsCommand::undo()
 
 void EditAnnotationContentsCommand::redo()
 {
+    m_annotation = resolveLiveAnnotationOrSafeFallback(m_docPriv, m_pageNumber, m_annotationUniqueName, m_annotation);
+    if (!m_annotation) {
+        return;
+    }
+
     moveViewportIfBoundingRectNotFullyVisible(m_annotation->boundingRectangle(), m_docPriv, m_pageNumber);
     m_docPriv->performSetAnnotationContents(m_newContents, m_annotation, m_pageNumber);
     Q_EMIT m_docPriv->m_parent->annotationContentsChangedByUndoRedo(m_annotation, m_newContents, m_newCursorPos, m_newCursorPos);
@@ -430,9 +559,8 @@ bool EditAnnotationContentsCommand::mergeWith(const QUndoCommand *uc)
 
 bool EditAnnotationContentsCommand::refreshInternalPageReferences(const QList<Page *> &newPagesVector)
 {
-    auto a = newPagesVector[m_pageNumber]->annotation(m_annotation->uniqueName());
-    if (a) {
-        m_annotation = a;
+    if (Annotation *annotation = findAnnotationOnPage(newPagesVector, m_pageNumber, m_annotationUniqueName)) {
+        m_annotation = annotation;
     }
 
     return true;

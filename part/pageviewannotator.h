@@ -7,6 +7,7 @@
 #ifndef _OKULAR_PAGEVIEWANNOTATOR_H_
 #define _OKULAR_PAGEVIEWANNOTATOR_H_
 
+#include <QColor>
 #include <QObject>
 #include <qdom.h>
 
@@ -83,6 +84,7 @@ public:
     bool routeKeyEvent(QKeyEvent *event);
     bool routePaints(const QRect wantedRect) const;
     void routePaint(QPainter *painter, const QRect paintRect);
+    void resetSnapAfterViewTransform();
 
     void reparseConfig();
 
@@ -106,8 +108,13 @@ public:
     void setTextToolsEnabled(bool enabled);
 
     enum class ShowTip { Yes, No };
+    enum class RedbeamScopeTool { AreaShape, CutoutShape, PatternOrigin, PatternDirection, MarkupPolygon, TextHighlight, TextCallout };
+    enum class RedbeamOrientationTarget { Automatic, SelectedArea, Page, Scope };
     // selects the active tool
     void selectBuiltinTool(int toolId, ShowTip showTip);
+    bool activateBuiltinTool(int toolId, ShowTip showTip);
+    void setRedbeamOrientationTarget(RedbeamOrientationTarget target);
+    void selectRedbeamScopeTool(RedbeamScopeTool tool, ShowTip showTip = ShowTip::Yes);
     // selects a stamp tool and sets the stamp symbol
     void selectStampTool(const QString &stampSymbol);
     // selects the active quick tool
@@ -116,6 +123,11 @@ public:
     void selectLastTool();
     // deselects the tool and uncheck all the annotation actions
     void detachAnnotation();
+
+    void setRedbeamScopeContext(const QString &scopeId, const QString &scopeLabel, const QString &scopeType, const QColor &scopeColor = QColor());
+    QString redbeamScopeId() const;
+    QString redbeamScopeLabel() const;
+    QString redbeamScopeType() const;
 
     // returns the builtin annotation tool with the given Id
     QDomElement builtinTool(int toolId);
@@ -170,6 +182,7 @@ private:
     AnnotatorEngine *m_engine;
     AnnotationTools *m_builtinToolsDefinition;
     AnnotationTools *m_quickToolsDefinition;
+    AnnotationTools *m_redbeamScopeToolsDefinition;
     bool m_continuousMode;
     bool m_constrainRatioAndAngle;
     bool m_signatureMode;
@@ -179,6 +192,15 @@ private:
     int m_lastToolId;
     QRect m_lastDrawnRect;
     PageViewItem *m_lockedItem;
+    QString m_redbeamScopeId;
+    QString m_redbeamScopeLabel;
+    QString m_redbeamScopeType;
+    QColor m_redbeamScopeColor;
+    RedbeamOrientationTarget m_redbeamOrientationTarget = RedbeamOrientationTarget::Automatic;
+    QString m_redbeamOrientationTargetAreaName;
+    int m_redbeamOrientationTargetPage = -1;
+    bool m_redbeamOrientationTargetsScope = false;
+
     // selected annotation name
     // QString m_selectedAnnotationName;
 };

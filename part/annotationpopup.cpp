@@ -13,6 +13,7 @@
 #include <QMenu>
 
 #include "annotationpropertiesdialog.h"
+#include "redbeamscopepanel.h"
 
 #include "core/annotations.h"
 #include "core/bookmarkmanager.h"
@@ -23,10 +24,15 @@
 
 #include <KIO/JobUiDelegateFactory>
 #include <KIO/OpenUrlJob>
+#include <QActionGroup>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QTemporaryFile>
 #include <QUrl>
+#include <QUuid>
+#include <QVariant>
 
 Q_DECLARE_METATYPE(AnnotationPopup::AnnotPagePair)
 
@@ -47,6 +53,138 @@ Okular::EmbeddedFile *embeddedFileFromAnnotation(Okular::Annotation *annotation)
         return richMediaAnnot->embeddedFile();
     } else {
         return nullptr;
+    }
+}
+
+QString redbeamPopupScopeSlug(QString value)
+{
+    value = value.trimmed().toLower();
+    value.replace(QRegularExpression(QStringLiteral("[^a-z0-9]+")), QStringLiteral("-"));
+    value.remove(QRegularExpression(QStringLiteral("^-+|-+$")));
+    return value.left(64);
+}
+
+bool redbeamPopupIsScopeAssignable(const Okular::Annotation *annotation)
+{
+    if (!annotation) {
+        return false;
+    }
+    const QString uniqueName = annotation->uniqueName();
+    return uniqueName.startsWith(QStringLiteral("redbeam-area-")) || uniqueName.startsWith(QStringLiteral("redbeam-cutout-")) || uniqueName.startsWith(QStringLiteral("redbeam-pattern-"))
+        || uniqueName.startsWith(QStringLiteral("redbeam-markup-"));
+}
+
+RedbeamScopePanel *redbeamPopupScopePanel(QWidget *parent)
+{
+    if (!parent) {
+        return nullptr;
+    }
+    QObject *object = parent->property("redbeamScopePanel").value<QObject *>();
+    return qobject_cast<RedbeamScopePanel *>(object);
+}
+
+QString redbeamPopupScopeIdForAnnotation(const Okular::Annotation *annotation, const QList<RedbeamScopeDefinition> &scopes)
+{
+    if (!annotation) {
+        return QString();
+    }
+    const QString uniqueName = annotation->uniqueName();
+    for (const RedbeamScopeDefinition &scope : scopes) {
+        const QString marker = QStringLiteral("-scope-") + redbeamPopupScopeSlug(scope.id) + QLatin1Char('-');
+        if (!scope.id.isEmpty() && uniqueName.contains(marker)) {
+            return scope.id;
+        }
+    }
+    return QString();
+}
+
+QString redbeamPopupBaseUniqueName(const QString &uniqueName)
+{
+    const int scopeIndex = uniqueName.indexOf(QStringLiteral("-scope-"));
+    if (scopeIndex > 0) {
+        return uniqueName.left(scopeIndex);
+    }
+
+    const QStringList knownBases = {
+        QStringLiteral("redbeam-markup-highlight"),
+        QStringLiteral("redbeam-markup-callout"),
+        QStringLiteral("redbeam-markup-polygon"),
+        QStringLiteral("redbeam-pattern-direction"),
+        QStringLiteral("redbeam-pattern-origin"),
+        QStringLiteral("redbeam-cutout-rectangle"),
+        QStringLiteral("redbeam-cutout-polygon"),
+        QStringLiteral("redbeam-cutout-mcp"),
+        QStringLiteral("redbeam-area-rectangle"),
+        QStringLiteral("redbeam-area-polygon"),
+        QStringLiteral("redbeam-area-mcp"),
+    };
+    for (const QString &base : knownBases) {
+        if (uniqueName.startsWith(base)) {
+            return base;
+        }
+    }
+    return uniqueName;
+}
+
+QColor redbeamPopupShadeColor(const QColor &color, qreal factor)
+{
+    QColor result = color;
+    if (!result.isValid()) {
+        result = QColor(QStringLiteral("#2d9cdb"));
+    }
+    if (factor >= 1.0) {
+        return result.lighter(qRound(factor * 100.0));
+    }
+    return result.darker(qRound((1.0 / qMax<qreal>(0.05, factor)) * 100.0));
+}
+
+QColor redbeamPopupScopeColor(const RedbeamScopeDefinition &scope)
+{
+    const QColor color(scope.parameters.value(QStringLiteral("scopeColor")).toString(QStringLiteral("#2d9cdb")));
+    return color.isValid() ? color : QColor(QStringLiteral("#2d9cdb"));
+}
+
+void redbeamPopupApplyScopeStyle(Okular::Annotation *annotation, const RedbeamScopeDefinition &scope)
+{
+    if (!annotation) {
+        return;
+    }
+    const QString uniqueName = annotation->uniqueName();
+    const QColor base = redbeamPopupScopeColor(scope);
+    QColor stroke = base;
+    QColor fill = base;
+    qreal opacity = 0.95;
+
+    if (uniqueName.startsWith(QStringLiteral("redbeam-cutout-"))) {
+        stroke = redbeamPopupShadeColor(base, 0.78);
+        fill = stroke;
+        opacity = 0.22;
+    } else if (uniqueName.startsWith(QStringLiteral("redbeam-pattern-origin")) || uniqueName.startsWith(QStringLiteral("redbeam-pattern-direction"))) {
+        stroke = redbeamPopupShadeColor(base, 0.82);
+        fill = stroke;
+        opacity = 0.92;
+    } else if (uniqueName.startsWith(QStringLiteral("redbeam-markup-polygon"))) {
+        opacity = 0.22;
+    } else if (uniqueName.startsWith(QStringLiteral("redbeam-markup-highlight"))) {
+        opacity = 0.35;
+    } else if (uniqueName.startsWith(QStringLiteral("redbeam-markup-callout"))) {
+        opacity = 0.18;
+    } else if (uniqueName.startsWith(QStringLiteral("redbeam-area-"))) {
+        opacity = 0.20;
+    }
+
+    annotation->style().setColor(stroke);
+    annotation->style().setOpacity(opacity);
+    if (auto *geom = dynamic_cast<Okular::GeomAnnotation *>(annotation)) {
+        geom->setGeometricalInnerColor(fill);
+    }
+    if (auto *line = dynamic_cast<Okular::LineAnnotation *>(annotation)) {
+        line->setLineInnerColor(fill);
+    }
+    if (uniqueName.startsWith(QStringLiteral("redbeam-markup-callout"))) {
+        if (auto *text = dynamic_cast<Okular::TextAnnotation *>(annotation)) {
+            text->setTextColor(base.lightnessF() < 0.35 ? QColor(Qt::white) : QColor(Qt::black));
+        }
     }
 }
 
@@ -118,6 +256,9 @@ void AnnotationPopup::addActionsToMenu(QMenu *menu)
             connect(action, &QAction::triggered, menu, [this, pair] { doCopyAnnotation(pair); });
         }
 
+        addRedbeamScopeMenu(menu, pair);
+        addRedbeamAreaTakeoffAction(menu, pair);
+
         action = menu->addAction(QIcon::fromTheme(QStringLiteral("list-remove")), i18n("&Delete"));
         action->setEnabled(mDocument->isAllowed(Okular::AllowNotes));
         connect(action, &QAction::triggered, menu, [this] {
@@ -176,6 +317,9 @@ void AnnotationPopup::addActionsToMenu(QMenu *menu)
                 }
                 connect(action, &QAction::triggered, menu, [this, pair] { doCopyAnnotation(pair); });
             }
+
+            addRedbeamScopeMenu(menu, pair);
+            addRedbeamAreaTakeoffAction(menu, pair);
 
             action = menu->addAction(QIcon::fromTheme(QStringLiteral("list-remove")), i18n("&Delete"));
             action->setEnabled(mDocument->isAllowed(Okular::AllowNotes) && mDocument->canRemovePageAnnotation(pair.annotation));
@@ -258,6 +402,98 @@ void AnnotationPopup::doOpenEmbeddedFile(AnnotPagePair pair)
         job->setUiDelegate(KIO::createDefaultJobUiDelegate(KJobUiDelegate::AutoHandlingEnabled, mParent));
         job->start();
     }
+}
+
+void AnnotationPopup::addRedbeamScopeMenu(QMenu *menu, AnnotPagePair pair)
+{
+    if (!menu || !mDocument || !redbeamPopupIsScopeAssignable(pair.annotation)) {
+        return;
+    }
+
+    const QString documentPath = mDocument->currentDocument().toDisplayString(QUrl::PreferLocalFile);
+    RedbeamScopeStore store;
+    store.setDocumentPath(documentPath);
+    const QList<RedbeamScopeDefinition> scopes = store.scopes();
+    if (scopes.isEmpty()) {
+        return;
+    }
+
+    QMenu *scopeMenu = menu->addMenu(QIcon::fromTheme(QStringLiteral("view-list-details")), i18n("Redbeam Scope"));
+    QActionGroup *group = new QActionGroup(scopeMenu);
+    group->setExclusive(true);
+
+    const QString currentScopeId = redbeamPopupScopeIdForAnnotation(pair.annotation, scopes);
+    for (const RedbeamScopeDefinition &scope : scopes) {
+        QAction *scopeAction = scopeMenu->addAction(QStringLiteral("%1 (%2)").arg(scope.label, scope.type));
+        scopeAction->setCheckable(true);
+        scopeAction->setChecked(scope.id == currentScopeId);
+        group->addAction(scopeAction);
+        connect(scopeAction, &QAction::triggered, scopeMenu, [this, pair, scope]() { doAssignRedbeamScope(pair, scope.id); });
+    }
+}
+
+void AnnotationPopup::addRedbeamAreaTakeoffAction(QMenu *menu, AnnotPagePair pair)
+{
+    if (!menu || !pair.annotation || !RedbeamScopePanel::isAreaTakeoffConversionCandidate(pair.annotation)) {
+        return;
+    }
+
+    QAction *action = menu->addAction(QIcon::fromTheme(QStringLiteral("list-add")), i18n("Add to Current Redbeam Scope as Area Takeoff"));
+    RedbeamScopePanel *scopePanel = redbeamPopupScopePanel(mParent);
+    if (!scopePanel) {
+        const QString reason = i18n("No active Redbeam scope is available in this view.");
+        action->setEnabled(false);
+        action->setText(i18n("Add to Current Redbeam Scope as Area Takeoff (%1)", reason));
+        action->setToolTip(reason);
+        return;
+    }
+
+    const QString reason = scopePanel->areaTakeoffConversionUnavailableReason(pair.annotation);
+    if (!reason.isEmpty()) {
+        action->setEnabled(false);
+        action->setText(i18n("Add to Current Redbeam Scope as Area Takeoff (%1)", reason));
+        action->setToolTip(reason);
+        return;
+    }
+
+    connect(action, &QAction::triggered, menu, [this, pair] { doAddAnnotationToCurrentRedbeamScopeAsAreaTakeoff(pair); });
+}
+
+void AnnotationPopup::doAssignRedbeamScope(AnnotPagePair pair, const QString &scopeId)
+{
+    if (!mDocument || pair.pageNumber < 0 || !redbeamPopupIsScopeAssignable(pair.annotation)) {
+        return;
+    }
+
+    const QString documentPath = mDocument->currentDocument().toDisplayString(QUrl::PreferLocalFile);
+    RedbeamScopeStore store;
+    store.setDocumentPath(documentPath);
+    const RedbeamScopeDefinition scope = store.scopeById(scopeId);
+    if (scope.id.isEmpty()) {
+        return;
+    }
+
+    const QString newUniqueName = QStringLiteral("%1-scope-%2-%3")
+                                      .arg(redbeamPopupBaseUniqueName(pair.annotation->uniqueName()), redbeamPopupScopeSlug(scope.id), QUuid::createUuid().toString(QUuid::WithoutBraces));
+    if (newUniqueName == pair.annotation->uniqueName()) {
+        return;
+    }
+
+    mDocument->prepareToModifyAnnotationProperties(pair.annotation);
+    pair.annotation->setUniqueName(newUniqueName);
+    redbeamPopupApplyScopeStyle(pair.annotation, scope);
+    pair.annotation->setModificationDate(QDateTime::currentDateTime());
+    mDocument->modifyPageAnnotationProperties(pair.pageNumber, pair.annotation);
+}
+
+void AnnotationPopup::doAddAnnotationToCurrentRedbeamScopeAsAreaTakeoff(AnnotPagePair pair)
+{
+    RedbeamScopePanel *scopePanel = redbeamPopupScopePanel(mParent);
+    if (!scopePanel) {
+        return;
+    }
+    QString failureReason;
+    scopePanel->addAnnotationToActiveScopeAsAreaTakeoff(pair.annotation, pair.pageNumber, &failureReason);
 }
 
 // This code comes from Reviews::activated in side_reviews.cpp

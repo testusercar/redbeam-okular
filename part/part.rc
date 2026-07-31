@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <!DOCTYPE gui SYSTEM "kpartgui.dtd">
-<gui name="okular_part" version="55">
+<gui name="okular_part" version="58">
 <MenuBar>
   <Menu name="file"><text>&amp;File</text>
     <Action name="get_new_stuff" group="file_open"/>
@@ -14,6 +14,7 @@
     <Action name="properties" group="file_print"/>
     <Action name="embedded_files" group="file_print"/>
     <Action name="file_export_as" group="file_print"/>
+    <Action name="file_redbeam_takeoff_export" group="file_print"/>
     <Action name="file_share" group="file_print"/>
   </Menu>
   <Menu name="edit"><text>&amp;Edit</text>
@@ -26,6 +27,7 @@
     <Action name="edit_select_all"/>
     <Action name="edit_select_all_current_page"/>
     <Separator/>
+    <Action name="command_palette"/>
     <Action name="edit_find"/>
     <Action name="edit_find_next"/>
     <Action name="edit_find_prev"/>
@@ -108,6 +110,7 @@
   <Action name="zoom_to" />
   <Action name="view_render_mode"/>
   <Spacer/>
+  <Action name="redbeam_preset_scale"/>
   <Action name="page_number"/>
   <Spacer/>
   <Action name="mouse_drag"/>

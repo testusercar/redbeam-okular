@@ -3,6 +3,14 @@
 Okular can view and annotate documents of various formats, including PDF, Postscript, Comic Book, and various image formats.
 It supports native PDF annotations.
 
+## Redbeam Okular fork
+
+This source tree is a Redbeam-focused fork of KDE Okular. Redbeam adds construction-oriented workflows on top of Okular's document viewing foundation, including scale, measurement, quantity takeoff, sidecar project data, and reporting features.
+
+Redbeam Okular preserves the upstream KDE/Okular licensing context and is not affiliated with, endorsed by, or supported by KDE e.V. or the upstream Okular maintainers. See [REDBEAM_FORK.md](REDBEAM_FORK.md) for the fork overview and [REDBEAM_RELEASE_NOTES.md](REDBEAM_RELEASE_NOTES.md) for alpha release caveats.
+
+Public Windows release assets are intended to be portable ZIP packages for both Windows x64 and native Windows ARM64 systems. Packaging and per-user install scripts live in [packaging/windows/](packaging/windows/); the ZIP can be extracted directly or installed under `%LOCALAPPDATA%\Programs\RedbeamOkular` with a Desktop shortcut.
+
 ### Downloads
 
 For download and installation instructions, see https://okular.kde.org/download.php

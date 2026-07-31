@@ -100,7 +100,7 @@ ecm_setup_version(${PROJECT_VERSION}
                   VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/core/version.h"
                   PACKAGE_VERSION_FILE "${CMAKE_CURRENT_BINARY_DIR}/Okular6ConfigVersion.cmake")
 
-find_package(Qt6 ${QT_REQUIRED_VERSION} CONFIG REQUIRED COMPONENTS Core Test Widgets PrintSupport Svg Xml)
+find_package(Qt6 ${QT_REQUIRED_VERSION} CONFIG REQUIRED COMPONENTS Core Test Widgets PrintSupport Svg Xml Network)
 
 find_package(KF6 ${KF_REQUIRED_VERSION} REQUIRED COMPONENTS
     Archive
@@ -550,6 +550,20 @@ if(BUILD_DESKTOP)
     part/presentationwidget.cpp
     part/propertiesdialog.cpp
     part/revisionviewer.cpp
+    part/redbeamautomationbridge.h
+    part/redbeamautomationbridge.cpp
+    part/redbeamdocumentidentity.h
+    part/redbeamdocumentidentity.cpp
+    part/redbeamscalecontext.h
+    part/redbeamscalecontext.cpp
+    part/redbeamoverlaymanager.h
+    part/redbeamoverlaymanager.cpp
+    part/redbeamtakeoffexporter.h
+    part/redbeamtakeoffexporter.cpp
+    part/redbeamscopehud.h
+    part/redbeamscopehud.cpp
+    part/redbeamscopepanel.h
+    part/redbeamscopepanel.cpp
     part/searchlineedit.cpp
     part/searchwidget.cpp
     part/sidebar.cpp
@@ -584,6 +598,7 @@ generate_export_header(okularpart BASE_NAME okularpart)
 target_link_libraries(okularpart okularcore
     ${MATH_LIB}
     Qt6::Svg
+    Qt6::Network
     KF6::Archive
     KF6::Bookmarks
     KF6::I18n

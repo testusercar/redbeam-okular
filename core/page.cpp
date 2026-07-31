@@ -986,6 +986,11 @@ void PagePrivate::saveLocalContents(QDomNode &parentNode, QDomDocument &document
     }
 }
 
+const QPixmap *Page::redbeamNearestPixmap(DocumentObserver *observer, int width, int height) const
+{
+    return _o_nearestPixmap(observer, width, height);
+}
+
 const QPixmap *Page::_o_nearestPixmap(DocumentObserver *observer, int w, int h) const
 {
     Q_UNUSED(h)

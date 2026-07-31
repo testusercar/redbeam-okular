@@ -25,7 +25,9 @@
 #include "core/view.h"
 #include "pageviewutils.h"
 #include <QAbstractScrollArea>
+#include <QJsonObject>
 #include <QList>
+#include <QRectF>
 
 #include "signaturepartutils.h"
 
@@ -50,6 +52,7 @@ class PageViewPrivate;
 
 class QGestureEvent;
 class QNativeGestureEvent;
+class PageViewAnnotator;
 
 /**
  * @short The main view. Handles zoom and continuous mode.. oh, and page
@@ -125,6 +128,11 @@ public:
     QPoint contentAreaPoint(const QPoint pos) const;
     QPointF contentAreaPoint(const QPointF pos) const;
 
+    QJsonObject redbeamAutomationViewportState() const;
+    PageViewAnnotator *annotator() const;
+    bool redbeamAutomationGoToPage(int page, bool fitPage = false);
+    bool redbeamAutomationCenterOn(int page, const QRectF &normalizedRect, double zoomFactor = 0.0);
+
     bool areSourceLocationsShownGraphically() const;
     void setShowSourceLocationsGraphically(bool show);
 
@@ -138,6 +146,7 @@ public:
     void showNoSigningCertificatesDialog(bool nonDateValidCerts);
 
     Okular::Document *document() const;
+    PageViewItem *pageViewItemForPage(int pageNumber) const;
 
     void startSigning(Okular::SignatureAnnotation *signatureAnnotation);
 

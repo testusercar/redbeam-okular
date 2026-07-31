@@ -1047,6 +1047,36 @@ DocumentViewport DocumentPrivate::nextDocumentViewport() const
     return ret;
 }
 
+static bool redbeamIsLocalMaskAnnotation(const Annotation *annotation)
+{
+    if (!annotation) {
+        return false;
+    }
+    const QString uniqueName = annotation->uniqueName();
+    if (uniqueName.startsWith(QStringLiteral("redbeam-area-")) || uniqueName.startsWith(QStringLiteral("redbeam-cutout-"))) {
+        return true;
+    }
+    const QString contents = annotation->contents();
+    return contents.contains(QStringLiteral("Redbeam"), Qt::CaseInsensitive)
+        && (contents.contains(QStringLiteral("Area"), Qt::CaseInsensitive) || contents.contains(QStringLiteral("Cutout"), Qt::CaseInsensitive));
+}
+
+static bool redbeamHasLocalMaskAnnotations(const QVector<Page *> &pages)
+{
+    for (const Page *page : pages) {
+        if (!page) {
+            continue;
+        }
+        const QList<Annotation *> annotations = page->annotations();
+        for (const Annotation *annotation : annotations) {
+            if (redbeamIsLocalMaskAnnotation(annotation) && !(annotation->flags() & Annotation::External)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void DocumentPrivate::performAddPageAnnotation(int page, Annotation *annotation)
 {
     Okular::SaveInterface *iface = qobject_cast<Okular::SaveInterface *>(m_generator);
@@ -1066,8 +1096,11 @@ void DocumentPrivate::performAddPageAnnotation(int page, Annotation *annotation)
     // add annotation to the page
     kp->addAnnotation(annotation);
 
-    // tell the annotation proxy
-    if (proxy && proxy->supports(AnnotationProxy::Addition)) {
+    // tell the annotation proxy. Redbeam area/cutout masks are intentionally
+    // local/custom-rendered: if Poppler receives them as native PDF annotations,
+    // it bakes the cutout shape into the page pixmap as a red filled annotation,
+    // which cannot be visually subtracted afterward.
+    if (proxy && proxy->supports(AnnotationProxy::Addition) && !redbeamIsLocalMaskAnnotation(annotation)) {
         proxy->notifyAddition(annotation, page);
     }
 
@@ -3190,6 +3223,31 @@ QString Document::pageSizeString(int page) const
         }
     }
     return QString();
+}
+
+QSizeF Document::pageSizeInches(int page) const
+{
+    if (!d->m_generator || page < 0 || page >= d->m_pagesVector.count()) {
+        return QSizeF();
+    }
+    const Page *p = d->m_pagesVector.at(page);
+    if (!p) {
+        return QSizeF();
+    }
+    switch (d->m_generator->pagesSizeMetric()) {
+    case Generator::Points:
+        return QSizeF(p->width() / 72.0, p->height() / 72.0);
+    case Generator::Pixels: {
+        const QSizeF dpi = d->m_generator->dpi();
+        if (dpi.width() > 0.0 && dpi.height() > 0.0) {
+            return QSizeF(p->width() / dpi.width(), p->height() / dpi.height());
+        }
+        break;
+    }
+    case Generator::None:
+        break;
+    }
+    return QSizeF();
 }
 
 static bool shouldCancelRenderingBecauseOf(const PixmapRequest &executingRequest, const PixmapRequest &otherRequest)

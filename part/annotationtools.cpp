@@ -39,6 +39,8 @@ void AnnotatorEngine::decodeEvent(const QMouseEvent *mouseEvent, EventType *even
         *eventType = AnnotatorEngine::Move;
     } else if (mouseEvent->type() == QEvent::MouseButtonRelease) {
         *eventType = AnnotatorEngine::Release;
+    } else if (mouseEvent->type() == QEvent::MouseButtonDblClick) {
+        *eventType = AnnotatorEngine::DoubleClick;
     }
 
     *button = AnnotatorEngine::None;

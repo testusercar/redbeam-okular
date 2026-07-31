@@ -36,6 +36,7 @@ public:
      * selected, an annotation property (line width, colors, opacity, font) is modified.
      */
     void setupAnnotationToolBarVisibilityAction();
+    bool activateBuiltinTool(int toolId);
     void reparseBuiltinToolsConfig();
     void reparseQuickToolsConfig();
     void setToolsEnabled(bool on);

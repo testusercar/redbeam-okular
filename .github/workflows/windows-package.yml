@@ -1,0 +1,115 @@
+name: Windows portable packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version label. Defaults to the current git ref."
+        required: false
+        type: string
+      craft_root:
+        description: "CraftRoot location on the runner."
+        required: false
+        default: "C:\\CraftRoot"
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    name: Package Windows ${{ matrix.architecture }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x64
+            runner: windows-latest
+          - architecture: arm64
+            runner: windows-11-arm
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set package version
+        id: version
+        shell: pwsh
+        run: |
+          if ('${{ inputs.version }}') {
+            $version = '${{ inputs.version }}'
+          } elseif ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $version = (& git describe --tags --always --dirty).Trim()
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install KDE Craft
+        shell: pwsh
+        env:
+          CRAFT_ROOT: ${{ inputs.craft_root || 'C:\CraftRoot' }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest `
+            -Uri 'https://raw.githubusercontent.com/KDE/craft/master/setup/install_craft.ps1' `
+            -OutFile "$env:RUNNER_TEMP\install_craft.ps1"
+          & "$env:RUNNER_TEMP\install_craft.ps1" `
+            -root $env:CRAFT_ROOT `
+            -python (Get-Command python).Source `
+            -use-defaults
+
+      - name: Build and qmerge Redbeam Okular with Craft
+        shell: pwsh
+        env:
+          CRAFT_ROOT: ${{ inputs.craft_root || 'C:\CraftRoot' }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          . "$env:CRAFT_ROOT\craft\craftenv.ps1"
+
+          # This repository is an Okular fork. The srcDir option asks Craft to
+          # build the checked-out fork rather than fetching upstream Okular.
+          # If KDE Craft blueprint names or options change, update this step
+          # before relying on automated release artifacts.
+          craft --compile --install --qmerge --options okular.srcDir=$env:GITHUB_WORKSPACE okular
+
+      - name: Package portable ZIP
+        shell: pwsh
+        env:
+          CRAFT_ROOT: ${{ inputs.craft_root || 'C:\CraftRoot' }}
+        run: |
+          .\packaging\windows\package-portable.ps1 `
+            -Architecture ${{ matrix.architecture }} `
+            -CraftRoot $env:CRAFT_ROOT `
+            -OutDir .\artifacts `
+            -Version '${{ steps.version.outputs.value }}'
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedbeamOkular-windows-${{ matrix.architecture }}
+          path: |
+            artifacts/*.zip
+            artifacts/*.sha256
+          if-no-files-found: error
+
+      - name: Attach assets to tagged release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: true
+          files: |
+            artifacts/*.zip
+            artifacts/*.sha256

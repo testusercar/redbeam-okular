@@ -3,7 +3,7 @@
 Tool
   [id]              {int = unique id identifying the built-in tool}
   [name]            {string = name of the tool displayed when configuring it}
-  [type]            {highlight, underline, squiggly, strikeout, typewriter, note-inline, note-linked, ink, straight-line, rectangle, ellipse, polygon, stamp}
+  [type]            {highlight, underline, squiggly, strikeout, typewriter, note-inline, note-linked, ink, straight-line, rectangle, ellipse, polygon, polyline, dimension, stamp}
 
 Engine
   TextSelector
@@ -15,7 +15,7 @@ Engine
     [size]          {int = hoover icon size}
   PolyLine
     [color]         {RGB HEX}
-    [points]        {-1=arbitrary number of vertex, n=number of vertices}
+    [points]        {-1=polygon closes on first point, 0=polyline with arbitrary points/right-click to finish, n=number of vertices}
 
 Annotation
   Highlight, Underline, Squiggly, StrikeOut
@@ -49,6 +49,10 @@ Annotation
     [endStyle]      {same of [startStyle]}
     [leadFwd]       {decimal > 0}
     [leadBack]      {decimal > 0}
+    [showCaption]   {0=false, 1=true}
+    [intent]        {0=Unknown, 1=Arrow, 2=Dimension, 3=PolygonCloud}
+    [contents]      {string caption/contents}
+    [redbeamMeasure]{optional Redbeam helper: calibration, length, dimension}
   GeomSquare, GeomCircle
     [color]         {RGB HEX}
     [innerColor]    {RGB HEX}
@@ -111,8 +115,8 @@ Annotation
         </engine>
     </tool>
     <tool id="11" type="rectangle">
-        <engine type="PickPoint" color="#ff0000" block="true">
-            <annotation type="GeomSquare" width="3" color="#ffff0000" />
+        <engine type="PickPoint" color="#ff5500" block="true">
+            <annotation type="GeomSquare" width="2" color="#ffff5500" innerColor="#ff5500" opacity="0.20" contents="Redbeam Rectangle Area" uniqueName="redbeam-area-rectangle" />
         </engine>
     </tool>
     <tool id="12" type="ellipse">
@@ -122,12 +126,37 @@ Annotation
     </tool>
     <tool id="13" type="polygon">
         <engine type="PolyLine" color="#007eee" points="-1">
-            <annotation type="Line" width="2" color="#ff007eee" />
+            <annotation type="Line" width="2" color="#ff007eee" innerColor="#007eee" opacity="0.20" contents="Redbeam Polygon Area" uniqueName="redbeam-area-polygon" />
         </engine>
     </tool>
-    <tool id="14" type="stamp">
+    <tool id="14" type="polyline" name="Redbeam Polyline">
+        <engine type="PolyLine" color="#0057ff" points="0">
+            <annotation type="Line" width="2" color="#ff0057ff" contents="Redbeam Length" uniqueName="redbeam-measure-length" redbeamMeasure="length" showCaption="1" />
+        </engine>
+    </tool>
+    <tool id="15" type="dimension" name="Redbeam Dimension">
+        <engine type="PolyLine" color="#ff5500" points="2">
+            <annotation type="Line" width="2" color="#ffff5500" startStyle="9" endStyle="9" showCaption="1" intent="2" contents="Redbeam Dimension" uniqueName="redbeam-measure-dimension" redbeamMeasure="dimension" />
+        </engine>
+    </tool>
+    <tool id="16" type="stamp">
         <engine type="PickPoint" size="64" block="true">
             <annotation type="Stamp"/>
+        </engine>
+    </tool>
+    <tool id="17" type="rectangle" name="Rectangle Cutout">
+        <engine type="PickPoint" color="#ff6a00" block="true">
+            <annotation type="GeomSquare" width="2" color="#ffff6a00" innerColor="#ff6a00" opacity="0.20" contents="Redbeam Rectangle Cutout" uniqueName="redbeam-cutout-rectangle" />
+        </engine>
+    </tool>
+    <tool id="18" type="polygon" name="Shape Cutout">
+        <engine type="PolyLine" color="#ff6a00" points="-1">
+            <annotation type="Line" width="2" color="#ffff6a00" innerColor="#ff6a00" opacity="0.20" contents="Redbeam Polygon Cutout" uniqueName="redbeam-cutout-polygon" />
+        </engine>
+    </tool>
+    <tool id="19" type="dimension" name="Redbeam Calibrate Scale">
+        <engine type="PolyLine" color="#8a2be2" points="2">
+            <annotation type="Line" width="2" color="#ff8a2be2" startStyle="9" endStyle="9" showCaption="1" intent="2" contents="Redbeam Calibration" uniqueName="redbeam-calibration" redbeamMeasure="calibration" />
         </engine>
     </tool>
 </annotatingTools>

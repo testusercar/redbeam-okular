@@ -45,6 +45,7 @@ class QAction;
 class QWidget;
 class QPrinter;
 class QMenu;
+class QComboBox;
 
 class KConfigDialog;
 class KDirWatch;
@@ -77,6 +78,10 @@ class BookmarkList;
 class DrawingToolActions;
 class Layers;
 class SignaturePanel;
+class RedbeamAutomationBridge;
+class RedbeamScopeHud;
+class RedbeamScopePanel;
+class RedbeamScopeStore;
 
 #if HAVE_PURPOSE
 namespace Purpose
@@ -118,6 +123,7 @@ class OKULARPART_EXPORT Part : public KParts::ReadWritePart, public Okular::Docu
     Q_INTERFACES(Okular::ViewerInterface)
 
     friend class PartTest;
+    friend class ::RedbeamAutomationBridge;
 
 public:
     // Default constructor
@@ -136,6 +142,7 @@ public:
     void notifySetup(const QList<Okular::Page *> &pages, int setupFlags) override;
     void notifyViewportChanged(bool smoothMove) override;
     void notifyPageChanged(int page, int flags) override;
+    void notifyCurrentPageChanged(int previous, int current) override;
 
     bool openDocument(const QUrl &url, uint page) override;
     void startPresentation() override;
@@ -253,6 +260,7 @@ protected Q_SLOTS:
     bool slotImportPSFile();
     void slotAboutBackend();
     void slotReload();
+    void slotShowCommandPalette();
     void close();
     void cannotQuit();
     void slotShowFindBar();
@@ -268,6 +276,7 @@ protected Q_SLOTS:
     void slotRebuildBookmarkMenu();
     void enableLayers(bool enable);
     void enableSidebarSignaturesItem(bool enable);
+    void updateRedbeamScopeDocumentContext();
 
 public Q_SLOTS:
     bool saveFile() override;
@@ -299,6 +308,7 @@ private:
     /** @return the first KMainWindow among the ancestors of this part. nullptr if no KMainWindow is found. */
     KMainWindow *findMainWindow();
     bool eventFilter(QObject *watched, QEvent *event) override;
+    bool canHandleCommandPaletteShortcut(QObject *receiver);
     Document::OpenResult doOpenFile(const QMimeType &mime, const QString &fileNameToOpen, bool *isCompressedFile);
     bool openUrl(const QUrl &url, bool swapInsteadOfOpening);
 
@@ -316,10 +326,22 @@ private:
     void slotRemoveBookmark(const DocumentViewport &viewport);
     void resetStartArguments();
     void checkNativeSaveDataLoss(bool *out_wontSaveForms, bool *out_wontSaveAnnotations) const;
+    void redbeamBeginDocumentContextHydration(const QString &documentPath, const QString &reason);
+    void redbeamCompleteDocumentContextHydration(const QString &documentPath, int panelGeneration);
+    QString redbeamDocumentContextGateReason(const QString &documentPath) const;
+    void redbeamScheduleAutosave(const QString &reason);
+    void redbeamRunAutosave();
+    void redbeamDisarmAutosave(const QString &reason);
+    void redbeamArmAutosaveAfterStartupGrace(const QString &reason);
+    QString redbeamAutosaveSuppressionReason() const;
+    void redbeamLogAutosaveSuppressed(const QString &reason, const QString &trigger);
+    bool redbeamCanAutosaveCurrentDocument(QString *reason = nullptr) const;
+    bool redbeamHasAutosaveContent() const;
 
     enum SaveAsFlag {
-        NoSaveAsFlags = 0,      ///< No options
-        SaveAsOkularArchive = 1 ///< Save as Okular Archive (.okular) instead of document's native format
+        NoSaveAsFlags = 0,          ///< No options
+        SaveAsOkularArchive = 1,    ///< Save as Okular Archive (.okular) instead of document's native format
+        RedbeamAutosaveNoPrompt = 2 ///< Internal Redbeam autosave path; skip instead of prompting.
     };
     Q_DECLARE_FLAGS(SaveAsFlags, SaveAsFlag)
 
@@ -374,6 +396,7 @@ private:
     QPointer<MiniBarLogic> m_miniBarLogic;
     QPointer<MiniBar> m_miniBar;
     QPointer<MiniBar> m_pageNumberTool;
+    QPointer<QComboBox> m_redbeamScalePresetCombo;
     QPointer<QWidget> m_bottomBar;
     QPointer<PresentationWidget> m_presentationWidget;
     QPointer<ProgressWidget> m_progressWidget;
@@ -382,11 +405,26 @@ private:
     QPointer<BookmarkList> m_bookmarkList;
     QPointer<Layers> m_layers;
     QPointer<SignaturePanel> m_signaturePanel;
+    QPointer<QWidget> m_commandPalettePopup;
+    QPointer<RedbeamScopePanel> m_redbeamScopePanel;
+    QPointer<RedbeamScopeHud> m_redbeamScopeHud;
+    QPointer<RedbeamScopeStore> m_redbeamScopeStore;
+    QPointer<RedbeamAutomationBridge> m_redbeamAutomationBridge;
 
     // document watcher (and reloader) variables
     KDirWatch *m_watcher;
     QString m_watchedFilePath, m_watchedFileSymlinkTarget;
     QTimer *m_dirtyHandler;
+    QTimer *m_redbeamAutosaveTimer = nullptr;
+    bool m_redbeamAutosaveInProgress = false;
+    bool m_redbeamAutosaveArmed = false;
+    int m_redbeamAutosaveArmGeneration = 0;
+    QString m_redbeamLastAutosaveSuppressDiagnostic;
+    QString m_redbeamExpectedDocumentContextPath;
+    QString m_redbeamHydratedDocumentContextPath;
+    int m_redbeamDocumentContextLoadGeneration = 0;
+    int m_redbeamHydratedDocumentContextLoadGeneration = 0;
+    bool m_redbeamDocumentContextPending = false;
     QUrl m_oldUrl;
     Okular::DocumentViewport m_viewportDirty;
     bool m_isReloading;
@@ -418,12 +456,14 @@ private:
     QAction *m_find;
     QAction *m_findNext;
     QAction *m_findPrev;
+    QAction *m_commandPalette;
     QAction *m_save;
     QAction *m_saveAs;
     QAction *m_printPreview;
     QAction *m_showProperties;
     QAction *m_showEmbeddedFiles;
     QAction *m_exportAs;
+    QAction *m_redbeamTakeoffExport;
     QAction *m_exportAsText;
     QAction *m_exportAsDocArchive;
 #if HAVE_PURPOSE
@@ -481,6 +521,9 @@ private:
 private Q_SLOTS:
     void slotAccessibilityPreferences();
     void slotAnnotationPreferences();
+    void slotRedbeamTakeoffExport();
+    void slotRedbeamScalePresetSelected(int index);
+    void updateRedbeamScalePresetCombo();
     void slotHandleActivatedSourceReference(const QString &absFileName, int line, int col, bool *handled);
 };
 

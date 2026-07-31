@@ -17,3 +17,10 @@ CMakeLists.txt.user*
 .flatpak-builder
 build-dir
 .DS_Store
+
+# Packaging/release outputs
+/artifacts/
+/packaging/windows/out/
+/packaging/windows/_staging/
+*.zip
+*.zip.sha256

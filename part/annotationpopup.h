@@ -77,6 +77,10 @@ private:
     void doOpenPropertiesDialog(AnnotPagePair pair);
     void doSaveEmbeddedFile(AnnotPagePair pair);
     void doOpenEmbeddedFile(AnnotPagePair pair);
+    void addRedbeamScopeMenu(QMenu *menu, AnnotPagePair pair);
+    void addRedbeamAreaTakeoffAction(QMenu *menu, AnnotPagePair pair);
+    void doAssignRedbeamScope(AnnotPagePair pair, const QString &scopeId);
+    void doAddAnnotationToCurrentRedbeamScopeAsAreaTakeoff(AnnotPagePair pair);
     void doAddAnnotationBookmark(AnnotPagePair pair);
     void doRemoveAnnotationBookmark(AnnotPagePair pair);
 
