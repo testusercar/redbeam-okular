@@ -67,8 +67,7 @@ TOC::TOC(QWidget *parent, Okular::Document *document)
     KTitleWidget *titleWidget = new KTitleWidget(this);
     titleWidget->setLevel(4);
     titleWidget->setText(i18n("Contents"));
-    mainlay->addWidget(titleWidget);
-    mainlay->setAlignment(titleWidget, Qt::AlignHCenter);
+    titleWidget->hide();
     m_searchLine = new KTreeViewSearchLine(this);
     mainlay->addWidget(m_searchLine);
     m_searchLine->setPlaceholderText(i18n("Search…"));
@@ -84,12 +83,13 @@ TOC::TOC(QWidget *parent, Okular::Document *document)
     mainlay->addWidget(m_scopeFilterCombo);
 
     m_treeView = new QTreeView(this);
+    m_treeView->setObjectName(QStringLiteral("redbeamContentsTree"));
     mainlay->addWidget(m_treeView);
     m_model = new TOCModel(document, m_treeView);
     m_treeView->setModel(m_model);
     m_treeView->setSortingEnabled(false);
     m_treeView->setRootIsDecorated(true);
-    m_treeView->setAlternatingRowColors(true);
+    m_treeView->setAlternatingRowColors(false);
     m_treeView->setTextElideMode(Qt::ElideRight);
     m_treeView->setUniformRowHeights(true);
     m_treeView->setIndentation(14);

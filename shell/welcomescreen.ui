@@ -229,7 +229,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
            <item>
             <widget class="QPushButton" name="openButton">
              <property name="text">
-              <string comment="on welcome screen">Open Document...</string>
+              <string comment="on welcome screen">Open Project Folder...</string>
              </property>
              <property name="icon">
               <iconset theme="document-open" />
@@ -379,7 +379,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
                </font>
               </property>
               <property name="text">
-               <string comment="on welcome screen">Recent documents</string>
+               <string comment="on welcome screen">Recent projects</string>
               </property>
               <property name="alignment">
                <set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignVCenter</set>

@@ -24,8 +24,10 @@
 #endif // HAVE_DBUS
 #include <QIcon>
 #include <QList>
+#include <QHash>
 #include <QPointer>
 #include <QProcess>
+#include <QSet>
 #include <QUrl>
 
 #include <KCompressionDevice>
@@ -40,12 +42,16 @@
 #include "../kdocumentviewer.h"
 
 #include "okularpart_export.h"
+#include "../redbeam/redbeamprojectservice.h"
+#include "../redbeam/redbeamviewerinterface.h"
 
 class QAction;
 class QWidget;
 class QPrinter;
 class QMenu;
 class QComboBox;
+class QListWidget;
+class QTabWidget;
 
 class KConfigDialog;
 class KDirWatch;
@@ -115,12 +121,13 @@ enum EmbedMode {
  * @author Wilco Greven <greven@kde.org>
  * @version 0.2
  */
-class OKULARPART_EXPORT Part : public KParts::ReadWritePart, public Okular::DocumentObserver, public KDocumentViewer, public Okular::ViewerInterface
+class OKULARPART_EXPORT Part : public KParts::ReadWritePart, public Okular::DocumentObserver, public KDocumentViewer, public Okular::ViewerInterface, public RedbeamViewerInterface
 {
     Q_OBJECT
     Q_CLASSINFO("D-Bus Interface", "org.kde.okular")
     Q_INTERFACES(KDocumentViewer)
     Q_INTERFACES(Okular::ViewerInterface)
+    Q_INTERFACES(RedbeamViewerInterface)
 
     friend class PartTest;
     friend class ::RedbeamAutomationBridge;
@@ -158,6 +165,22 @@ public:
     void setShowSourceLocationsGraphically(bool show) override;
     bool openNewFilesInTabs() const override;
     QWidget *getSideContainer() const override;
+    void attachRedbeamProject(RedbeamProjectSession *session,
+                              const QString &documentId,
+                              const QString &windowId,
+                              RedbeamWindowRole role) override;
+    void detachRedbeamProject() override;
+    QString redbeamDocumentId() const override;
+    QString redbeamWindowId() const override;
+    RedbeamWindowRole redbeamWindowRole() const override;
+    QWidget *redbeamScopeWorkspaceWidget() const override;
+    void setRedbeamWorkspaceMode(RedbeamWorkspaceMode mode) override;
+    void setRedbeamActiveScope(const QString &scopeId) override;
+    QString createRedbeamScope(const QString &label, const QString &scopeType) override;
+    bool openRedbeamScopeEditor(const QString &scopeId) override;
+    void activateRedbeamTool(const QString &scopeId, const QString &toolId) override;
+    double redbeamZoomPercent() const override;
+    void applyRedbeamApplicationSetting(const QString &settingId, const QVariant &value) override;
     Q_INVOKABLE bool activateTabIfAlreadyOpenFile() const;
 
     void setModified(bool modified) override;
@@ -315,6 +338,7 @@ private:
     void setupViewerActions();
     void setViewerShortcuts();
     void setupActions();
+    bool openRedbeamSettingsRoute(const QString &categoryId, const QString &settingId = QString());
 
     void setupPrint(QPrinter &printer);
     bool doPrint(QPrinter &printer);
@@ -334,6 +358,15 @@ private:
     void redbeamDisarmAutosave(const QString &reason);
     void redbeamArmAutosaveAfterStartupGrace(const QString &reason);
     QString redbeamAutosaveSuppressionReason() const;
+    void redbeamSynchronizeProjectPages();
+    void redbeamIndexAvailablePageText(int pageNumber);
+    void redbeamProcessNextTextIndex();
+    double redbeamProjectCalibrationForPage(int pageNumber, QString *pageId = nullptr) const;
+    void redbeamPersistProjectCalibration(int pageNumber, double feetPerPdfPoint, const QString &source, RedbeamCommandOrigin origin = RedbeamCommandOrigin::Manual);
+    void redbeamImportLegacyCalibrations();
+    void redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes);
+    void redbeamProjectMarkupsOntoPage(int pageNumber);
+    void redbeamProjectAllMarkups();
     void redbeamLogAutosaveSuppressed(const QString &reason, const QString &trigger);
     bool redbeamCanAutosaveCurrentDocument(QString *reason = nullptr) const;
     bool redbeamHasAutosaveContent() const;
@@ -403,6 +436,11 @@ private:
     QPointer<PageSizeLabel> m_pageSizeLabel;
     QPointer<Reviews> m_reviewsWidget;
     QPointer<BookmarkList> m_bookmarkList;
+    QPointer<QWidget> m_redbeamPagesBox;
+    QPointer<QWidget> m_redbeamOutlineContainer;
+    QPointer<QTabWidget> m_redbeamOutlineTabs;
+    QPointer<QWidget> m_redbeamSearchPanel;
+    QPointer<QListWidget> m_redbeamSearchResults;
     QPointer<Layers> m_layers;
     QPointer<SignaturePanel> m_signaturePanel;
     QPointer<QWidget> m_commandPalettePopup;
@@ -410,6 +448,17 @@ private:
     QPointer<RedbeamScopeHud> m_redbeamScopeHud;
     QPointer<RedbeamScopeStore> m_redbeamScopeStore;
     QPointer<RedbeamAutomationBridge> m_redbeamAutomationBridge;
+    QPointer<RedbeamProjectSession> m_redbeamProjectSession;
+    QString m_redbeamProjectDocumentId;
+    QString m_redbeamProjectWindowId;
+    RedbeamWindowRole m_redbeamProjectWindowRole = RedbeamWindowRole::Project;
+    RedbeamWorkspaceMode m_redbeamWorkspaceMode = RedbeamWorkspaceMode::Classic;
+    QHash<int, QSet<QString>> m_redbeamKnownMarkupIds;
+    bool m_redbeamProjectingMarkups = false;
+    QList<int> m_redbeamTextIndexQueue;
+    QTimer *m_redbeamTextIndexTimer = nullptr;
+    QString m_redbeamTextIndexJobId;
+    int m_redbeamTextIndexTotal = 0;
 
     // document watcher (and reloader) variables
     KDirWatch *m_watcher;
@@ -417,6 +466,7 @@ private:
     QTimer *m_dirtyHandler;
     QTimer *m_redbeamAutosaveTimer = nullptr;
     bool m_redbeamAutosaveInProgress = false;
+    bool m_redbeamExternalChangeReviewPending = false;
     bool m_redbeamAutosaveArmed = false;
     int m_redbeamAutosaveArmGeneration = 0;
     QString m_redbeamLastAutosaveSuppressDiagnostic;

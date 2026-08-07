@@ -94,9 +94,15 @@ void SignaturePanel::slotShowContextMenu()
 
     QMenu *menu = new QMenu(this);
     if (d->m_currentForm->signatureType() == Okular::FormFieldSignature::UnsignedSignature) {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+        QAction *unavailableAction = new QAction(i18n("Signature creation is not available in REDBEAM"), menu);
+        unavailableAction->setEnabled(false);
+        menu->addAction(unavailableAction);
+#else
         QAction *signAction = new QAction(i18n("&Sign…"), menu);
         connect(signAction, &QAction::triggered, this, &SignaturePanel::signUnsignedSignature);
         menu->addAction(signAction);
+#endif
     } else {
         QAction *sigProp = new QAction(i18n("Properties"), menu);
         connect(sigProp, &QAction::triggered, this, &SignaturePanel::slotViewProperties);
@@ -115,8 +121,12 @@ void SignaturePanel::slotViewProperties()
 
 void SignaturePanel::signUnsignedSignature()
 {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+    return;
+#else
     Q_D(SignaturePanel);
     SignaturePartUtils::signUnsignedSignature(d->m_currentForm, d->m_pageView, d->m_document);
+#endif
 }
 
 void SignaturePanel::notifySetup(const QList<Okular::Page *> & /*pages*/, int setupFlags)

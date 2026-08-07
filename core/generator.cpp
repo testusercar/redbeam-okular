@@ -649,6 +649,11 @@ bool PixmapRequest::preload() const
     return d->mFeatures & Preload;
 }
 
+bool PixmapRequest::modelInput() const
+{
+    return d->mFeatures & ModelInput;
+}
+
 Page *PixmapRequest::page() const
 {
     return d->mPage;

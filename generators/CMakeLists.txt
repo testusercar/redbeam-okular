@@ -11,6 +11,23 @@ endfunction()
 
 # let's enable the generators properly configured
 
+if(REDBEAM_FOCUSED_BUILD)
+  if(NOT Poppler_Qt6_FOUND)
+    message(FATAL_ERROR "REDBEAM focused builds require the Poppler PDF generator")
+  endif()
+  if(NOT TIFF_FOUND)
+    message(FATAL_ERROR "REDBEAM focused builds require TIFF support")
+  endif()
+  add_subdirectory(poppler)
+  add_subdirectory(kimgio)
+  add_subdirectory(tiff)
+  set_property(GLOBAL PROPERTY redbeam_approved_generator_list
+    okularGenerator_poppler
+    okularGenerator_kimgio
+    okularGenerator_tiff)
+  return()
+endif()
+
 if(Poppler_Qt6_FOUND)
   add_subdirectory(poppler)
 endif(Poppler_Qt6_FOUND)

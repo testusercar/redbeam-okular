@@ -108,7 +108,7 @@ public:
     void setTextToolsEnabled(bool enabled);
 
     enum class ShowTip { Yes, No };
-    enum class RedbeamScopeTool { AreaShape, CutoutShape, PatternOrigin, PatternDirection, MarkupPolygon, TextHighlight, TextCallout };
+    enum class RedbeamScopeTool { AreaShape, CutoutShape, PatternOrigin, PatternDirection, MarkupPolygon, TextHighlight, TextCallout, Linear, Count };
     enum class RedbeamOrientationTarget { Automatic, SelectedArea, Page, Scope };
     // selects the active tool
     void selectBuiltinTool(int toolId, ShowTip showTip);

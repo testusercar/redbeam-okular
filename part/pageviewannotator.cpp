@@ -2342,6 +2342,8 @@ static QStringList redbeamScopeToolDefinitions()
         QStringLiteral("<tool default=\"true\" id=\"5\" name=\"Redbeam Scope Polygon Markup\" type=\"polygon\"><engine color=\"#2d9cdb\" points=\"-1\" type=\"PolyLine\"><annotation color=\"#ff2d9cdb\" contents=\"Redbeam Polygon Markup\" innerColor=\"#2d9cdb\" opacity=\"0.22\" type=\"Line\" uniqueName=\"redbeam-markup-polygon\" width=\"2\"/></engine></tool>"),
         QStringLiteral("<tool default=\"true\" id=\"6\" name=\"Redbeam Scope Text Highlight\" type=\"highlight\"><engine color=\"#2d9cdb\" type=\"TextSelector\"><annotation color=\"#ff2d9cdb\" contents=\"Redbeam Text Highlight\" opacity=\"0.35\" type=\"Highlight\" uniqueName=\"redbeam-markup-highlight\"/></engine></tool>"),
         QStringLiteral("<tool default=\"true\" id=\"7\" name=\"Redbeam Scope Text Callout\" type=\"typewriter\"><engine color=\"#2d9cdb\" block=\"true\" type=\"PickPoint\"><annotation color=\"#ff2d9cdb\" opacity=\"0.18\" textColor=\"#000000\" type=\"Callout\" uniqueName=\"redbeam-markup-callout\" width=\"1.2\" font=\"Noto Sans,10,-1,5,50,0,0,0,0,0,Regular\"/></engine></tool>"),
+        QStringLiteral("<tool default=\"true\" id=\"8\" name=\"Redbeam Scope Linear Takeoff\" type=\"straight-line\"><engine color=\"#2d9cdb\" points=\"2\" redbeamSnapMode=\"line\" type=\"PolyLine\"><annotation color=\"#ff2d9cdb\" contents=\"Redbeam Linear Takeoff\" type=\"Line\" uniqueName=\"redbeam-markup-linear\" width=\"2\"/></engine></tool>"),
+        QStringLiteral("<tool default=\"true\" id=\"9\" name=\"Redbeam Scope Count Takeoff\" type=\"ellipse\"><engine color=\"#2d9cdb\" center=\"true\" size=\"9\" type=\"PickPoint\"><annotation color=\"#ff2d9cdb\" contents=\"Redbeam Count Takeoff\" innerColor=\"#2d9cdb\" opacity=\"0.95\" type=\"GeomCircle\" uniqueName=\"redbeam-markup-count\" width=\"1.5\"/></engine></tool>"),
     };
 }
 
@@ -2795,6 +2797,12 @@ void PageViewAnnotator::selectRedbeamScopeTool(RedbeamScopeTool tool, ShowTip sh
         break;
     case RedbeamScopeTool::TextCallout:
         toolId = 7;
+        break;
+    case RedbeamScopeTool::Linear:
+        toolId = 8;
+        break;
+    case RedbeamScopeTool::Count:
+        toolId = 9;
         break;
     case RedbeamScopeTool::AreaShape:
     default:

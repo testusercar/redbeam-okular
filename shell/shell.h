@@ -17,6 +17,7 @@
 #include <QList>
 #include <QMimeDatabase>
 #include <QMimeType>
+#include <QPointer>
 #include <kparts/mainwindow.h>
 #include <kparts/readwritepart.h>
 
@@ -27,13 +28,29 @@
 #endif
 #include <QStackedWidget>
 
+#include <memory>
+
 #include "welcomescreen.h"
 
 class Sidebar;
+class RedbeamProjectNavigation;
+class RedbeamProjectSession;
+class RedbeamWorkspaceTopBar;
+class RedbeamScopeDock;
+class RedbeamRightWorkspace;
+class RedbeamContextWindow;
+class RedbeamSettingsPage;
 class KRecentFilesAction;
 class KToggleAction;
 class QTabWidget;
+class QDockWidget;
+class QGridLayout;
+class QDialog;
+class QResizeEvent;
 class KPluginFactory;
+template<typename T>
+class QFutureWatcher;
+struct RedbeamCatalogResult;
 
 /**
  * This is the application "Shell".  It has a menubar and a toolbar
@@ -71,10 +88,15 @@ public:
 
     bool openDocument(const QUrl &url, const QString &serializedOptions);
 
+    bool openProjectFolder(const QString &rootPath);
+
 public Q_SLOTS:
     Q_SCRIPTABLE Q_NOREPLY void tryRaise(const QString &startupId);
     Q_SCRIPTABLE bool openDocument(const QString &urlString, const QString &serializedOptions = QString());
     Q_SCRIPTABLE bool canOpenDocs(int numDocs, int desktop);
+    void openSettings(const QString &categoryId = QStringLiteral("general"), const QString &settingId = QString());
+    void returnToWorkspace();
+    Q_SCRIPTABLE bool ownsProjectForDocument(const QString &urlString) const;
 
 protected:
     /**
@@ -100,10 +122,16 @@ protected:
     bool queryClose() override;
 
     void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
     void keyPressEvent(QKeyEvent *) override;
+    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
 
 private Q_SLOTS:
     void fileOpen();
+    void openProjectFolderDialog();
+    void refreshProjectCatalog();
+    void finishProjectCatalog();
+    void openProjectDocument(const QUrl &url);
 
     void slotUpdateFullScreen();
     void slotShowMenubar();
@@ -143,23 +171,39 @@ private Q_SLOTS:
 
     void hideWelcomeScreen();
     void showWelcomeScreen();
-    void refreshRecentsOnWelcomeScreen();
+    void refreshRecentProjectsOnWelcomeScreen();
 
-    void forgetRecentItem(QUrl const &url);
+    void forgetRecentProject(QUrl const &url);
 
 Q_SIGNALS:
     void moveSplitter(int sideWidgetSize);
 
 private:
     void saveRecents();
+    void saveRecentProjects();
     void setupAccel();
     void setupActions();
+    void applyShortcutOverrides(KActionCollection *collection);
     void openNewTab(const QUrl &url, const QString &serializedOptions);
     void applyOptionsToPart(QObject *part, const QString &serializedOptions);
     void connectPart(const KParts::ReadWritePart *part);
     int findTabIndex(QObject *sender) const;
     int findTabIndex(const QUrl &url) const;
     void readRecentFilesSettings();
+    void startProjectCatalog();
+    QString projectDocumentIdForUrl(const QUrl &url) const;
+    void attachProjectToPart(KParts::ReadWritePart *part, const QString &documentId = QString());
+    void setupRedbeamWorkspace();
+    void applyRedbeamChrome();
+    void showRedbeamEmptyState();
+    void updateRedbeamWorkspaceViewer();
+    void updateRedbeamBottomHeight();
+    void popOutRedbeamScopeWorkspace();
+    void restoreRedbeamScopeWorkspace();
+    bool routeProjectDocumentOpen(const QUrl &url, const QString &serializedOptions);
+    RedbeamContextWindow *createRedbeamContextWindow(const QUrl &initialDocument = {});
+    RedbeamContextWindow *openProjectDocumentInNewWindow(const QUrl &url);
+    void openRedbeamContextWindow();
 
 private:
     void reloadAllXML();
@@ -167,6 +211,7 @@ private:
 
     KPluginFactory *m_partFactory;
     KRecentFilesAction *m_recent;
+    KRecentFilesAction *m_recentProjects = nullptr;
     QStringList m_fileformats;
     bool m_fileformatsscanned;
     QAction *m_printAction;
@@ -179,6 +224,8 @@ private:
     KToggleAction *m_openInTab;
     WelcomeScreen *m_welcomeScreen;
     QStackedWidget *m_centralStackedWidget;
+    QWidget *m_redbeamCentralHost = nullptr;
+    QGridLayout *m_redbeamCentralLayout = nullptr;
     Sidebar *m_sidebar = nullptr;
 
     struct TabState {
@@ -199,6 +246,31 @@ private:
     QAction *m_undoCloseTab;
     QAction *m_showSidebarAction = nullptr;
     QAction *m_lockSidebarAction = nullptr;
+    QAction *m_openProjectAction = nullptr;
+    RedbeamProjectNavigation *m_projectNavigation = nullptr;
+    std::unique_ptr<RedbeamProjectSession> m_projectSession;
+    QFutureWatcher<RedbeamCatalogResult> *m_catalogWatcher = nullptr;
+    QString m_projectRoot;
+    QString m_redbeamWindowId;
+    RedbeamWorkspaceTopBar *m_redbeamTopBar = nullptr;
+    RedbeamScopeDock *m_redbeamScopeDock = nullptr;
+    RedbeamRightWorkspace *m_redbeamRightWorkspace = nullptr;
+    QDockWidget *m_redbeamRightDock = nullptr;
+    QWidget *m_redbeamScopeDockHost = nullptr;
+    QPointer<QDialog> m_redbeamScopeWindow;
+    int m_redbeamScopeDockedState = 0;
+    QWidget *m_redbeamEmptyState = nullptr;
+    QPointer<RedbeamContextWindow> m_redbeamContextWindow;
+    RedbeamSettingsPage *m_redbeamSettingsPage = nullptr;
+    QPointer<QWidget> m_settingsReturnWidget;
+    QPointer<QWidget> m_settingsReturnFocus;
+    bool m_settingsSidebarWasVisible = false;
+    bool m_settingsRightDockWasVisible = false;
+    bool m_settingsBottomDockWasVisible = false;
+    bool m_settingsOpen = false;
+    QPointer<QWidget> m_redbeamExternalOpenTarget;
+    bool m_redbeamRightDrawerOpened = false;
+    bool m_redbeamLeftRailOnly = false;
 
     bool m_isValid;
 };

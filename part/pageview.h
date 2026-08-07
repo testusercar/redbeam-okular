@@ -118,6 +118,8 @@ public:
     std::unique_ptr<Okular::RegularAreaRect> textSelectionForItem(const PageViewItem *item, const QPoint startPoint = QPoint(), const QPoint endPoint = QPoint());
 
     void reparseConfig();
+    void setRedbeamInputDeviceMode(const QString &mode);
+    void setRedbeamReducedMotion(bool reduced);
 
     KActionCollection *actionCollection() const;
     QAction *toggleFormsAction() const;

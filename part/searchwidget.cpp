@@ -34,6 +34,7 @@ SearchWidget::SearchWidget(QWidget *parent, Okular::Document *document)
 
     // 2. text line
     m_lineEdit = new SearchLineEdit(this, document);
+    m_lineEdit->setObjectName(QStringLiteral("redbeamPdfSearchLineEdit"));
     m_lineEdit->setClearButtonEnabled(true);
     m_lineEdit->setPlaceholderText(i18n("Search…"));
     m_lineEdit->setToolTip(i18n("Enter at least 3 letters to filter pages"));
@@ -77,6 +78,11 @@ SearchWidget::SearchWidget(QWidget *parent, Okular::Document *document)
 void SearchWidget::clearText()
 {
     m_lineEdit->clear();
+}
+
+QString SearchWidget::searchText() const
+{
+    return m_lineEdit ? m_lineEdit->text().trimmed() : QString();
 }
 
 void SearchWidget::slotMenuChaged(QAction *act)

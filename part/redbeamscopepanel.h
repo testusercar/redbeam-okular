@@ -24,6 +24,7 @@ class QComboBox;
 class QLabel;
 class QSlider;
 class QToolButton;
+class RedbeamProjectSession;
 
 namespace Okular
 {
@@ -47,12 +48,15 @@ public:
 
     QList<RedbeamScopeDefinition> scopes() const;
     QString documentPath() const;
+    RedbeamProjectSession *projectSession() const;
+    void attachProjectSession(RedbeamProjectSession *session);
     void setDocumentPath(const QString &documentPath);
     RedbeamScopeDefinition addScope(const QString &label, const QString &type);
     bool updateScope(const RedbeamScopeDefinition &scope);
     bool removeScope(const QString &scopeId);
     RedbeamScopeDefinition scopeById(const QString &scopeId) const;
     void setScopes(const QList<RedbeamScopeDefinition> &scopes);
+    void importLegacySettingsScopesAfterEmbedded();
     static QJsonObject defaultParametersForType(const QString &type);
 
 Q_SIGNALS:
@@ -62,9 +66,14 @@ private:
     void load();
     void save() const;
     QString settingsKey() const;
+    QList<RedbeamScopeDefinition> loadLegacyScopes() const;
+    void loadProjectScopes();
+    static QString projectScopeType(const QString &type);
 
     QString m_documentPath;
     QList<RedbeamScopeDefinition> m_scopes;
+    QPointer<RedbeamProjectSession> m_projectSession;
+    bool m_loadingProject = false;
 };
 
 class OKULARPART_EXPORT RedbeamScopePanel : public QWidget
@@ -94,6 +103,7 @@ public:
     int documentContextRestoreCompletedGeneration() const;
     void setPageCalibrationFeetPerPdfPoint(int pageNumber, double value, const QString &reason);
     void syncPageCalibrationFromRuntime(int pageNumber, const QString &reason);
+    void setWorkspacePresentation(bool enabled);
 
 Q_SIGNALS:
     void activeScopeChanged(const QString &scopeId);
@@ -101,6 +111,7 @@ Q_SIGNALS:
 
 public Q_SLOTS:
     void setActiveScopeId(const QString &scopeId);
+    void activateWorkspaceTool(const QString &scopeId, const QString &toolId);
     void refreshScopeViews();
     void exportTakeoffPackage();
 
@@ -173,8 +184,11 @@ private:
     QLabel *m_activeScopeMetaLabel = nullptr;
     QLabel *m_activeScopeSwatch = nullptr;
     QStackedWidget *m_scopeStack = nullptr;
+    QWidget *m_headerWidget = nullptr;
+    QToolButton *m_popOutButton = nullptr;
     QList<ScopeWidgets> m_scopeWidgets;
     bool m_detachedView = false;
+    bool m_workspacePresentation = false;
     bool m_refreshScheduled = false;
     bool m_skipNextToolBoxRebuild = false;
     bool m_initializingDocumentContext = false;

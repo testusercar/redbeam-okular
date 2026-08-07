@@ -1277,8 +1277,13 @@ SignatureEdit::SignatureEdit(Okular::FormFieldSignature *signature, PageView *pa
 {
     setCursor(Qt::PointingHandCursor);
     if (signature->signatureType() == Okular::FormFieldSignature::UnsignedSignature) {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+        setCursor(Qt::ArrowCursor);
+        setToolTip(i18nc("Digital signature", "Unsigned signature placeholder (creation is not supported in REDBEAM)"));
+#else
         setToolTip(i18nc("Digital signature", "Signature placeholder (Click to Sign)"));
         connect(this, &SignatureEdit::clicked, this, &SignatureEdit::signUnsignedSignature);
+#endif
     } else {
         connect(this, &SignatureEdit::clicked, this, &SignatureEdit::slotViewProperties);
     }
@@ -1343,9 +1348,15 @@ void SignatureEdit::contextMenuEvent(QContextMenuEvent *event)
     QMenu *menu = new QMenu(this);
     Okular::FormFieldSignature *formSignature = static_cast<Okular::FormFieldSignature *>(formField());
     if (formSignature->signatureType() == Okular::FormFieldSignature::UnsignedSignature) {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+        QAction *unavailableAction = new QAction(i18n("Signature creation is not available in REDBEAM"), menu);
+        unavailableAction->setEnabled(false);
+        menu->addAction(unavailableAction);
+#else
         QAction *signAction = new QAction(i18n("&Sign…"), menu);
         connect(signAction, &QAction::triggered, this, &SignatureEdit::signUnsignedSignature);
         menu->addAction(signAction);
+#endif
     } else {
         QAction *signatureProperties = new QAction(i18n("Signature Properties"), menu);
         connect(signatureProperties, &QAction::triggered, this, &SignatureEdit::slotViewProperties);
@@ -1388,6 +1399,9 @@ void SignatureEdit::slotViewProperties()
 
 void SignatureEdit::signUnsignedSignature()
 {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+    return;
+#else
     if (m_dummyMode) {
         return;
     }
@@ -1395,6 +1409,7 @@ void SignatureEdit::signUnsignedSignature()
     const Okular::FormFieldSignature *formSignature = static_cast<Okular::FormFieldSignature *>(formField());
     PageView *pageView = static_cast<PageView *>(parent()->parent());
     SignaturePartUtils::signUnsignedSignature(formSignature, pageView, pageView->document());
+#endif
 }
 
 // Code for additional action handling.

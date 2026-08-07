@@ -18,6 +18,8 @@
 
 #include "shell.h"
 
+#include <algorithm>
+
 // qt/kde includes
 #include <KActionCollection>
 #include <KConfigGroup>
@@ -38,28 +40,65 @@
 #include <KWindowSystem>
 #include <KXMLGUIFactory>
 #include <QApplication>
+#include <QAbstractButton>
+#include <QColor>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QFutureWatcher>
+#include <QFrame>
+#include <QGridLayout>
+#include <QHBoxLayout>
 #if HAVE_DBUS
 #include <QDBusConnection>
 #endif // HAVE_DBUS
 #include <QDockWidget>
 #include <QDragMoveEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QJsonArray>
+#include <QLabel>
+#include <QLibrary>
 #include <QMenuBar>
 #include <QMimeData>
 #include <QObject>
 #include <QPointer>
+#include <QResizeEvent>
 #include <QScreen>
+#include <QSizePolicy>
+#include <QStatusBar>
+#include <QStyle>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
+#include <QToolBar>
+#include <QToolButton>
+#include <QUuid>
+#include <QVBoxLayout>
+#include <QWindow>
+#include <QtConcurrentRun>
+
+#ifdef Q_OS_WIN
+#include <dwmapi.h>
+#include <qt_windows.h>
+#include <windowsx.h>
+#endif
 
 #include <kio_version.h>
 #include <kxmlgui_version.h>
 
 // local includes
 #include "../interfaces/viewerinterface.h"
+#include "../redbeam/redbeamprojectsession.h"
+#include "../redbeam/redbeamsettingsservice.h"
+#include "../redbeam/redbeamviewerinterface.h"
 #include "kdocumentviewer.h"
+#include "redbeamproject.h"
+#include "redbeamprojectnavigation.h"
+#include "redbeamsettingspage.h"
+#include "redbeamdesignsystem.h"
+#include "redbeamdiagnostics.h"
+#include "redbeamicons.h"
+#include "redbeamworkspace.h"
 #include "shellutils.h"
 
 static const char *shouldShowMenuBarComingFromFullScreen = "shouldShowMenuBarComingFromFullScreen";
@@ -67,6 +106,7 @@ static const char *shouldShowToolBarComingFromFullScreen = "shouldShowToolBarCom
 
 static const char *const SESSION_URL_KEY = "Urls";
 static const char *const SESSION_TAB_KEY = "ActiveTab";
+static const char *const SESSION_PROJECT_ROOT_KEY = "RedbeamProjectRoot";
 
 static constexpr char SIDEBAR_LOCKED_KEY[] = "LockSidebar";
 static constexpr char SIDEBAR_VISIBLE_KEY[] = "ShowSidebar";
@@ -79,16 +119,156 @@ static inline QString RecentFilesGroupKey()
 {
     return QStringLiteral("Recent Files");
 }
+static inline QString RecentProjectsGroupKey()
+{
+    return QStringLiteral("Recent Projects");
+}
 static inline QString GeneralGroupKey()
 {
     return QStringLiteral("General");
 }
+static inline QString RedbeamSessionGroupKey()
+{
+    return QStringLiteral("REDBEAM Session");
+}
+
+static bool isRedbeamViewerFormat(const QString &filePath)
+{
+    const QString suffix = QFileInfo(filePath).suffix().toLower();
+    return suffix == QLatin1String("pdf") || suffix == QLatin1String("png")
+        || suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg")
+        || suffix == QLatin1String("tif") || suffix == QLatin1String("tiff");
+}
+
+#ifdef Q_OS_WIN
+using DwmExtendFrameIntoClientAreaFunction = HRESULT(WINAPI *)(HWND, const MARGINS *);
+using DwmSetWindowAttributeFunction = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+
+static DwmExtendFrameIntoClientAreaFunction redbeamDwmExtendFrame()
+{
+    static const auto function = reinterpret_cast<DwmExtendFrameIntoClientAreaFunction>(
+        QLibrary::resolve(QStringLiteral("dwmapi"), "DwmExtendFrameIntoClientArea"));
+    return function;
+}
+
+static DwmSetWindowAttributeFunction redbeamDwmSetWindowAttribute()
+{
+    static const auto function = reinterpret_cast<DwmSetWindowAttributeFunction>(
+        QLibrary::resolve(QStringLiteral("dwmapi"), "DwmSetWindowAttribute"));
+    return function;
+}
+
+static void updateRedbeamCornerPreference(HWND hwnd, bool maximized)
+{
+    const auto setDwmAttribute = redbeamDwmSetWindowAttribute();
+    if (!hwnd || !setDwmAttribute) {
+        return;
+    }
+
+    constexpr DWORD windowCornerPreference = 33; // DWMWA_WINDOW_CORNER_PREFERENCE
+    constexpr DWORD doNotRound = 1; // DWMWCP_DONOTROUND
+    constexpr DWORD roundWhenAppropriate = 2; // DWMWCP_ROUND
+    const DWORD preference = maximized ? doNotRound : roundWhenAppropriate;
+    setDwmAttribute(hwnd, windowCornerPreference, &preference, sizeof(preference));
+}
+
+static bool configureRedbeamNativeFrame(QWidget *window)
+{
+    if (!window) {
+        return false;
+    }
+
+    const HWND hwnd = reinterpret_cast<HWND>(window->winId());
+    if (!hwnd) {
+        return false;
+    }
+
+    // Preserve a normal Win32 top-level window from Qt, then remove only the
+    // visible caption. WM_NCCALCSIZE gives REDBEAM the whole surface while
+    // WS_THICKFRAME leaves sizing, shadows, Snap, and window animations under
+    // Windows rather than Qt's frameless-window emulation.
+    LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+    style |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+    style &= ~WS_CAPTION;
+    SetWindowLongPtr(hwnd, GWL_STYLE, style);
+
+    const auto extendFrame = redbeamDwmExtendFrame();
+    if (extendFrame) {
+        const MARGINS shadowMargins{1, 1, 1, 1};
+        extendFrame(hwnd, &shadowMargins);
+    }
+    const bool maximized = IsZoomed(hwnd);
+    updateRedbeamCornerPreference(hwnd, maximized);
+    if (const auto setDwmAttribute = redbeamDwmSetWindowAttribute()) {
+        constexpr DWORD useImmersiveDarkMode = 20; // DWMWA_USE_IMMERSIVE_DARK_MODE
+        constexpr DWORD borderColorAttribute = 34; // DWMWA_BORDER_COLOR
+        constexpr DWORD captionColorAttribute = 35; // DWMWA_CAPTION_COLOR
+        const bool dark = window->palette().color(QPalette::Window).lightness() < 128;
+        const BOOL darkMode = dark ? TRUE : FALSE;
+        const QColor border = dark ? QColor(QStringLiteral("#2A2A2A")) : QColor(QStringLiteral("#D0D0CC"));
+        const QColor caption = dark ? QColor(QStringLiteral("#050505")) : QColor(QStringLiteral("#FBFBFA"));
+        const DWORD borderColor = RGB(border.red(), border.green(), border.blue());
+        const DWORD captionColor = RGB(caption.red(), caption.green(), caption.blue());
+        setDwmAttribute(hwnd, useImmersiveDarkMode, &darkMode, sizeof(darkMode));
+        setDwmAttribute(hwnd, borderColorAttribute, &borderColor, sizeof(borderColor));
+        setDwmAttribute(hwnd, captionColorAttribute, &captionColor, sizeof(captionColor));
+    }
+    window->setProperty("redbeamNativeFrameMaximized", maximized);
+
+    SetWindowPos(hwnd,
+                 nullptr,
+                 0,
+                 0,
+                 0,
+                 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    return (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CAPTION) == 0;
+}
+
+static void setCaptionControlState(QWidget *window, int hitCode, bool hovered, bool pressed)
+{
+    const struct {
+        const char *name;
+        int hitCode;
+    } controls[] = {
+        {"redbeamCaptionMinimize", HTMINBUTTON},
+        {"redbeamCaptionMaximize", HTMAXBUTTON},
+        {"redbeamCaptionClose", HTCLOSE},
+    };
+    for (const auto &control : controls) {
+        if (auto *button = window->findChild<QAbstractButton *>(QString::fromLatin1(control.name))) {
+            const bool active = control.hitCode == hitCode;
+            const bool hoverValue = hovered && active;
+            const bool pressedValue = pressed && active;
+            if (button->property("nativeHover").toBool() != hoverValue
+                || button->property("nativePressed").toBool() != pressedValue) {
+                button->setProperty("nativeHover", hoverValue);
+                button->setProperty("nativePressed", pressedValue);
+                button->style()->unpolish(button);
+                button->style()->polish(button);
+                button->update();
+            }
+        }
+    }
+}
+
+static bool globalPointInside(QWidget *window, const char *objectName, const QPoint &globalPoint)
+{
+    QWidget *child = window ? window->findChild<QWidget *>(QString::fromLatin1(objectName)) : nullptr;
+    return child && child->isVisible() && child->rect().contains(child->mapFromGlobal(globalPoint));
+}
+#endif
 
 class ResizableStackedWidget : public QStackedWidget
 {
     Q_OBJECT
 
 public:
+    explicit ResizableStackedWidget(QWidget *parent = nullptr)
+        : QStackedWidget(parent)
+    {
+    }
+
     QSize sizeHint() const override
     {
         return currentWidget()->sizeHint();
@@ -153,19 +333,145 @@ public:
     void addWidget(QWidget *widget)
     {
         m_stackedWidget->addWidget(widget);
+        if (m_stackedWidget->currentWidget() == widget) {
+            attachProjectWidget(widget);
+        }
     }
 
     void removeWidget(QWidget *widget)
     {
+        QTabWidget *tabs = navigationTabs(widget);
+        if (tabs && tabs == m_projectNavigationTabs) {
+            m_projectWasCurrent = tabs->currentWidget() == m_projectWidget;
+            const int projectIndex = tabs->indexOf(m_projectWidget);
+            if (projectIndex >= 0) {
+                tabs->removeTab(projectIndex);
+            }
+            if (m_projectWidget) {
+                m_projectWidget->setParent(this);
+                m_projectWidget->hide();
+            }
+            m_projectNavigationTabs = nullptr;
+        }
         m_stackedWidget->removeWidget(widget);
+        attachProjectWidget(m_stackedWidget->currentWidget());
     }
 
     void setCurrentWidget(QWidget *widget)
     {
         m_stackedWidget->setCurrentWidget(widget);
+        attachProjectWidget(widget);
+    }
+
+    void setProjectWidget(QWidget *widget)
+    {
+        if (m_projectWidget == widget) {
+            return;
+        }
+        if (m_projectWidget) {
+            const int oldIndex = m_projectNavigationTabs ? m_projectNavigationTabs->indexOf(m_projectWidget) : -1;
+            if (oldIndex >= 0) {
+                m_projectNavigationTabs->removeTab(oldIndex);
+            }
+        }
+        m_projectWidget = widget;
+        m_projectNavigationTabs = nullptr;
+        attachProjectWidget(m_stackedWidget->currentWidget());
+    }
+
+    void showProjectWidget()
+    {
+        attachProjectWidget(m_stackedWidget->currentWidget());
+        if (m_projectWidget && m_projectNavigationTabs) {
+            m_projectNavigationTabs->setCurrentWidget(m_projectWidget);
+        }
+    }
+
+Q_SIGNALS:
+    void settingsRequested();
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == m_projectRail && event
+            && (event->type() == QEvent::Resize || event->type() == QEvent::Show || event->type() == QEvent::LayoutRequest)) {
+            positionSettingsButton();
+        }
+        return QDockWidget::eventFilter(watched, event);
     }
 
 private:
+    QTabWidget *navigationTabs(QWidget *container) const
+    {
+        return container ? container->findChild<QTabWidget *>(QStringLiteral("redbeamNavigationTabs"), Qt::FindDirectChildrenOnly) : nullptr;
+    }
+
+    void attachProjectWidget(QWidget *container)
+    {
+        if (!m_projectWidget || !container) {
+            return;
+        }
+        QTabWidget *tabs = navigationTabs(container);
+        if (!tabs) {
+            return;
+        }
+        const bool tabContainerChanged = m_projectNavigationTabs != tabs;
+        const bool projectWasCurrent = m_projectWasCurrent
+            || (m_projectNavigationTabs && m_projectNavigationTabs->currentWidget() == m_projectWidget);
+        if (m_projectNavigationTabs && m_projectNavigationTabs != tabs) {
+            const int oldIndex = m_projectNavigationTabs->indexOf(m_projectWidget);
+            if (oldIndex >= 0) {
+                m_projectNavigationTabs->removeTab(oldIndex);
+            }
+            m_projectWidget->setParent(this);
+            m_projectWidget->hide();
+        }
+        if (tabs->indexOf(m_projectWidget) < 0) {
+            const int projectIndex = tabs->insertTab(0, m_projectWidget, RedbeamIcons::icon(QStringLiteral("folder-documents")), QString());
+            tabs->setTabToolTip(projectIndex, i18n("Project files"));
+        }
+        m_projectNavigationTabs = tabs;
+        ensureSettingsButton(tabs);
+        if (projectWasCurrent) {
+            tabs->setCurrentWidget(m_projectWidget);
+        }
+        if (tabContainerChanged) {
+            connect(tabs, &QTabWidget::currentChanged, this, [this, tabs] {
+                if (tabs == m_projectNavigationTabs) m_projectWasCurrent = tabs->currentWidget() == m_projectWidget;
+            });
+        }
+    }
+
+    void ensureSettingsButton(QTabWidget *tabs)
+    {
+        QTabBar *rail = tabs ? tabs->tabBar() : nullptr;
+        if (!rail || rail == m_projectRail) {
+            positionSettingsButton();
+            return;
+        }
+        if (m_projectRail) m_projectRail->removeEventFilter(this);
+        delete m_settingsButton;
+        m_projectRail = rail;
+        m_projectRail->installEventFilter(this);
+        m_settingsButton = RedbeamDesign::iconButton(QStringLiteral("settings-configure"), i18n("Settings"), m_projectRail);
+        m_settingsButton->setObjectName(QStringLiteral("redbeamSettingsRailButton"));
+        m_settingsButton->setFixedSize(44, 44);
+        connect(m_settingsButton, &QToolButton::clicked, this, &Sidebar::settingsRequested);
+        m_settingsButton->show();
+        positionSettingsButton();
+    }
+
+    void positionSettingsButton()
+    {
+        if (!m_projectRail || !m_settingsButton) return;
+        m_settingsButton->move(qMax(0, (m_projectRail->width() - m_settingsButton->width()) / 2),
+                               qMax(0, m_projectRail->height() - m_settingsButton->height()));
+        m_settingsButton->raise();
+    }
+
+    QPointer<QTabBar> m_projectRail;
+    QToolButton *m_settingsButton = nullptr;
+
     static DockWidgetFeatures defaultFeatures()
     {
         DockWidgetFeatures dockFeatures = DockWidgetClosable | DockWidgetMovable;
@@ -177,6 +483,9 @@ private:
     }
 
     QStackedWidget *m_stackedWidget = nullptr;
+    QTabWidget *m_projectNavigationTabs = nullptr;
+    QWidget *m_projectWidget = nullptr;
+    bool m_projectWasCurrent = true;
     QWidget *m_dumbTitleWidget = nullptr;
 };
 
@@ -187,6 +496,7 @@ Shell::Shell(const QString &serializedOptions)
     , m_isValid(true)
 {
     setObjectName(QStringLiteral("okular::Shell#"));
+    m_redbeamWindowId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     setContextMenuPolicy(Qt::NoContextMenu);
     // otherwise .rc file won't be found by unit test
     setComponentName(QStringLiteral("okular"), QString());
@@ -214,15 +524,37 @@ Shell::Shell(const QString &serializedOptions)
     KParts::ReadWritePart *const firstPart = m_partFactory->create<KParts::ReadWritePart>(this);
     if (firstPart) {
         // Setup the central widget
-        m_centralStackedWidget = new ResizableStackedWidget();
-        setCentralWidget(m_centralStackedWidget);
+        m_redbeamCentralHost = new QWidget(this);
+        m_redbeamCentralHost->setObjectName(QStringLiteral("redbeamCentralHost"));
+        m_redbeamCentralLayout = new QGridLayout(m_redbeamCentralHost);
+        m_redbeamCentralLayout->setContentsMargins(0, 0, 0, 0);
+        m_redbeamCentralLayout->setSpacing(0);
+        m_centralStackedWidget = new ResizableStackedWidget(m_redbeamCentralHost);
+        m_redbeamCentralLayout->addWidget(m_centralStackedWidget, 0, 0);
+        setCentralWidget(m_redbeamCentralHost);
 
         // Setup the welcome screen
         m_welcomeScreen = new WelcomeScreen(this);
-        connect(m_welcomeScreen, &WelcomeScreen::openClicked, this, &Shell::fileOpen);
-        connect(m_welcomeScreen, &WelcomeScreen::closeClicked, this, &Shell::hideWelcomeScreen);
-        connect(m_welcomeScreen, &WelcomeScreen::recentItemClicked, this, [this](const QUrl &url) { openUrl(url); });
-        connect(m_welcomeScreen, &WelcomeScreen::forgetRecentItem, this, &Shell::forgetRecentItem);
+        connect(m_welcomeScreen, &WelcomeScreen::openClicked, this, &Shell::openProjectFolderDialog);
+        connect(m_welcomeScreen, &WelcomeScreen::closeClicked, this, &Shell::close);
+        connect(m_welcomeScreen, &WelcomeScreen::settingsClicked, this, [this] {
+            const QRect launchGeometry = geometry();
+            setWindowFlag(Qt::FramelessWindowHint, false);
+            setWindowFlag(Qt::WindowTitleHint, true);
+            setWindowFlag(Qt::WindowSystemMenuHint, true);
+            setWindowFlag(Qt::WindowMinimizeButtonHint, true);
+            setWindowFlag(Qt::WindowCloseButtonHint, true);
+            setProperty("redbeamLaunchHub", false);
+            show();
+            setGeometry(launchGeometry);
+            openSettings(QStringLiteral("general"), QStringLiteral("general.restoreProjectWindows"));
+        });
+        connect(m_welcomeScreen, &WelcomeScreen::recentItemClicked, this, [this](const QUrl &url) {
+            if (url.isLocalFile()) {
+                openProjectFolder(url.toLocalFile());
+            }
+        });
+        connect(m_welcomeScreen, &WelcomeScreen::forgetRecentItem, this, &Shell::forgetRecentProject);
         m_centralStackedWidget->addWidget(m_welcomeScreen);
 
         m_welcomeScreen->installEventFilter(this);
@@ -262,11 +594,40 @@ Shell::Shell(const QString &serializedOptions)
         });
         addDockWidget(Qt::LeftDockWidgetArea, m_sidebar);
 
+        m_catalogWatcher = new QFutureWatcher<RedbeamCatalogResult>(this);
+        connect(m_catalogWatcher, &QFutureWatcher<RedbeamCatalogResult>::finished, this, &Shell::finishProjectCatalog);
+
         // then, setup our actions
         setupActions();
+        connect(m_sidebar, &Sidebar::settingsRequested, this, [this] {
+            if (QAction *settings = actionCollection()->action(QStringLiteral("redbeam_settings"))) settings->trigger();
+            else openSettings();
+        });
+        connect(RedbeamSettingsService::instance(), &RedbeamSettingsService::settingChanged, this, [this](const QString &settingId, const QVariant &value) {
+            if (settingId == QLatin1String("appearance.theme")
+                || settingId == QLatin1String("appearance.applicationBackground")
+                || settingId == QLatin1String("accessibility.visibleFocus")) {
+                RedbeamDesign::apply(this);
+                if (m_redbeamContextWindow) RedbeamDesign::apply(m_redbeamContextWindow);
+            }
+            if (settingId == QLatin1String("general.recentProjectLimit")) triggerUpdateRecentItems(value.toInt());
+            for (const TabState &tab : std::as_const(m_tabs)) {
+                if (auto *viewer = qobject_cast<RedbeamViewerInterface *>(tab.part)) viewer->applyRedbeamApplicationSetting(settingId, value);
+            }
+            if (m_redbeamContextWindow) m_redbeamContextWindow->applyRedbeamApplicationSetting(settingId, value);
+        });
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &QObject::deleteLater);
         // and integrate the part's GUI with the shell's
         setupGUI(Keys | ToolBar | Save);
+        if (QAction *legacyShortcuts = actionCollection()->action(QStringLiteral("options_configure_keybinding"))) {
+            disconnect(legacyShortcuts, nullptr, this, nullptr);
+            legacyShortcuts->setText(i18n("Keyboard Shortcuts…"));
+            connect(legacyShortcuts, &QAction::triggered, this, [this] { openSettings(QStringLiteral("shortcuts"), QStringLiteral("shortcuts.commandTable")); });
+        }
+        if (QAction *configureToolbars = actionCollection()->action(QStringLiteral("options_configure_toolbars"))) {
+            configureToolbars->setVisible(false);
+            configureToolbars->setEnabled(false);
+        }
 
         // NOTE : apply default sidebar width only after calling setupGUI(...)
         resizeDocks({m_sidebar}, {200}, Qt::Horizontal);
@@ -299,10 +660,12 @@ Shell::Shell(const QString &serializedOptions)
         }
 
         {
+#ifndef REDBEAM_FOCUSED_BUILD
             const QString editorCmd = ShellUtils::editorCmd(serializedOptions);
             if (!editorCmd.isEmpty()) {
                 QMetaObject::invokeMethod(firstPart, "setEditorCmd", Q_ARG(QString, editorCmd));
             }
+#endif
         }
 
         QDBusConnection::sessionBus().registerObject(QStringLiteral("/okularshell"), this, QDBusConnection::ExportScriptableSlots);
@@ -363,6 +726,155 @@ bool Shell::eventFilter(QObject *obj, QEvent *event)
     return KParts::MainWindow::eventFilter(obj, event);
 }
 
+bool Shell::nativeEvent(const QByteArray &eventType, void *message, qintptr *result)
+{
+#ifdef Q_OS_WIN
+    Q_UNUSED(eventType)
+    auto *nativeMessage = static_cast<MSG *>(message);
+    if (nativeMessage && property("redbeamCustomTitleBar").toBool()) {
+        switch (nativeMessage->message) {
+        case WM_NCACTIVATE:
+            // REDBEAM owns the complete non-client appearance. Prevent Windows
+            // from briefly repainting a light caption/frame during activation
+            // transitions before Qt has repainted the OLED chrome.
+            *result = TRUE;
+            return true;
+        case WM_NCCALCSIZE:
+            if (nativeMessage->wParam == TRUE) {
+                // Keep the native resizable frame but make its entire bounds
+                // client-owned. This is the documented Win32 custom-frame
+                // path and avoids Qt's less fluid frameless resize path.
+                *result = 0;
+                return true;
+            }
+            break;
+        case WM_NCHITTEST: {
+            const HWND hwnd = reinterpret_cast<HWND>(winId());
+            RECT windowRect = {};
+            GetWindowRect(hwnd, &windowRect);
+            const LONG x = GET_X_LPARAM(nativeMessage->lParam);
+            const LONG y = GET_Y_LPARAM(nativeMessage->lParam);
+            const QPoint globalPoint(x, y);
+            const UINT dpi = GetDpiForWindow(hwnd);
+            const int resizeBorder = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            if (!isMaximized()) {
+                const bool left = x >= windowRect.left && x < windowRect.left + resizeBorder;
+                const bool right = x < windowRect.right && x >= windowRect.right - resizeBorder;
+                const bool top = y >= windowRect.top && y < windowRect.top + resizeBorder;
+                const bool bottom = y < windowRect.bottom && y >= windowRect.bottom - resizeBorder;
+                if (top && left) { *result = HTTOPLEFT; return true; }
+                if (top && right) { *result = HTTOPRIGHT; return true; }
+                if (bottom && left) { *result = HTBOTTOMLEFT; return true; }
+                if (bottom && right) { *result = HTBOTTOMRIGHT; return true; }
+                if (left) { *result = HTLEFT; return true; }
+                if (right) { *result = HTRIGHT; return true; }
+                if (top) { *result = HTTOP; return true; }
+                if (bottom) { *result = HTBOTTOM; return true; }
+            }
+
+            if (globalPointInside(this, "redbeamCaptionClose", globalPoint)) { *result = HTCLOSE; return true; }
+            if (globalPointInside(this, "redbeamCaptionMaximize", globalPoint)) { *result = HTMAXBUTTON; return true; }
+            if (globalPointInside(this, "redbeamCaptionMinimize", globalPoint)) { *result = HTMINBUTTON; return true; }
+            if (globalPointInside(this, "redbeamTitleDragArea", globalPoint)) { *result = HTCAPTION; return true; }
+            *result = HTCLIENT;
+            return true;
+        }
+        case WM_SIZE:
+            if (nativeMessage->wParam == SIZE_MAXIMIZED || nativeMessage->wParam == SIZE_RESTORED) {
+                const bool maximized = nativeMessage->wParam == SIZE_MAXIMIZED;
+                updateRedbeamCornerPreference(reinterpret_cast<HWND>(winId()), maximized);
+                if (property("redbeamNativeFrameMaximized").toBool() != maximized) {
+                    setProperty("redbeamNativeFrameMaximized", maximized);
+                    RedbeamDiagnostics::writeEvent(QStringLiteral("workspace"),
+                                                   QStringLiteral("native window state maximized=%1 corners=%2")
+                                                       .arg(maximized ? QStringLiteral("true") : QStringLiteral("false"),
+                                                            maximized ? QStringLiteral("square") : QStringLiteral("system-rounded")));
+                }
+            }
+            break;
+        case WM_NCMOUSEMOVE: {
+            const int hitCode = static_cast<int>(nativeMessage->wParam);
+            setCaptionControlState(this, hitCode, true, false);
+            TRACKMOUSEEVENT tracking = {sizeof(TRACKMOUSEEVENT), TME_LEAVE | TME_NONCLIENT, reinterpret_cast<HWND>(winId()), 0};
+            TrackMouseEvent(&tracking);
+            break;
+        }
+        case WM_NCMOUSELEAVE:
+            setCaptionControlState(this, 0, false, false);
+            break;
+        case WM_NCLBUTTONDOWN: {
+            const int hitCode = static_cast<int>(nativeMessage->wParam);
+            if (hitCode == HTMINBUTTON || hitCode == HTMAXBUTTON || hitCode == HTCLOSE) {
+                setCaptionControlState(this, hitCode, true, true);
+                *result = 0;
+                return true;
+            }
+            break;
+        }
+        case WM_NCLBUTTONUP: {
+            const int hitCode = static_cast<int>(nativeMessage->wParam);
+            setCaptionControlState(this, hitCode, true, false);
+            if (hitCode == HTMINBUTTON) showMinimized();
+            else if (hitCode == HTMAXBUTTON) isMaximized() ? showNormal() : showMaximized();
+            else if (hitCode == HTCLOSE) close();
+            else break;
+            *result = 0;
+            return true;
+        }
+        case WM_NCLBUTTONDBLCLK:
+            if (nativeMessage->wParam == HTCAPTION) {
+                isMaximized() ? showNormal() : showMaximized();
+                *result = 0;
+                return true;
+            }
+            break;
+        case WM_NCRBUTTONUP:
+            if (nativeMessage->wParam == HTCAPTION) {
+                const HWND hwnd = reinterpret_cast<HWND>(winId());
+                HMENU systemMenu = GetSystemMenu(hwnd, FALSE);
+                const int command = TrackPopupMenu(systemMenu,
+                                                   TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                                   GET_X_LPARAM(nativeMessage->lParam),
+                                                   GET_Y_LPARAM(nativeMessage->lParam),
+                                                   0,
+                                                   hwnd,
+                                                   nullptr);
+                if (command) PostMessage(hwnd, WM_SYSCOMMAND, command, 0);
+                *result = 0;
+                return true;
+            }
+            break;
+        case WM_GETMINMAXINFO: {
+            auto *minMax = reinterpret_cast<MINMAXINFO *>(nativeMessage->lParam);
+            const HWND hwnd = reinterpret_cast<HWND>(winId());
+            RECT currentRect = {};
+            GetWindowRect(hwnd, &currentRect);
+            const HMONITOR monitor = MonitorFromRect(&currentRect, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info = {sizeof(MONITORINFO)};
+            if (monitor && GetMonitorInfo(monitor, &info)) {
+                minMax->ptMaxPosition.x = info.rcWork.left - info.rcMonitor.left;
+                minMax->ptMaxPosition.y = info.rcWork.top - info.rcMonitor.top;
+                minMax->ptMaxSize.x = info.rcWork.right - info.rcWork.left;
+                minMax->ptMaxSize.y = info.rcWork.bottom - info.rcWork.top;
+                minMax->ptMaxTrackSize = minMax->ptMaxSize;
+                *result = 0;
+                return true;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+#else
+    Q_UNUSED(eventType)
+    Q_UNUSED(message)
+    Q_UNUSED(result)
+#endif
+    return KParts::MainWindow::nativeEvent(eventType, message, result);
+}
+
 bool Shell::isValid() const
 {
     return m_isValid;
@@ -375,6 +887,15 @@ void Shell::showOpenRecentMenu()
 
 Shell::~Shell()
 {
+    restoreRedbeamScopeWorkspace();
+    if (m_catalogWatcher && m_catalogWatcher->isRunning()) {
+        m_catalogWatcher->waitForFinished();
+    }
+    if (m_projectSession) {
+        m_projectSession->close();
+    }
+    RedbeamProjectRegistry::unregisterOwner(this);
+
     if (!m_tabs.empty()) {
         writeSettings();
         for (const TabState &tab : std::as_const(m_tabs)) {
@@ -395,6 +916,9 @@ Shell::~Shell()
 // This can hang if called on a unique instance and openUrl pops a messageBox
 bool Shell::openDocument(const QUrl &url, const QString &serializedOptions)
 {
+    if (url.isLocalFile() && routeProjectDocumentOpen(url, serializedOptions)) {
+        return true;
+    }
     if (m_tabs.size() <= 0) {
         return false;
     }
@@ -410,6 +934,65 @@ bool Shell::openDocument(const QUrl &url, const QString &serializedOptions)
 
     openUrl(url, serializedOptions);
 
+    return true;
+}
+
+bool Shell::routeProjectDocumentOpen(const QUrl &url, const QString &serializedOptions)
+{
+    const QString projectRoot = RedbeamProjectStore::projectRootForPath(url.toLocalFile());
+    if (projectRoot.isEmpty()) {
+        return false;
+    }
+    if (!isRedbeamViewerFormat(url.toLocalFile())) {
+        RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                       QStringLiteral("unsupported project reference opened externally path=%1")
+                                           .arg(QDir::toNativeSeparators(url.toLocalFile())));
+        QDesktopServices::openUrl(url);
+        return true;
+    }
+
+    if (auto *projectShell = qobject_cast<Shell *>(RedbeamProjectRegistry::ownerForProject(projectRoot))) {
+        if (RedbeamContextWindow *window = projectShell->openProjectDocumentInNewWindow(url)) {
+            m_redbeamExternalOpenTarget = window;
+            RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                           QStringLiteral("external open routed to project context root=%1 path=%2")
+                                               .arg(QDir::toNativeSeparators(projectRoot), QDir::toNativeSeparators(url.toLocalFile())));
+            return true;
+        }
+    }
+
+    const bool currentWindowIsEmpty = !m_projectSession
+        && std::none_of(m_tabs.cbegin(), m_tabs.cend(), [](const TabState &tab) { return tab.part && !tab.part->url().isEmpty(); });
+    Shell *projectShell = currentWindowIsEmpty ? this : new Shell(serializedOptions);
+    if (projectShell != this) {
+        if (!projectShell->isValid()) {
+            projectShell->deleteLater();
+            return false;
+        }
+        projectShell->show();
+    }
+    if (!projectShell->openProjectFolder(projectRoot)) {
+        if (projectShell != this) projectShell->deleteLater();
+        return false;
+    }
+    if (!projectShell->m_projectSession) {
+        auto *existingShell = qobject_cast<Shell *>(RedbeamProjectRegistry::ownerForProject(projectRoot));
+        RedbeamContextWindow *window = existingShell ? existingShell->openProjectDocumentInNewWindow(url) : nullptr;
+        if (projectShell != this) projectShell->deleteLater();
+        if (!window) return false;
+        m_redbeamExternalOpenTarget = window;
+        return true;
+    }
+    projectShell->openProjectDocument(url);
+    if (projectShell != this) {
+        m_redbeamExternalOpenTarget = projectShell;
+        projectShell->showNormal();
+        projectShell->raise();
+        projectShell->activateWindow();
+    }
+    RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                   QStringLiteral("external open created project window root=%1 path=%2")
+                                       .arg(QDir::toNativeSeparators(projectRoot), QDir::toNativeSeparators(url.toLocalFile())));
     return true;
 }
 
@@ -458,6 +1041,23 @@ bool Shell::canOpenDocs(int numDocs, int desktop)
 #endif
 
     return true;
+}
+
+bool Shell::ownsProjectForDocument(const QString &urlString) const
+{
+    if (!m_projectSession || !m_projectSession->isOpen()) {
+        return false;
+    }
+    const QUrl url(urlString);
+    if (!url.isLocalFile()) {
+        return false;
+    }
+    const QString projectRoot = RedbeamProjectStore::projectRootForPath(url.toLocalFile());
+#ifdef Q_OS_WIN
+    return !projectRoot.isEmpty() && projectRoot.compare(m_projectRoot, Qt::CaseInsensitive) == 0;
+#else
+    return !projectRoot.isEmpty() && projectRoot == m_projectRoot;
+#endif
 }
 
 void Shell::openUrl(const QUrl &url, const QString &serializedOptions)
@@ -538,6 +1138,7 @@ void Shell::readSettings()
 void Shell::writeSettings()
 {
     saveRecents();
+    saveRecentProjects();
 
     KConfigGroup sidebarGroup = KSharedConfig::openConfig()->group(GeneralGroupKey());
     sidebarGroup.writeEntry(SIDEBAR_LOCKED_KEY, m_sidebar->isLocked());
@@ -551,6 +1152,16 @@ void Shell::writeSettings()
         group.writeEntry(shouldShowMenuBarComingFromFullScreen, m_menuBarWasShown);
         group.writeEntry(shouldShowToolBarComingFromFullScreen, m_toolBarWasShown);
     }
+    if (!m_projectRoot.isEmpty()) {
+        QStringList documentUrls;
+        for (const TabState &tab : std::as_const(m_tabs)) {
+            if (tab.part && !tab.part->url().isEmpty()) documentUrls.append(tab.part->url().toString());
+        }
+        KConfigGroup sessionGroup = KSharedConfig::openConfig()->group(RedbeamSessionGroupKey());
+        sessionGroup.writePathEntry(QStringLiteral("ProjectRoot"), m_projectRoot);
+        sessionGroup.writeEntry(QStringLiteral("DocumentUrls"), documentUrls);
+        sessionGroup.writeEntry(QStringLiteral("ActiveTab"), m_tabWidget ? m_tabWidget->currentIndex() : 0);
+    }
     KSharedConfig::openConfig()->sync();
 }
 
@@ -559,14 +1170,36 @@ void Shell::saveRecents()
     m_recent->saveEntries(KSharedConfig::openConfig()->group(RecentFilesGroupKey()));
 }
 
+void Shell::saveRecentProjects()
+{
+    if (m_recentProjects) {
+        m_recentProjects->saveEntries(KSharedConfig::openConfig()->group(RecentProjectsGroupKey()));
+    }
+}
+
 void Shell::setupActions()
 {
     KStandardAction::open(this, SLOT(fileOpen()), actionCollection());
+    m_openProjectAction = actionCollection()->addAction(QStringLiteral("redbeam_open_project"));
+    m_openProjectAction->setText(i18n("Open Project Folder…"));
+    m_openProjectAction->setIcon(QIcon::fromTheme(QStringLiteral("folder-open")));
+    actionCollection()->setDefaultShortcut(m_openProjectAction, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
+    connect(m_openProjectAction, &QAction::triggered, this, &Shell::openProjectFolderDialog);
+    QAction *settingsAction = actionCollection()->addAction(QStringLiteral("redbeam_settings"));
+    settingsAction->setText(i18n("Settings"));
+    settingsAction->setIcon(QIcon::fromTheme(QStringLiteral("settings-configure")));
+    actionCollection()->setDefaultShortcut(settingsAction, QKeySequence(Qt::CTRL | Qt::Key_Comma));
+    connect(settingsAction, &QAction::triggered, this, [this] { openSettings(); });
+    QAction *diagnosticsAction = actionCollection()->addAction(QStringLiteral("redbeam_open_diagnostics"));
+    diagnosticsAction->setText(i18n("About & Diagnostics"));
+    diagnosticsAction->setIcon(QIcon::fromTheme(QStringLiteral("folder-log")));
+    connect(diagnosticsAction, &QAction::triggered, this, [this] { openSettings(QStringLiteral("about"), QStringLiteral("about.runDiagnostics")); });
     m_recent = KStandardAction::openRecent(this, SLOT(openUrl(QUrl)), actionCollection());
     m_recent->setToolBarMode(KRecentFilesAction::MenuMode);
     connect(m_recent, &QAction::triggered, this, &Shell::showOpenRecentMenu);
-    connect(m_recent, &KRecentFilesAction::recentListCleared, this, &Shell::refreshRecentsOnWelcomeScreen);
-    connect(m_welcomeScreen, &WelcomeScreen::forgetAllRecents, m_recent, &KRecentFilesAction::clear);
+    m_recentProjects = new KRecentFilesAction(this);
+    connect(m_recentProjects, &KRecentFilesAction::recentListCleared, this, &Shell::refreshRecentProjectsOnWelcomeScreen);
+    connect(m_welcomeScreen, &WelcomeScreen::forgetAllRecents, m_recentProjects, &KRecentFilesAction::clear);
     m_recent->setToolTip(i18n("Click to open a file\nClick and hold to open a recent file"));
     m_recent->setWhatsThis(i18n("<b>Click</b> to open a file or <b>Click and hold</b> to select a recent file"));
     m_printAction = KStandardAction::print(this, SLOT(print()), actionCollection());
@@ -623,6 +1256,28 @@ void Shell::setupActions()
     m_lockSidebarAction->setText(i18n("Lock Sidebar"));
     connect(m_lockSidebarAction, &QAction::triggered, m_sidebar, &Sidebar::setLocked);
     m_sidebar->addAction(m_lockSidebarAction);
+
+    applyShortcutOverrides(actionCollection());
+}
+
+void Shell::applyShortcutOverrides(KActionCollection *collection)
+{
+    if (!collection) return;
+    auto *service = RedbeamSettingsService::instance();
+    for (QAction *action : collection->actions()) {
+        if (!action || action->objectName().isEmpty()) continue;
+        if (!action->property("redbeamDefaultShortcuts").isValid()) {
+            QStringList defaults;
+            for (const QKeySequence &sequence : action->shortcuts()) {
+                defaults.append(sequence.toString(QKeySequence::PortableText));
+            }
+            action->setProperty("redbeamDefaultShortcuts", defaults);
+        }
+        const QString override = service->shortcutOverride(action->objectName());
+        if (!override.isNull()) {
+            action->setShortcut(QKeySequence::fromString(override, QKeySequence::PortableText));
+        }
+    }
 }
 
 void Shell::saveProperties(KConfigGroup &group)
@@ -638,6 +1293,7 @@ void Shell::saveProperties(KConfigGroup &group)
     }
     group.writePathEntry(SESSION_URL_KEY, urls);
     group.writeEntry(SESSION_TAB_KEY, m_tabWidget->currentIndex());
+    if (!m_projectRoot.isEmpty()) group.writePathEntry(SESSION_PROJECT_ROOT_KEY, m_projectRoot);
 }
 
 void Shell::readProperties(const KConfigGroup &group)
@@ -645,6 +1301,9 @@ void Shell::readProperties(const KConfigGroup &group)
     // Reopen documents based on saved settings
     QStringList urls = group.readPathEntry(SESSION_URL_KEY, QStringList());
     int desiredTab = group.readEntry<int>(SESSION_TAB_KEY, 0);
+    const QString projectRoot = group.readPathEntry(SESSION_PROJECT_ROOT_KEY, QString());
+
+    if (!projectRoot.isEmpty()) openProjectFolder(projectRoot);
 
     while (!urls.isEmpty()) {
         openUrl(QUrl(urls.takeFirst()));
@@ -738,6 +1397,742 @@ void Shell::fileOpen()
     }
 }
 
+void Shell::openSettings(const QString &categoryId, const QString &settingId)
+{
+    if (!m_centralStackedWidget) return;
+    if (!m_redbeamSettingsPage) {
+        m_redbeamSettingsPage = new RedbeamSettingsPage(m_centralStackedWidget, !QStandardPaths::isTestModeEnabled());
+        m_centralStackedWidget->addWidget(m_redbeamSettingsPage);
+        connect(m_redbeamSettingsPage, &RedbeamSettingsPage::backRequested, this, &Shell::returnToWorkspace);
+    }
+
+    QList<KActionCollection *> collections{actionCollection()};
+    const int currentIndex = m_tabWidget ? m_tabWidget->currentIndex() : -1;
+    if (currentIndex >= 0 && currentIndex < m_tabs.size() && m_tabs.at(currentIndex).part) {
+        collections.append(m_tabs.at(currentIndex).part->actionCollection());
+    }
+    m_redbeamSettingsPage->setActionCollections(collections);
+
+    if (!m_settingsOpen) {
+        m_settingsOpen = true;
+        m_settingsReturnWidget = m_centralStackedWidget->currentWidget();
+        m_settingsReturnFocus = QApplication::focusWidget();
+        m_settingsSidebarWasVisible = m_sidebar && m_sidebar->isVisible();
+        m_settingsRightDockWasVisible = m_redbeamRightDock && m_redbeamRightDock->isVisible();
+        m_settingsBottomDockWasVisible = m_redbeamScopeDockHost && m_redbeamScopeDockHost->isVisible();
+        if (m_sidebar) m_sidebar->hide();
+        if (m_redbeamRightDock) m_redbeamRightDock->hide();
+        if (m_redbeamScopeDockHost) m_redbeamScopeDockHost->hide();
+        if (m_redbeamTopBar) m_redbeamTopBar->setSettingsMode(true);
+    }
+    m_centralStackedWidget->setCurrentWidget(m_redbeamSettingsPage);
+    m_redbeamSettingsPage->openSetting(categoryId, settingId);
+    raise();
+    activateWindow();
+}
+
+void Shell::returnToWorkspace()
+{
+    if (!m_settingsOpen || !m_centralStackedWidget) return;
+    QWidget *returnWidget = m_settingsReturnWidget.data();
+    if (!returnWidget) {
+        returnWidget = m_projectSession && m_tabs.isEmpty() ? m_redbeamEmptyState : m_tabWidget;
+        if (!returnWidget) returnWidget = m_welcomeScreen;
+    }
+    m_centralStackedWidget->setCurrentWidget(returnWidget);
+    if (m_sidebar) m_sidebar->setVisible(m_settingsSidebarWasVisible);
+    if (m_redbeamRightDock) m_redbeamRightDock->setVisible(m_settingsRightDockWasVisible);
+    if (m_redbeamScopeDockHost) {
+        m_redbeamScopeDockHost->setVisible(m_settingsBottomDockWasVisible);
+        m_redbeamScopeDockHost->raise();
+    }
+    if (m_redbeamTopBar) m_redbeamTopBar->setSettingsMode(false);
+    m_settingsOpen = false;
+    if (m_settingsReturnFocus && m_settingsReturnFocus->isVisible()) m_settingsReturnFocus->setFocus(Qt::OtherFocusReason);
+    m_settingsReturnWidget = nullptr;
+    m_settingsReturnFocus = nullptr;
+    if (returnWidget == m_welcomeScreen) showWelcomeScreen();
+}
+
+void Shell::openProjectFolderDialog()
+{
+    const QString startDirectory = m_projectRoot.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) : m_projectRoot;
+    const QString folder = QFileDialog::getExistingDirectory(this, i18n("Open Project Folder"), startDirectory, QFileDialog::ShowDirsOnly);
+    if (!folder.isEmpty()) {
+        openProjectFolder(folder);
+    }
+}
+
+bool Shell::openProjectFolder(const QString &rootPath)
+{
+    RedbeamDiagnostics::writeEvent(QStringLiteral("project"), QStringLiteral("open requested root=%1").arg(QDir::toNativeSeparators(rootPath)));
+    const QString canonicalRoot = RedbeamProjectStore::canonicalProjectRoot(rootPath);
+    if (canonicalRoot.isEmpty() || !QFileInfo(canonicalRoot).isDir()) {
+        RedbeamDiagnostics::writeEvent(QStringLiteral("project"), QStringLiteral("open rejected: invalid folder"));
+        KMessageBox::error(this, i18n("The selected project folder could not be opened."));
+        return false;
+    }
+
+    if (QObject *existingOwner = RedbeamProjectRegistry::ownerForProject(canonicalRoot)) {
+        if (existingOwner != this) {
+            if (auto *existingShell = qobject_cast<Shell *>(existingOwner)) {
+                existingShell->showNormal();
+                existingShell->raise();
+                existingShell->activateWindow();
+            }
+            return true;
+        }
+    }
+
+    if (m_projectSession && m_projectSession->isOpen() && m_projectRoot != canonicalRoot) {
+        auto *projectShell = new Shell;
+        projectShell->show();
+        return projectShell->openProjectFolder(canonicalRoot);
+    }
+
+    auto session = std::make_unique<RedbeamProjectSession>();
+    QString error;
+    if (!session->open(canonicalRoot, {}, &error)) {
+        RedbeamDiagnostics::writeEvent(QStringLiteral("project"), QStringLiteral("open failed root=%1 error=%2").arg(canonicalRoot, error));
+        KMessageBox::error(this, i18n("REDBEAM could not open this project: %1", error));
+        return false;
+    }
+
+    QObject *existingOwner = nullptr;
+    if (!RedbeamProjectRegistry::registerProject(canonicalRoot, this, &existingOwner)) {
+        if (auto *existingShell = qobject_cast<Shell *>(existingOwner)) {
+            existingShell->showNormal();
+            existingShell->raise();
+            existingShell->activateWindow();
+        }
+        return true;
+    }
+
+    m_projectSession = std::move(session);
+    m_projectRoot = canonicalRoot;
+    if (m_projectSession->store()->isRecoveryReadOnly()) {
+        const QJsonObject details = m_projectSession->store()->recoveryDetails();
+        KMessageBox::information(
+            this,
+            i18n("REDBEAM found a competing portable project snapshot. This project is open read-only and the copies were not merged.\n\nPortable snapshot: %1\nExpected fingerprint: %2\nObserved fingerprint: %3",
+                 details.value(QStringLiteral("portablePath")).toString(),
+                 details.value(QStringLiteral("lastPublishedSha256")).toString(),
+                 details.value(QStringLiteral("observedSha256")).toString()),
+            i18n("Project recovery mode"));
+    }
+    m_recentProjects->addUrl(QUrl::fromLocalFile(m_projectRoot), m_projectSession->projectName());
+    saveRecentProjects();
+
+    setupRedbeamWorkspace();
+    // Changing to the REDBEAM custom frame recreates the native window on
+    // Windows. Show it again after the complete project chrome exists so the
+    // first launch cannot remain hidden between the old and new native frames.
+    show();
+    m_projectNavigation->setProject(m_projectRoot, m_projectSession->projectName(), m_projectSession->store()->storageModeName());
+    m_projectNavigation->setDocuments(m_projectSession->store()->documents());
+
+    hideWelcomeScreen();
+    if (m_tabs.isEmpty() || m_tabs.constFirst().part->url().isEmpty()) {
+        showRedbeamEmptyState();
+    }
+    setCaption(m_projectSession->projectName());
+    for (const TabState &tab : std::as_const(m_tabs)) {
+        attachProjectToPart(tab.part);
+    }
+    QTimer::singleShot(0, this, [this] {
+        if (!m_projectSession) return;
+        for (const TabState &tab : std::as_const(m_tabs)) {
+            if (auto *viewer = qobject_cast<RedbeamViewerInterface *>(tab.part)) {
+                viewer->setRedbeamWorkspaceMode(RedbeamWorkspaceMode::Project);
+            }
+        }
+    });
+    updateRedbeamWorkspaceViewer();
+    startProjectCatalog();
+    RedbeamDiagnostics::writeEvent(QStringLiteral("project"),
+                                   QStringLiteral("open complete id=%1 name=%2 root=%3")
+                                       .arg(m_projectSession->projectId(), m_projectSession->projectName(), canonicalRoot));
+    return true;
+}
+
+void Shell::refreshProjectCatalog()
+{
+    startProjectCatalog();
+}
+
+void Shell::startProjectCatalog()
+{
+    if (!m_projectSession || !m_projectSession->isOpen() || m_catalogWatcher->isRunning()) {
+        return;
+    }
+    if (m_projectSession->store()->isRecoveryReadOnly()) {
+        m_projectNavigation->setIndexing(false, i18n("Recovery read-only mode: the file catalog and project state will not be changed."));
+        return;
+    }
+    m_projectNavigation->setIndexing(true);
+    const QString rootPath = m_projectSession->rootPath();
+    const QString databasePath = m_projectSession->store()->databasePath();
+    m_catalogWatcher->setFuture(QtConcurrent::run([rootPath, databasePath]() {
+        return RedbeamProjectStore::reconcileDocumentCatalog(rootPath, databasePath);
+    }));
+}
+
+void Shell::finishProjectCatalog()
+{
+    if (!m_projectSession || !m_projectNavigation) {
+        return;
+    }
+    const RedbeamCatalogResult result = m_catalogWatcher->result();
+    if (!result.ok) {
+        m_projectNavigation->setIndexing(false, i18n("Project indexing needs attention: %1", result.error));
+        return;
+    }
+
+    QString error;
+    const QList<RedbeamDocumentRecord> records = m_projectSession->store()->documents(&error);
+    if (!error.isEmpty()) {
+        m_projectNavigation->setIndexing(false, i18n("Project files could not be loaded: %1", error));
+        return;
+    }
+    m_projectNavigation->setDocuments(records);
+    m_projectNavigation->setIndexing(false, i18np("%1 project file ready", "%1 project files ready", records.size()));
+
+    QString snapshotError;
+    if (!m_projectSession->store()->publishPortableSnapshot(&snapshotError) && !snapshotError.isEmpty()) {
+        m_projectNavigation->setIndexing(false, i18n("Files are ready, but the portable project snapshot needs attention: %1", snapshotError));
+    }
+}
+
+void Shell::openProjectDocument(const QUrl &url)
+{
+    if (!m_projectSession || !url.isLocalFile()) {
+        return;
+    }
+    const QFileInfo documentInfo(url.toLocalFile());
+    const QString canonicalDocumentPath = documentInfo.canonicalFilePath();
+    const QString documentPath = QDir::cleanPath(QDir::fromNativeSeparators(canonicalDocumentPath.isEmpty() ? documentInfo.absoluteFilePath() : canonicalDocumentPath));
+    const QString projectRoot = QDir::cleanPath(QDir::fromNativeSeparators(m_projectSession->rootPath()));
+    const QString rootWithSeparator = projectRoot + QLatin1Char('/');
+    RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                   QStringLiteral("open requested root=%1 path=%2")
+                                       .arg(QDir::toNativeSeparators(projectRoot), QDir::toNativeSeparators(documentPath)));
+#ifdef Q_OS_WIN
+    const bool insideProject = documentPath.compare(projectRoot, Qt::CaseInsensitive) == 0 || documentPath.startsWith(rootWithSeparator, Qt::CaseInsensitive);
+#else
+    const bool insideProject = documentPath == projectRoot || documentPath.startsWith(rootWithSeparator);
+#endif
+    if (!insideProject) {
+        RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                       QStringLiteral("open rejected outside-project root=%1 path=%2")
+                                           .arg(QDir::toNativeSeparators(projectRoot), QDir::toNativeSeparators(documentPath)));
+        KMessageBox::error(this, i18n("This document is outside the current project folder."));
+        return;
+    }
+    const QUrl projectUrl = QUrl::fromLocalFile(documentPath);
+    if (!isRedbeamViewerFormat(documentPath)) {
+        RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                       QStringLiteral("unsupported project reference opened externally path=%1")
+                                           .arg(QDir::toNativeSeparators(documentPath)));
+        if (!QDesktopServices::openUrl(projectUrl)) {
+            KMessageBox::error(this, i18n("Windows could not open this project reference in its associated application."));
+        }
+        return;
+    }
+    const int existingTab = findTabIndex(projectUrl);
+    if (existingTab >= 0) {
+        setActiveTab(existingTab);
+        m_tabWidget->tabBar()->hide();
+        RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                       QStringLiteral("open focused existing tab=%1 path=%2")
+                                           .arg(existingTab)
+                                           .arg(QDir::toNativeSeparators(documentPath)));
+        return;
+    }
+    const int activeTab = m_tabWidget->currentIndex();
+    if (activeTab < 0 || activeTab >= m_tabs.size()) {
+        return;
+    }
+    KParts::ReadWritePart *part = m_tabs[activeTab].part;
+    if (!part->url().isEmpty()) {
+        openNewTab(projectUrl, {});
+        const int openedTab = findTabIndex(projectUrl);
+        if (openedTab >= 0) {
+            attachProjectToPart(m_tabs[openedTab].part, projectDocumentIdForUrl(projectUrl));
+            m_tabWidget->tabBar()->hide();
+            RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                           QStringLiteral("open complete documentId=%1 tab=%2 path=%3")
+                                               .arg(projectDocumentIdForUrl(projectUrl))
+                                               .arg(openedTab)
+                                               .arg(QDir::toNativeSeparators(documentPath)));
+        }
+        return;
+    }
+    attachProjectToPart(part, projectDocumentIdForUrl(projectUrl));
+    part->closeUrl(false);
+    m_tabWidget->setTabText(activeTab, projectUrl.fileName());
+    m_tabWidget->setTabToolTip(activeTab, QDir::toNativeSeparators(documentPath));
+    if (part->openUrl(projectUrl)) {
+        m_centralStackedWidget->setCurrentWidget(m_tabWidget);
+        m_tabWidget->tabBar()->hide();
+        m_recent->addUrl(projectUrl);
+        updateRedbeamWorkspaceViewer();
+        RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                       QStringLiteral("open complete documentId=%1 path=%2")
+                                           .arg(projectDocumentIdForUrl(projectUrl), QDir::toNativeSeparators(documentPath)));
+    } else {
+        RedbeamDiagnostics::writeEvent(QStringLiteral("document"),
+                                       QStringLiteral("open failed path=%1").arg(QDir::toNativeSeparators(url.toLocalFile())));
+    }
+}
+
+void Shell::setupRedbeamWorkspace()
+{
+    if (!m_projectSession) {
+        return;
+    }
+    const bool wasLaunchHub = property("redbeamLaunchHub").toBool();
+    setMinimumSize(960, 640);
+    setProperty("redbeamLaunchHub", false);
+    setProperty("redbeamWorkspace", true);
+    setAttribute(Qt::WA_LayoutOnEntireRect, false);
+    if (!property("redbeamCustomTitleBar").toBool()) {
+        const bool wasVisible = isVisible();
+        const bool wasMaximized = isMaximized();
+        const QRect previousGeometry = geometry();
+        // Keep Qt on its native Windows frame path. REDBEAM removes the
+        // visible non-client frame in nativeEvent(WM_NCCALCSIZE), so setting
+        // FramelessWindowHint here would create two competing resize models.
+        setWindowFlag(Qt::FramelessWindowHint, false);
+        setWindowFlag(Qt::CustomizeWindowHint, false);
+        setWindowFlag(Qt::WindowTitleHint, true);
+        setWindowFlag(Qt::WindowSystemMenuHint, true);
+        setWindowFlag(Qt::WindowMinimizeButtonHint, true);
+        setWindowFlag(Qt::WindowMaximizeButtonHint, true);
+        setWindowFlag(Qt::WindowCloseButtonHint, true);
+        setWindowFlag(Qt::ExpandedClientAreaHint, false);
+        setWindowFlag(Qt::NoTitleBarBackgroundHint, false);
+        setProperty("redbeamCustomTitleBar", true);
+        if (wasVisible) {
+            if (wasMaximized) showMaximized();
+            else {
+                show();
+                if (wasLaunchHub) {
+                    QScreen *targetScreen = screen() ? screen() : QGuiApplication::primaryScreen();
+                    const QRect available = targetScreen ? targetScreen->availableGeometry() : QRect(0, 0, 1600, 1000);
+                    const QSize targetSize(qMin(1600, available.width()), qMin(1000, available.height()));
+                    resize(targetSize);
+                    move(available.center() - QPoint(width() / 2, height() / 2));
+                } else {
+                    setGeometry(previousGeometry);
+                }
+            }
+        }
+    }
+#ifdef Q_OS_WIN
+    const auto applyNativeFrame = [this] {
+        const bool configured = configureRedbeamNativeFrame(this);
+        if (!property("redbeamNativeFrameLogged").toBool()) {
+            RedbeamDiagnostics::writeEvent(QStringLiteral("workspace"),
+                                           QStringLiteral("custom client title bar native frame configured=%1")
+                                               .arg(configured ? QStringLiteral("true") : QStringLiteral("false")));
+            setProperty("redbeamNativeFrameLogged", true);
+        }
+    };
+    applyNativeFrame();
+    QTimer::singleShot(0, this, applyNativeFrame);
+    QTimer::singleShot(100, this, applyNativeFrame);
+#endif
+    m_tabWidget->setObjectName(QStringLiteral("redbeamDocumentTabs"));
+    m_tabWidget->tabBar()->setObjectName(QStringLiteral("redbeamDocumentTabBar"));
+    m_tabWidget->setTabsClosable(true);
+    m_tabWidget->setMovable(true);
+
+    if (!m_redbeamEmptyState) {
+        m_redbeamEmptyState = new QWidget(m_centralStackedWidget);
+        m_redbeamEmptyState->setObjectName(QStringLiteral("redbeamProjectEmptyState"));
+        auto *emptyLayout = new QVBoxLayout(m_redbeamEmptyState);
+        emptyLayout->setContentsMargins(48, 48, 48, 48);
+        emptyLayout->setSpacing(10);
+        emptyLayout->addStretch(2);
+        auto *emptyIcon = new QLabel(m_redbeamEmptyState);
+        emptyIcon->setPixmap(RedbeamIcons::icon(QStringLiteral("document-open")).pixmap(36, 36));
+        emptyIcon->setAlignment(Qt::AlignCenter);
+        emptyLayout->addWidget(emptyIcon);
+        auto *emptyTitle = new QLabel(i18n("Open a project document"), m_redbeamEmptyState);
+        emptyTitle->setObjectName(QStringLiteral("redbeamEmptyTitle"));
+        emptyTitle->setAlignment(Qt::AlignCenter);
+        emptyLayout->addWidget(emptyTitle);
+        auto *emptyBody = new QLabel(i18n("Choose a drawing, specification, agreement, or reference from Documents."), m_redbeamEmptyState);
+        emptyBody->setProperty("secondary", true);
+        emptyBody->setAlignment(Qt::AlignCenter);
+        emptyBody->setWordWrap(true);
+        emptyLayout->addWidget(emptyBody);
+        auto *emptyActionRow = new QHBoxLayout;
+        emptyActionRow->addStretch();
+        QToolButton *chooseDocument = RedbeamDesign::textButton(i18n("Find a document"), m_redbeamEmptyState, true);
+        connect(chooseDocument, &QToolButton::clicked, this, [this] {
+            if (m_sidebar) {
+                m_sidebar->show();
+                m_sidebar->showProjectWidget();
+            }
+            if (m_projectNavigation) m_projectNavigation->focusSearch();
+        });
+        emptyActionRow->addWidget(chooseDocument);
+        emptyActionRow->addStretch();
+        emptyLayout->addLayout(emptyActionRow);
+        emptyLayout->addStretch(3);
+        m_centralStackedWidget->addWidget(m_redbeamEmptyState);
+    }
+
+    if (!m_redbeamTopBar) {
+        m_redbeamTopBar = new RedbeamWorkspaceTopBar(this);
+        addToolBar(Qt::TopToolBarArea, m_redbeamTopBar);
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::openProjectRequested, this, &Shell::openProjectFolderDialog);
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::projectRequested, this, [this](const QUrl &url) {
+            if (url.isLocalFile()) openProjectFolder(url.toLocalFile());
+        });
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::projectMenuAboutToShow, this, [this] {
+            if (!m_recentProjects || !m_redbeamTopBar) return;
+            m_recentProjects->loadEntries(KSharedConfig::openConfig()->group(RecentProjectsGroupKey()));
+            m_redbeamTopBar->setRecentProjects(m_recentProjects->urls(), m_projectRoot);
+        });
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::newDocumentRequested, this, [this] {
+            if (m_sidebar) {
+                m_sidebar->show();
+                m_sidebar->showProjectWidget();
+            }
+            if (m_projectNavigation) m_projectNavigation->focusSearch();
+        });
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::contextWindowRequested, this, &Shell::openRedbeamContextWindow);
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::designLibraryRequested, this, [this] {
+            RedbeamDesign::createComponentGallery(this)->show();
+        });
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::rightWorkspaceRequested, this, [this] {
+            if (!m_redbeamRightDock) return;
+            m_redbeamRightDrawerOpened = !m_redbeamRightDock->isVisible();
+            m_redbeamRightDock->setVisible(!m_redbeamRightDock->isVisible());
+        });
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::documentCloseRequested, this, &Shell::closeTab);
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::documentContextRequested, this, [this](int sourceIndex) {
+            if (sourceIndex < 0 || sourceIndex >= m_tabs.size()) return;
+            const QUrl documentUrl = m_tabs.at(sourceIndex).part->url();
+            if (!documentUrl.isEmpty()) openProjectDocumentInNewWindow(documentUrl);
+        });
+        connect(m_redbeamTopBar, &RedbeamWorkspaceTopBar::unscopedMarkupsRequested, this, [this] {
+            if (m_redbeamScopeDock) m_redbeamScopeDock->setState(RedbeamScopeDock::State::Workbench);
+            statusBar()->showMessage(i18n("Unscoped markups are ready for assignment in the markup list."), 4500);
+        });
+    }
+    m_redbeamTopBar->setDocumentTabs(m_tabWidget);
+    m_redbeamTopBar->setSession(m_projectSession.get());
+    m_redbeamTopBar->setRecentProjects(m_recentProjects ? m_recentProjects->urls() : QList<QUrl>(), m_projectRoot);
+
+    if (!m_projectNavigation) {
+        m_sidebar->setObjectName(QStringLiteral("redbeamLeftDock"));
+        m_sidebar->setAllowedAreas(Qt::LeftDockWidgetArea);
+        m_sidebar->setLocked(true);
+        m_projectNavigation = new RedbeamProjectNavigation(m_sidebar);
+        connect(m_projectNavigation, &RedbeamProjectNavigation::documentOpenRequested, this, &Shell::openProjectDocument);
+        connect(m_projectNavigation, &RedbeamProjectNavigation::refreshRequested, this, &Shell::refreshProjectCatalog);
+        m_sidebar->setProjectWidget(m_projectNavigation);
+        m_sidebar->setMinimumWidth(324);
+        // Default to the compact 44 px rail + 280 px contextual panel while
+        // allowing Pages to reach its two- and three-column responsive states.
+        m_sidebar->setMaximumWidth(664);
+        resizeDocks({m_sidebar}, {324}, Qt::Horizontal);
+    }
+    m_sidebar->showProjectWidget();
+
+    if (!m_redbeamRightDock) {
+        m_redbeamRightDock = new QDockWidget(this);
+        m_redbeamRightDock->setObjectName(QStringLiteral("redbeamRightDock"));
+        m_redbeamRightDock->setAllowedAreas(Qt::RightDockWidgetArea);
+        m_redbeamRightDock->setFeatures(QDockWidget::NoDockWidgetFeatures);
+        m_redbeamRightDock->setTitleBarWidget(new QWidget(m_redbeamRightDock));
+        m_redbeamRightWorkspace = new RedbeamRightWorkspace(m_redbeamRightDock);
+        connect(m_redbeamRightWorkspace, &RedbeamRightWorkspace::collapseRequested, this, [this] {
+            m_redbeamRightDrawerOpened = false;
+            if (m_redbeamRightDock) m_redbeamRightDock->hide();
+        });
+        connect(m_redbeamRightWorkspace, &RedbeamRightWorkspace::takeOffRequested, this, [this](const QString &scopeId) {
+            if (!m_redbeamScopeDock || scopeId.isEmpty()) return;
+            m_redbeamScopeDock->setActiveScopeId(scopeId);
+            m_redbeamScopeDock->setState(RedbeamScopeDock::State::Shelf);
+        });
+        connect(m_redbeamRightWorkspace, &RedbeamRightWorkspace::showChangeOnCanvasRequested, this, [this](const QString &changeSetId) {
+            if (!m_projectSession) return;
+            const RedbeamQueryResult reviews = m_projectSession->queries()->execute({RedbeamQueryType::Reviews, {{QStringLiteral("limit"), 1000}}});
+            QString documentId;
+            QString pageId;
+            for (const QJsonValue &value : reviews.data.value(QStringLiteral("reviews")).toArray()) {
+                const QJsonObject review = value.toObject();
+                if (review.value(QStringLiteral("id")).toString() != changeSetId) continue;
+                for (const QJsonValue &itemValue : review.value(QStringLiteral("items")).toArray()) {
+                    const QJsonObject target = itemValue.toObject().value(QStringLiteral("canvasTarget")).toObject();
+                    documentId = target.value(QStringLiteral("documentId")).toString();
+                    pageId = target.value(QStringLiteral("pageId")).toString();
+                    if (!documentId.isEmpty()) break;
+                }
+                break;
+            }
+            if (documentId.isEmpty()) return;
+            for (const RedbeamDocumentRecord &document : m_projectSession->store()->documents()) {
+                if (document.id != documentId) continue;
+                openProjectDocument(QUrl::fromLocalFile(QDir(m_projectRoot).filePath(document.relativePath)));
+                break;
+            }
+            if (pageId.isEmpty() || !m_tabWidget || m_tabWidget->currentIndex() < 0) return;
+            const RedbeamQueryResult navigation = m_projectSession->queries()->execute(
+                {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), documentId}}});
+            for (const QJsonValue &value : navigation.data.value(QStringLiteral("pages")).toArray()) {
+                const QJsonObject page = value.toObject();
+                if (page.value(QStringLiteral("id")).toString() != pageId) continue;
+                QMetaObject::invokeMethod(m_tabs.at(m_tabWidget->currentIndex()).part,
+                                          "goToPage",
+                                          Q_ARG(uint, static_cast<uint>(page.value(QStringLiteral("pageNumber")).toInt() + 1)));
+                break;
+            }
+        });
+        m_redbeamRightDock->setWidget(m_redbeamRightWorkspace);
+        m_redbeamRightDock->setMinimumWidth(380);
+        m_redbeamRightDock->setMaximumWidth(380);
+        addDockWidget(Qt::RightDockWidgetArea, m_redbeamRightDock);
+        resizeDocks({m_redbeamRightDock}, {380}, Qt::Horizontal);
+    }
+    m_redbeamRightWorkspace->setSession(m_projectSession.get());
+
+    if (!m_redbeamScopeDock && m_redbeamCentralHost && m_redbeamCentralLayout) {
+        m_redbeamScopeDockHost = new QWidget(m_redbeamCentralHost);
+        m_redbeamScopeDockHost->setObjectName(QStringLiteral("redbeamScopeDockHost"));
+        m_redbeamScopeDockHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        auto *scopeHostLayout = new QVBoxLayout(m_redbeamScopeDockHost);
+        scopeHostLayout->setContentsMargins(0, 0, 0, 0);
+        scopeHostLayout->setSpacing(0);
+        m_redbeamScopeDock = new RedbeamScopeDock(m_redbeamScopeDockHost);
+        scopeHostLayout->addWidget(m_redbeamScopeDock);
+        m_redbeamCentralLayout->addWidget(m_redbeamScopeDockHost, 0, 0, Qt::AlignBottom);
+        m_redbeamScopeDockHost->raise();
+        connect(m_redbeamScopeDock, &RedbeamScopeDock::stateChanged, this, &Shell::updateRedbeamBottomHeight);
+        connect(m_redbeamScopeDock, &RedbeamScopeDock::activeScopeChanged, this, [this](const QString &scopeId) {
+            if (m_redbeamContextWindow) m_redbeamContextWindow->setLinkedScopeId(scopeId);
+        });
+        connect(m_redbeamScopeDock, &RedbeamScopeDock::popOutRequested, this, &Shell::popOutRedbeamScopeWorkspace);
+    }
+    m_redbeamScopeDock->setSession(m_projectSession.get());
+    m_redbeamScopeDockHost->show();
+    m_redbeamScopeDockHost->raise();
+
+    applyRedbeamChrome();
+    RedbeamDesign::apply(this);
+    updateRedbeamBottomHeight();
+    RedbeamDiagnostics::writeEvent(QStringLiteral("workspace"), QStringLiteral("project workspace ready"));
+    const QMargins safeArea = windowHandle() ? windowHandle()->safeAreaMargins() : QMargins();
+    RedbeamDiagnostics::writeEvent(QStringLiteral("workspace"),
+                                   QStringLiteral("custom client chrome visible=%1 handle=%2 safeArea=%3,%4,%5,%6")
+                                       .arg(isVisible() ? QStringLiteral("true") : QStringLiteral("false"), QString::number(winId()))
+                                       .arg(safeArea.left())
+                                       .arg(safeArea.top())
+                                       .arg(safeArea.right())
+                                       .arg(safeArea.bottom()));
+}
+
+void Shell::applyRedbeamChrome()
+{
+    if (!m_projectSession) return;
+    menuBar()->hide();
+    statusBar()->hide();
+    m_sidebar->show();
+    if (m_showSidebarAction) {
+        m_showSidebarAction->setChecked(true);
+        m_showSidebarAction->setEnabled(false);
+    }
+    const QList<QToolBar *> toolBars = findChildren<QToolBar *>();
+    for (QToolBar *bar : toolBars) {
+        if (bar != m_redbeamTopBar) bar->hide();
+    }
+    if (m_redbeamTopBar) {
+        m_redbeamTopBar->setMovable(false);
+        m_redbeamTopBar->setFloatable(false);
+        m_redbeamTopBar->show();
+        m_redbeamTopBar->raise();
+    }
+    m_sidebar->show();
+}
+
+void Shell::showRedbeamEmptyState()
+{
+    if (m_projectSession && m_redbeamEmptyState) {
+        m_centralStackedWidget->setCurrentWidget(m_redbeamEmptyState);
+    }
+}
+
+void Shell::updateRedbeamWorkspaceViewer()
+{
+    if (!m_redbeamTopBar || !m_redbeamScopeDock || !m_tabWidget) return;
+    const int index = m_tabWidget->currentIndex();
+    if (index < 0 || index >= m_tabs.size()) return;
+    KParts::ReadWritePart *part = m_tabs.at(index).part;
+    m_redbeamTopBar->setViewer(part);
+    m_redbeamScopeDock->setViewer(part);
+    if (m_projectNavigation) {
+        QString currentPath;
+        QMetaObject::invokeMethod(part, "currentDocument", Q_RETURN_ARG(QString, currentPath));
+        m_projectNavigation->setCurrentDocument(currentPath);
+    }
+    if (m_redbeamRightWorkspace) {
+        m_redbeamRightWorkspace->setViewer(part);
+        QJsonArray openDocuments;
+        for (int tabIndex = 0; tabIndex < m_tabs.size(); ++tabIndex) {
+            KParts::ReadWritePart *openPart = m_tabs.at(tabIndex).part;
+            auto *viewer = qobject_cast<RedbeamViewerInterface *>(openPart);
+            if (!viewer || viewer->redbeamDocumentId().isEmpty()) continue;
+            QString path;
+            QMetaObject::invokeMethod(openPart, "currentDocument", Q_RETURN_ARG(QString, path));
+            openDocuments.append(QJsonObject{{QStringLiteral("documentId"), viewer->redbeamDocumentId()},
+                                             {QStringLiteral("label"), QFileInfo(path).fileName()},
+                                             {QStringLiteral("path"), path},
+                                             {QStringLiteral("current"), tabIndex == index}});
+        }
+        m_redbeamRightWorkspace->setOpenDocuments(openDocuments);
+    }
+}
+
+void Shell::updateRedbeamBottomHeight()
+{
+    if (!m_redbeamScopeDockHost || !m_redbeamScopeDock) return;
+    const int dockHeight = m_redbeamScopeDock->preferredHeight(height());
+    m_redbeamScopeDockHost->setFixedHeight(dockHeight);
+    m_redbeamScopeDockHost->raise();
+}
+
+void Shell::popOutRedbeamScopeWorkspace()
+{
+    if (!m_redbeamScopeDock || !m_redbeamScopeDockHost) {
+        return;
+    }
+    if (m_redbeamScopeWindow) {
+        m_redbeamScopeWindow->show();
+        m_redbeamScopeWindow->raise();
+        m_redbeamScopeWindow->activateWindow();
+        return;
+    }
+
+    m_redbeamScopeDockedState = static_cast<int>(m_redbeamScopeDock->state());
+    auto *dialog = new QDialog(this, Qt::Window);
+    dialog->setAttribute(Qt::WA_DeleteOnClose, true);
+    dialog->setObjectName(QStringLiteral("redbeamScopeWorkspaceWindow"));
+    dialog->setWindowTitle(i18n("Scope workspace — %1", m_projectSession ? m_projectSession->projectName() : QStringLiteral("REDBEAM")));
+    dialog->setMinimumSize(960, 420);
+    auto *layout = new QVBoxLayout(dialog);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    if (m_redbeamScopeDockHost->layout()) {
+        m_redbeamScopeDockHost->layout()->removeWidget(m_redbeamScopeDock);
+    }
+    m_redbeamScopeDock->setParent(dialog);
+    layout->addWidget(m_redbeamScopeDock);
+    m_redbeamScopeDock->setState(RedbeamScopeDock::State::Workbench);
+    m_redbeamScopeDockHost->hide();
+    m_redbeamScopeWindow = dialog;
+    connect(dialog, &QDialog::finished, this, [this](int) { restoreRedbeamScopeWorkspace(); });
+    RedbeamDesign::apply(dialog);
+    dialog->resize(qMin(1440, qMax(960, width() - 120)), qMin(700, qMax(520, height() / 2)));
+    dialog->show();
+}
+
+void Shell::restoreRedbeamScopeWorkspace()
+{
+    if (!m_redbeamScopeDock || !m_redbeamScopeDockHost) {
+        return;
+    }
+    QDialog *dialog = m_redbeamScopeWindow.data();
+    if (!dialog && m_redbeamScopeDock->parentWidget() == m_redbeamScopeDockHost) {
+        return;
+    }
+    m_redbeamScopeWindow = nullptr;
+    if (dialog && dialog->layout()) {
+        dialog->layout()->removeWidget(m_redbeamScopeDock);
+        disconnect(dialog, nullptr, this, nullptr);
+    }
+    m_redbeamScopeDock->setParent(m_redbeamScopeDockHost);
+    if (m_redbeamScopeDockHost->layout()) {
+        m_redbeamScopeDockHost->layout()->addWidget(m_redbeamScopeDock);
+    }
+    const int restored = qBound(static_cast<int>(RedbeamScopeDock::State::Collapsed),
+                                m_redbeamScopeDockedState,
+                                static_cast<int>(RedbeamScopeDock::State::Workbench));
+    m_redbeamScopeDock->setState(static_cast<RedbeamScopeDock::State>(restored));
+    m_redbeamScopeDockHost->show();
+    m_redbeamScopeDockHost->raise();
+    updateRedbeamBottomHeight();
+}
+
+void Shell::openRedbeamContextWindow()
+{
+    if (!m_projectSession || !m_partFactory) return;
+    if (m_redbeamContextWindow) {
+        m_redbeamContextWindow->focusWindow();
+        return;
+    }
+    m_redbeamContextWindow = createRedbeamContextWindow();
+}
+
+RedbeamContextWindow *Shell::createRedbeamContextWindow(const QUrl &initialDocument)
+{
+    if (!m_projectSession || !m_partFactory) return nullptr;
+    auto *window = new RedbeamContextWindow(m_partFactory, m_projectSession.get(), this, initialDocument);
+    if (m_redbeamScopeDock) window->setLinkedScopeId(m_redbeamScopeDock->activeScopeId());
+    connect(window, &RedbeamContextWindow::activeScopeChanged, this, [this, window](const QString &scopeId) {
+        if (m_redbeamScopeDock && window->scopeLinked()) m_redbeamScopeDock->setActiveScopeId(scopeId);
+    });
+    window->show();
+    return window;
+}
+
+RedbeamContextWindow *Shell::openProjectDocumentInNewWindow(const QUrl &url)
+{
+    if (!m_projectSession || !url.isLocalFile()) return nullptr;
+    RedbeamContextWindow *window = createRedbeamContextWindow(url);
+    if (window) {
+        window->focusWindow();
+    }
+    return window;
+}
+
+QString Shell::projectDocumentIdForUrl(const QUrl &url) const
+{
+    if (!m_projectSession || !url.isLocalFile()) {
+        return {};
+    }
+    const QString absolutePath = QFileInfo(url.toLocalFile()).canonicalFilePath();
+    for (const RedbeamDocumentRecord &document : m_projectSession->store()->documents()) {
+        const QString candidate = QFileInfo(QDir(m_projectRoot).filePath(document.relativePath)).canonicalFilePath();
+#ifdef Q_OS_WIN
+        if (candidate.compare(absolutePath, Qt::CaseInsensitive) == 0) {
+#else
+        if (candidate == absolutePath) {
+#endif
+            return document.id;
+        }
+    }
+    return {};
+}
+
+void Shell::attachProjectToPart(KParts::ReadWritePart *part, const QString &documentId)
+{
+    if (!part || !m_projectSession || !m_projectSession->isOpen()) {
+        return;
+    }
+    if (auto *viewer = qobject_cast<RedbeamViewerInterface *>(part)) {
+        viewer->attachRedbeamProject(m_projectSession.get(),
+                                     documentId.isEmpty() ? projectDocumentIdForUrl(part->url()) : documentId,
+                                     m_redbeamWindowId,
+                                     RedbeamWindowRole::Project);
+        viewer->setRedbeamWorkspaceMode(RedbeamWorkspaceMode::Project);
+    }
+}
+
 void Shell::tryRaise(const QString &startupId)
 {
 #if !defined(Q_OS_WIN) && !defined(Q_OS_OSX) && !defined(Q_OS_HAIKU)
@@ -750,6 +2145,15 @@ void Shell::tryRaise(const QString &startupId)
     Q_UNUSED(startupId);
 #endif
 
+    if (m_redbeamExternalOpenTarget) {
+        QWidget *target = m_redbeamExternalOpenTarget;
+        m_redbeamExternalOpenTarget.clear();
+        target->showNormal();
+        target->raise();
+        target->activateWindow();
+        if (target->windowHandle()) KWindowSystem::activateWindow(target->windowHandle());
+        return;
+    }
     KWindowSystem::activateWindow(window()->windowHandle());
 }
 
@@ -781,7 +2185,12 @@ void Shell::setCaption(const QString &caption)
         m_tabWidget->setTabText(activeTab, tabCaption);
     }
 
-    setCaption(caption, modified);
+    if (m_projectSession) {
+        const QString projectCaption = m_projectSession->projectName().isEmpty() ? caption : m_projectSession->projectName();
+        KParts::MainWindow::setCaption(projectCaption, modified);
+    } else {
+        setCaption(caption, modified);
+    }
 }
 
 void Shell::showEvent(QShowEvent *e)
@@ -791,6 +2200,51 @@ void Shell::showEvent(QShowEvent *e)
     }
 
     KParts::MainWindow::showEvent(e);
+    if (property("redbeamLaunchHub").toBool()) {
+        QTimer::singleShot(0, this, [this] {
+            QScreen *targetScreen = screen() ? screen() : QGuiApplication::primaryScreen();
+            if (!targetScreen) return;
+            const QRect available = targetScreen->availableGeometry();
+            const QSize targetSize(qMin(1060, available.width() - 48), qMin(720, available.height() - 48));
+            if (size() != targetSize) resize(targetSize);
+            move(available.center() - QPoint(width() / 2, height() / 2));
+        });
+    }
+    if (m_projectSession && m_tabWidget) {
+        const int index = m_tabWidget->currentIndex();
+        if (index >= 0 && index < m_tabs.size()) {
+            if (auto *viewer = qobject_cast<RedbeamViewerInterface *>(m_tabs.at(index).part)) {
+                viewer->setRedbeamWorkspaceMode(RedbeamWorkspaceMode::Project);
+            }
+        }
+    }
+}
+
+void Shell::resizeEvent(QResizeEvent *event)
+{
+    KParts::MainWindow::resizeEvent(event);
+    updateRedbeamBottomHeight();
+    if (m_sidebar && m_projectSession) {
+        const bool railOnly = width() < 1120;
+        if (railOnly != m_redbeamLeftRailOnly) {
+            m_redbeamLeftRailOnly = railOnly;
+            if (railOnly) {
+                m_sidebar->setMinimumWidth(44);
+                m_sidebar->setMaximumWidth(44);
+                resizeDocks({m_sidebar}, {44}, Qt::Horizontal);
+            } else {
+                m_sidebar->setMinimumWidth(284);
+                m_sidebar->setMaximumWidth(348);
+                resizeDocks({m_sidebar}, {300}, Qt::Horizontal);
+            }
+        }
+    }
+    if (!m_redbeamRightDock || !m_projectSession) return;
+    if (width() < 1280) {
+        m_redbeamRightDock->setVisible(m_redbeamRightDrawerOpened);
+    } else {
+        m_redbeamRightDock->show();
+    }
 }
 
 void Shell::slotUpdateFullScreen()
@@ -894,6 +2348,12 @@ void Shell::setActiveTab(int tab)
     const bool isSidebarVisible = m_sidebar->isVisible();
     createGUI(m_tabs[tab].part);
     m_sidebar->setVisible(isSidebarVisible);
+    // KXMLGUI reapplies XML action visibility while merging the active part.
+    // Reassert the focused-product policy after every merge so retired Okular
+    // commands cannot reappear on the empty-project or document surfaces.
+    if (auto *redbeamViewer = qobject_cast<RedbeamViewerInterface *>(m_tabs[tab].part)) {
+        redbeamViewer->setRedbeamWorkspaceMode(m_projectSession ? RedbeamWorkspaceMode::Project : RedbeamWorkspaceMode::Classic);
+    }
 
     // dock KPart's sidebar if new and make it current
     Okular::ViewerInterface *iPart = qobject_cast<Okular::ViewerInterface *>(m_tabs[tab].part);
@@ -915,6 +2375,8 @@ void Shell::setActiveTab(int tab)
 
     m_printAction->setEnabled(m_tabs[tab].printEnabled);
     m_closeAction->setEnabled(m_tabs[tab].closeEnabled);
+    updateRedbeamWorkspaceViewer();
+    applyRedbeamChrome();
 }
 
 void Shell::closeTab(int tab)
@@ -940,7 +2402,7 @@ void Shell::closeTab(int tab)
         m_undoCloseTab->setEnabled(true);
         m_closedTabUrls.append(url);
 
-        if (m_tabWidget->count() == 1) {
+        if (m_tabWidget->count() == 1 && !m_projectSession) {
             m_tabWidget->tabBar()->hide();
             m_nextTabAction->setEnabled(false);
             m_prevTabAction->setEnabled(false);
@@ -974,7 +2436,7 @@ void Shell::openNewTab(const QUrl &url, const QString &serializedOptions)
 
     // Tabs are hidden when there's only one, so show it
     if (m_tabs.size() == 1) {
-        m_tabWidget->tabBar()->show();
+        m_tabWidget->tabBar()->setVisible(!m_projectSession);
         m_nextTabAction->setEnabled(true);
         m_prevTabAction->setEnabled(true);
     }
@@ -988,7 +2450,11 @@ void Shell::openNewTab(const QUrl &url, const QString &serializedOptions)
     // Update GUI
     KParts::ReadWritePart *const part = m_tabs[newIndex].part;
     m_tabWidget->addTab(part->widget(), url.fileName());
-    m_tabWidget->setTabToolTip(newIndex, url.fileName());
+    m_tabWidget->setTabToolTip(newIndex, url.isLocalFile() ? QDir::toNativeSeparators(url.toLocalFile()) : url.toDisplayString());
+
+    if (m_projectSession) {
+        attachProjectToPart(part, projectDocumentIdForUrl(url));
+    }
 
     applyOptionsToPart(part, serializedOptions);
 
@@ -1008,7 +2474,9 @@ void Shell::applyOptionsToPart(QObject *part, const QString &serializedOptions)
     KDocumentViewer *const doc = qobject_cast<KDocumentViewer *>(part);
     const QString find = ShellUtils::find(serializedOptions);
     if (ShellUtils::startInPresentation(serializedOptions)) {
+#ifndef REDBEAM_FOCUSED_BUILD
         doc->startPresentation();
+#endif
     }
     if (ShellUtils::showPrintDialog(serializedOptions)) {
         QMetaObject::invokeMethod(part, "enableStartWithPrint");
@@ -1023,6 +2491,8 @@ void Shell::applyOptionsToPart(QObject *part, const QString &serializedOptions)
 
 void Shell::connectPart(const KParts::ReadWritePart *part)
 {
+    applyShortcutOverrides(part->actionCollection());
+
     // We're abusing the fact we know the part is our part here
     connect(this, SIGNAL(moveSplitter(int)), part, SLOT(moveSplitter(int)));                      // clazy:exclude=old-style-connect
     connect(part, SIGNAL(enablePrintAction(bool)), this, SLOT(setPrintEnabled(bool)));            // clazy:exclude=old-style-connect
@@ -1036,6 +2506,8 @@ void Shell::connectPart(const KParts::ReadWritePart *part)
     // Otherwise the QSize,QSize gets turned into QSize, QSize that is not normalized signals and is slightly slower
     connect(part, SIGNAL(fitWindowToPage(QSize,QSize)), this, SLOT(slotFitWindowToPage(QSize,QSize)));   // clazy:exclude=old-style-connect
     // clang-format on
+
+    attachProjectToPart(const_cast<KParts::ReadWritePart *>(part));
 }
 
 void Shell::print()
@@ -1106,6 +2578,9 @@ void Shell::undoCloseTab()
 
 void Shell::setTabIcon(const QMimeType &mimeType)
 {
+    if (m_projectSession) {
+        return;
+    }
     int i = findTabIndex(sender());
     if (i != -1) {
         m_tabWidget->setTabIcon(i, QIcon::fromTheme(mimeType.iconName()));
@@ -1152,40 +2627,76 @@ void Shell::slotFitWindowToPage(const QSize pageViewSize, const QSize pageSize)
 void Shell::hideWelcomeScreen()
 {
     m_centralStackedWidget->setCurrentWidget(m_tabWidget);
+    if (m_projectSession) {
+        m_sidebar->show();
+        applyRedbeamChrome();
+        return;
+    }
     m_sidebar->setVisible(m_showSidebarAction->isChecked());
     m_showSidebarAction->setEnabled(true);
 }
 
 void Shell::showWelcomeScreen()
 {
+    if (m_projectSession && m_projectSession->isOpen()) {
+        showRedbeamEmptyState();
+        applyRedbeamChrome();
+        return;
+    }
+
+    const bool wasVisible = isVisible();
+    setProperty("redbeamWorkspace", false);
+    setProperty("redbeamCustomTitleBar", false);
+    setProperty("redbeamLaunchHub", true);
+    setMinimumSize(760, 560);
+    setWindowFlag(Qt::FramelessWindowHint, true);
+    setWindowFlag(Qt::CustomizeWindowHint, false);
+    if (wasVisible) show();
+
+    menuBar()->hide();
+    statusBar()->hide();
+    for (QToolBar *bar : findChildren<QToolBar *>()) bar->hide();
+    for (QDockWidget *dock : findChildren<QDockWidget *>()) dock->hide();
+    RedbeamDesign::apply(this);
+    setProperty("redbeamWorkspace", false);
+
     m_showSidebarAction->setEnabled(false);
     m_centralStackedWidget->setCurrentWidget(m_welcomeScreen);
     m_sidebar->setVisible(false);
 
-    refreshRecentsOnWelcomeScreen();
+    refreshRecentProjectsOnWelcomeScreen();
+
+    QScreen *targetScreen = screen() ? screen() : QGuiApplication::primaryScreen();
+    if (targetScreen) {
+        const QRect available = targetScreen->availableGeometry();
+        resize(qMin(1060, available.width() - 48), qMin(720, available.height() - 48));
+        move(available.center() - QPoint(width() / 2, height() / 2));
+    }
 }
 
-void Shell::refreshRecentsOnWelcomeScreen()
+void Shell::refreshRecentProjectsOnWelcomeScreen()
 {
-    saveRecents();
+    saveRecentProjects();
     m_welcomeScreen->loadRecents();
 }
 
-void Shell::forgetRecentItem(QUrl const &url)
+void Shell::forgetRecentProject(QUrl const &url)
 {
-    if (m_recent != nullptr) {
-        m_recent->removeUrl(url);
-        saveRecents();
-        refreshRecentsOnWelcomeScreen();
+    if (m_recentProjects != nullptr) {
+        m_recentProjects->removeUrl(url);
+        saveRecentProjects();
+        refreshRecentProjectsOnWelcomeScreen();
     }
 }
 
 void Shell::triggerUpdateRecentItems(const int maxItems)
 {
     m_recent->setMaxItems(maxItems);
+    m_recentProjects->setMaxItems(maxItems);
     m_welcomeScreen->setMaxRecentItems(m_recent->maxItems());
-    // saveRecents() dumps the recent files in correct order to KConfigGroup, respecting the allowed no. of recent items, discarding older items if needed
-    refreshRecentsOnWelcomeScreen();
+    // Persist both lists after applying the new limit, discarding older items if needed.
+    saveRecents();
+    refreshRecentProjectsOnWelcomeScreen();
     m_recent->loadEntries(KSharedConfig::openConfig()->group(RecentFilesGroupKey()));
 }
 
@@ -1197,7 +2708,9 @@ void Shell::readRecentFilesSettings()
     const int defaultMaxRecentItems = 10;
     int maxRecentItems = confgrp.readEntry<int>("MaxRecentItems", defaultMaxRecentItems);
     m_recent->setMaxItems(maxRecentItems);
+    m_recentProjects->setMaxItems(maxRecentItems);
     m_welcomeScreen->setMaxRecentItems(m_recent->maxItems());
+    m_recentProjects->loadEntries(KSharedConfig::openConfig()->group(RecentProjectsGroupKey()));
     m_welcomeScreen->loadRecents();
     m_recent->loadEntries(KSharedConfig::openConfig()->group(RecentFilesGroupKey()));
 }

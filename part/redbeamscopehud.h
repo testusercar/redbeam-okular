@@ -25,6 +25,7 @@ public:
     explicit RedbeamScopeHud(RedbeamScopeStore *store, PageView *pageView, PageViewAnnotator *annotator, QWidget *parent = nullptr);
 
     void setScopePanel(RedbeamScopePanel *panel);
+    void setWorkspaceHidden(bool hidden);
 
 public Q_SLOTS:
     void refresh();
@@ -66,6 +67,7 @@ private:
     QSize m_contentSize;
     bool m_expanded = false;
     bool m_rebuilding = false;
+    bool m_workspaceHidden = false;
 };
 
 #endif

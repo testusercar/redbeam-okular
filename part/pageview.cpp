@@ -290,6 +290,8 @@ public:
     QScroller *scroller = nullptr;
 
     bool pinchZoomActive = false;
+    bool redbeamTouchpadMode = false;
+    bool redbeamReducedMotion = false;
     // The remaining scroll from the previous zoom event
     QPointF remainingScroll;
     SignaturePartUtils::SigningInformation signingInfo;
@@ -722,7 +724,12 @@ void PageView::setupActions(KActionCollection *ac)
     // Create signature action
     d->aSignature = new QAction(QIcon::fromTheme(QStringLiteral("document-edit-sign")), i18n("Digitally &Sign…"), this);
     ac->addAction(QStringLiteral("add_digital_signature"), d->aSignature);
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+    d->aSignature->setVisible(false);
+    d->aSignature->setEnabled(false);
+#else
     connect(d->aSignature, &QAction::triggered, this, &PageView::slotSignature);
+#endif
 
     // speak actions
 #if HAVE_SPEECH
@@ -1874,6 +1881,10 @@ bool PageView::event(QEvent *event)
 
 bool PageView::gestureEvent(QGestureEvent *event)
 {
+    if (!d->redbeamTouchpadMode) {
+        event->ignore();
+        return false;
+    }
     QPinchGesture *pinch = static_cast<QPinchGesture *>(event->gesture(Qt::PinchGesture));
 
     if (pinch) {
@@ -1928,6 +1939,10 @@ bool PageView::gestureEvent(QGestureEvent *event)
 
 bool PageView::nativeGestureEvent(QNativeGestureEvent *event)
 {
+    if (!d->redbeamTouchpadMode) {
+        event->ignore();
+        return false;
+    }
     if (event->gestureType() == Qt::BeginNativeGesture) {
         d->pinchZoomActive = true;
         d->scroller->handleInput(QScroller::InputRelease, QPointF());
@@ -4734,6 +4749,11 @@ void PageView::addSearchWithinDocumentAction(QMenu *menu, const QString &searchT
 
 void PageView::updateSmoothScrollAnimationSpeed()
 {
+    if (d->redbeamReducedMotion) {
+        d->currentShortScrollDuration = 0;
+        d->currentLongScrollDuration = 0;
+        return;
+    }
     // If it's turned off in Okular's own settings, don't bother to look at the
     // global settings
     if (!Okular::Settings::smoothScrolling()) {
@@ -4748,6 +4768,21 @@ void PageView::updateSmoothScrollAnimationSpeed()
     const qreal globalAnimationScale = qMax(0.0, kdeglobalsConfig.readEntry("AnimationDurationFactor", 1.0));
     d->currentShortScrollDuration = d->baseShortScrollDuration * globalAnimationScale;
     d->currentLongScrollDuration = d->baseLongScrollDuration * globalAnimationScale;
+}
+
+void PageView::setRedbeamInputDeviceMode(const QString &mode)
+{
+    d->redbeamTouchpadMode = mode.compare(QLatin1String("touchpad"), Qt::CaseInsensitive) == 0;
+    if (!d->redbeamTouchpadMode) {
+        d->pinchZoomActive = false;
+        d->remainingScroll = QPointF();
+    }
+}
+
+void PageView::setRedbeamReducedMotion(bool reduced)
+{
+    d->redbeamReducedMotion = reduced;
+    updateSmoothScrollAnimationSpeed();
 }
 
 bool PageView::getContinuousMode() const
@@ -5516,13 +5551,21 @@ PageViewItem *PageView::pageViewItemForPage(int pageNumber) const
 #if HAVE_NEW_SIGNATURE_API
 void PageView::startSigning(Okular::SignatureAnnotation *signatureAnnotation)
 {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+    Q_UNUSED(signatureAnnotation)
+    return;
+#else
     d->signatureAnnotation = signatureAnnotation;
     Q_EMIT signingStarted();
+#endif
 }
 #endif
 
 void PageView::slotSignature()
 {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+    return;
+#else
     if (!d->document->isHistoryClean()) {
         KMessageBox::information(this, i18n("You have unsaved changes. Please save the document before signing it."));
         return;
@@ -5554,6 +5597,7 @@ void PageView::slotSignature()
     // force an update of the cursor
     updateCursor();
     Okular::Settings::self()->save();
+#endif
 }
 
 void PageView::slotAutoScrollUp()
@@ -5827,6 +5871,9 @@ void PageView::externalKeyPressEvent(QKeyEvent *e)
 #if HAVE_NEW_SIGNATURE_API
 PageView::FinishSigningResult PageView::finishSigning()
 {
+#ifdef REDBEAM_DISABLE_SIGNATURE_AUTHORING
+    return Cancelled;
+#else
     const QString newFilePath = SignaturePartUtils::getFileNameForNewSignedFile(this, d->document);
 
     if (newFilePath.isEmpty()) {
@@ -5869,6 +5916,7 @@ PageView::FinishSigningResult PageView::finishSigning()
     // We should not end here
     Q_ASSERT(false);
     return Failed;
+#endif
 }
 #endif
 

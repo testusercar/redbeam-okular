@@ -14,19 +14,23 @@
 OKMenuTitle::OKMenuTitle(QMenu *menu, const QString &text, const QIcon &icon)
     : QWidgetAction(menu)
 {
+    Q_UNUSED(icon)
     QAction *buttonAction = new QAction(menu);
     QFont font = buttonAction->font();
     font.setBold(true);
     buttonAction->setFont(font);
     buttonAction->setText(text);
-    buttonAction->setIcon(icon);
 
     QToolButton *titleButton = new QToolButton(menu);
+    titleButton->setObjectName(QStringLiteral("okularMenuSectionTitle"));
     titleButton->installEventFilter(this); // prevent clicks on the title of the menu
     titleButton->setDefaultAction(buttonAction);
-    titleButton->setDown(true); // prevent hover style changes in some styles
+    titleButton->setFocusPolicy(Qt::NoFocus);
+    titleButton->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    titleButton->setAutoRaise(true);
     titleButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     setDefaultWidget(titleButton);
+    setEnabled(false);
 }
 
 bool OKMenuTitle::eventFilter(QObject *object, QEvent *event)

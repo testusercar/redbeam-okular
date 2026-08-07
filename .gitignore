@@ -24,3 +24,18 @@ build-dir
 /packaging/windows/_staging/
 *.zip
 *.zip.sha256
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Node dependencies
+node_modules/
+
+# The ML takeoff training package is owned by testusercar/redbeam-takeoff-learning-private.
+# The local copy under tools/ has already drifted from it; do not track a second copy here.
+/tools/takeoff_learning/
+
+# Local build/install trees produced by KDE Craft
+/build-settings-verify*/
+/build-slice1*/

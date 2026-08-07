@@ -185,6 +185,10 @@ RedbeamScopeHud::RedbeamScopeHud(RedbeamScopeStore *store, PageView *pageView, P
 
     refresh();
     const auto showWhenReady = [this]() {
+        if (m_workspaceHidden) {
+            hide();
+            return;
+        }
         ensureOverlayParent();
         refresh();
         show();
@@ -200,6 +204,20 @@ RedbeamScopeHud::RedbeamScopeHud(RedbeamScopeStore *store, PageView *pageView, P
     QTimer::singleShot(100, this, showWhenReady);
     QTimer::singleShot(500, this, showWhenReady);
     QTimer::singleShot(1500, this, showWhenReady);
+}
+
+void RedbeamScopeHud::setWorkspaceHidden(bool hidden)
+{
+    if (m_workspaceHidden == hidden) {
+        if (hidden) hide();
+        return;
+    }
+    m_workspaceHidden = hidden;
+    if (hidden) {
+        hide();
+    } else {
+        refresh();
+    }
 }
 
 void RedbeamScopeHud::setScopePanel(RedbeamScopePanel *panel)
@@ -221,6 +239,10 @@ void RedbeamScopeHud::setScopePanel(RedbeamScopePanel *panel)
 
 void RedbeamScopeHud::refresh()
 {
+    if (m_workspaceHidden) {
+        hide();
+        return;
+    }
     const int scopeCount = m_store ? m_store->scopes().size() : -1;
     redbeamHudLog(QStringLiteral("hud-refresh scopes=%1 active=%2 expanded=%3 parent=%4")
                       .arg(scopeCount)
@@ -249,6 +271,9 @@ void RedbeamScopeHud::setCurrentScopeId(const QString &scopeId)
 
 bool RedbeamScopeHud::eventFilter(QObject *watched, QEvent *event)
 {
+    if (m_workspaceHidden) {
+        return QWidget::eventFilter(watched, event);
+    }
     if (event && event->type() == QEvent::Resize) {
         QTimer::singleShot(0, this, &RedbeamScopeHud::refresh);
     } else if (event && event->type() == QEvent::Show) {
@@ -297,6 +322,10 @@ void RedbeamScopeHud::rebuild()
 
 void RedbeamScopeHud::updatePosition()
 {
+    if (m_workspaceHidden) {
+        hide();
+        return;
+    }
     ensureOverlayParent();
     QWidget *container = parentWidget();
     QWidget *viewport = m_pageView ? m_pageView->viewport() : nullptr;
@@ -374,7 +403,9 @@ void RedbeamScopeHud::ensureOverlayParent()
                           .arg(redbeamHudWidgetName(parentWidget()), redbeamHudWidgetName(container), redbeamHudWidgetName(m_pageView), redbeamHudWidgetName(m_pageView ? m_pageView->viewport() : nullptr)));
         setParent(container);
         m_overlayParent = container;
-        show();
+        if (!m_workspaceHidden) {
+            show();
+        }
     } else {
         m_overlayParent = container;
     }

@@ -160,9 +160,7 @@
         "Description[zh_TW]": "PDF 檔成像器",
         "License": "GPL",
         "MimeTypes": [
-            "application/x-pdf",
-            "application/pdf",
-            "application/x-wwf"
+            "application/pdf"
         ],
         "Name": "PDF Backend",
         "Name[ar]": "خلفية بي دي اف",

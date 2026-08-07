@@ -12,17 +12,23 @@
 
 #include "aboutdata.h"
 #include "okular_main.h"
+#include "redbeamdiagnostics.h"
+#include "redbeamicons.h"
+#include "../redbeam/redbeamsettingsservice.h"
 #include "shellutils.h"
 #include <KAboutData>
 #include <KCrash>
 #include <KIconTheme>
+#include <KConfigGroup>
 #include <KLocalizedString>
 #include <KMessageBox>
+#include <KSharedConfig>
 #include <KWindowSystem>
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QFileOpenEvent>
+#include <QFileInfo>
 #include <QObject>
 #include <QStringList>
 #include <QTextStream>
@@ -75,6 +81,7 @@ int main(int argc, char **argv)
     QCoreApplication::setAttribute(Qt::AA_CompressTabletEvents);
 
     QApplication app(argc, argv);
+    RedbeamDiagnostics::initialize(app.arguments());
 
     /**
      * Install event filter to handle macOS file opening.
@@ -100,9 +107,12 @@ int main(int argc, char **argv)
 #endif
 
     KAboutData aboutData = okularAboutData();
+    aboutData.setDisplayName(QStringLiteral("REDBEAM"));
     KAboutData::setApplicationData(aboutData);
-    // set icon for shells which do not use desktop file metadata
-    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("okular")));
+    QApplication::setApplicationDisplayName(QStringLiteral("REDBEAM"));
+    // Keep the REDBEAM shell visually independent from the underlying Okular
+    // component, including the Windows title-bar identity.
+    QApplication::setWindowIcon(RedbeamIcons::icon(QStringLiteral("layers")));
 
     KCrash::initialize();
 
@@ -112,26 +122,42 @@ int main(int argc, char **argv)
     aboutData.setupCommandLine(&parser);
 
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("p") << QStringLiteral("page"), i18n("Page of the document to be shown"), QStringLiteral("number")));
+#ifndef REDBEAM_FOCUSED_BUILD
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("presentation"), i18n("Start the document in presentation mode")));
+#endif
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("print"), i18n("Start with print dialog")));
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("print-and-exit"), i18n("Start with print dialog and exit after printing")));
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("unique"), i18n("\"Unique instance\" control")));
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("noraise"), i18n("Not raise window")));
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("find"), i18n("Find a string on the text"), QStringLiteral("string")));
+#ifndef REDBEAM_FOCUSED_BUILD
     parser.addOption(QCommandLineOption(QStringList() << QStringLiteral("editor-cmd"), i18n("Sets the external editor command"), QStringLiteral("string")));
+#endif
     parser.addPositionalArgument(QStringLiteral("urls"), i18n("Documents to open. Specify '-' to read from stdin."));
 
     parser.process(app);
     aboutData.processCommandLine(&parser);
 
     // see if we are starting with session management
-    if (app.isSessionRestored()) {
+    if (app.isSessionRestored() && RedbeamSettingsService::instance()->value(QStringLiteral("general.restoreProjectWindows")).toBool()) {
         kRestoreMainWindows<Shell>();
     } else {
         // no session.. just start up normally
         QStringList paths;
         for (int i = 0; i < parser.positionalArguments().count(); ++i) {
             paths << parser.positionalArguments().at(i);
+        }
+        if (paths.isEmpty() && RedbeamSettingsService::instance()->value(QStringLiteral("general.restoreProjectWindows")).toBool()) {
+            const KConfigGroup sessionGroup = KSharedConfig::openConfig()->group(QStringLiteral("REDBEAM Session"));
+            const QString projectRoot = sessionGroup.readPathEntry(QStringLiteral("ProjectRoot"), QString());
+            if (!projectRoot.isEmpty() && QFileInfo(projectRoot).isDir()) {
+                paths.append(projectRoot);
+                const QStringList documentUrls = sessionGroup.readEntry(QStringLiteral("DocumentUrls"), QStringList());
+                for (const QString &documentUrl : documentUrls) {
+                    const QUrl url(documentUrl);
+                    if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile()) paths.append(url.toLocalFile());
+                }
+            }
         }
         Okular::Status status = Okular::main(paths, ShellUtils::serializeOptions(parser));
         switch (status) {

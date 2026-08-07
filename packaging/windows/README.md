@@ -2,7 +2,7 @@
 
 This directory contains a small, public-safe packaging layer for the Redbeam Okular Windows fork.
 
-The supported first release format is a **portable ZIP** built from a KDE Craft runtime that has already been built and qmerged. Installer technologies such as NSIS or Inno Setup can be added later.
+The internal pilot release format is a **signed MSIX installer** built from a KDE Craft runtime that has already been built and qmerged. The portable ZIP remains available as a diagnostic and recovery artifact, but it is not the production pilot handoff.
 
 ## Supported Windows architectures
 
@@ -57,7 +57,7 @@ After Craft has produced a qmerged runtime, run:
   -CraftRoot C:\CraftRootArm64 `
   -OutDir .\artifacts `
   -Version 0.1.0-alpha.1 `
-  -McpServerRoot ..\redbeam-mcp-server `
+  -McpServerRoot .\redbeam-mcp-server `
   -ExpectedOkularPartSha256 <verified-build-sha256>
 ```
 
@@ -65,9 +65,12 @@ The script creates:
 
 - `RedbeamOkular-<version>-windows-<architecture>.zip`
 - `RedbeamOkular-<version>-windows-<architecture>.zip.sha256`
+- `RedbeamOkular-<version>-windows-<architecture>.zip.size-report.json`
+- `RedbeamOkular-<version>-windows-<architecture>-source.zip`
+- `RedbeamOkular-<version>-windows-<architecture>-source.zip.sha256`
 - `install-redbeam.ps1`
 
-The package includes launchers, runtime folders required by Qt/KDE applications, upstream license files from `LICENSES/`, and a README inside the ZIP. It deliberately excludes build roots, downloads, caches, logs, source directories, and development metadata.
+The package uses an audited desktop runtime-root allowlist and includes launchers, the Qt/KDE runtime, inherited Craft dependency notices under `share/licenses`, upstream license files from `LICENSES/`, and a README inside the ZIP. A corresponding-source archive and checksum are published beside the runtime archive. It deliberately excludes QML/mobile trees, build roots, downloads, caches, logs, source directories, and development metadata. Packaging fails unless the generator directory contains exactly Poppler PDF, KImageIO PNG/JPEG, and TIFF; it also fails on stale Craft autoremove files, development executables, or disabled JavaScript, speech, sharing, and media runtime DLLs. The size report compares the archive and top-level components with the recorded 400,802,720-byte pre-consolidation baseline, and packaging fails if the focused archive is not smaller.
 
 When `-McpServerRoot` is supplied, the production MCP runtime and launcher are
 included. The mutating E2E harness and regression-test sources remain outside
@@ -93,6 +96,77 @@ By default the installer expands the ZIP to:
 ```
 
 It also creates a Desktop shortcut unless `-NoShortcut` is passed.
+
+## Build the signed internal-pilot installer
+
+Install the organization code-signing certificate, including its private key,
+in `CurrentUser\My`. Its subject must exactly match the Publisher passed to the
+script. Then run:
+
+```powershell
+.\packaging\windows\package-msix.ps1 `
+  -Architecture x64 `
+  -CraftRoot C:\CraftRoot `
+  -OutDir .\artifacts `
+  -PackageVersion 0.1.0.0 `
+  -Publisher 'CN=MAXXiT Group' `
+  -CertificateThumbprint <40-character-thumbprint> `
+  -McpServerRoot .\redbeam-mcp-server `
+  -ExpectedOkularPartSha256 <verified-build-sha256>
+```
+
+The script refuses to produce the production-named MSIX when the certificate
+is missing, expired, lacks a private key, or does not match the manifest. It
+packages with the Windows SDK, signs with SHA-256, verifies the signature, and
+writes a SHA-256 checksum beside the installer. Keep updates manual during the
+pilot by distributing a newly signed MSIX only after the release checklist.
+
+Run the automated release gates before clean-machine testing:
+
+```powershell
+.\packaging\windows\validate-internal-pilot.ps1 `
+  -BuildDir ..\..\build-slice1 `
+  -McpServerRoot .\redbeam-mcp-server `
+  -Architecture x64 `
+  -MsixPath .\artifacts\RedbeamOkular-0.1.0.0-windows-x64.msix
+```
+
+The validation report keeps automated results separate from the required
+manual clean-machine, accessibility, high-DPI, multi-monitor, migration-copy,
+and field-workflow sign-offs.
+
+## Diagnostics and local launching
+
+REDBEAM writes rotating application diagnostics to:
+
+```text
+%LOCALAPPDATA%\REDBEAM\logs\redbeam.log
+```
+
+The Windows launchers also write `bootstrap.log` in that folder before the
+application process starts. This makes missing DLLs and other loader failures
+diagnosable even when Windows rejects the executable before Qt can initialize.
+Inside REDBEAM, use **Help > Open REDBEAM Diagnostics Folder** to open the log
+location.
+
+For an unmerged local build, use the dependency-preflighting development
+launcher:
+
+```powershell
+.\packaging\windows\launch-redbeam-dev.ps1 `
+  -BuildDir .\build-slice1 `
+  -CraftRoot C:\CraftRoot
+```
+
+For deterministic MCP-driven screenshots that must not open a desktop window,
+launch the same build on Qt's offscreen platform:
+
+```powershell
+.\packaging\windows\launch-redbeam-dev.ps1 `
+  -BuildDir .\build-slice1 `
+  -Headless `
+  -ApplicationArguments 'C:\path\to\project'
+```
 
 Custom install directory:
 

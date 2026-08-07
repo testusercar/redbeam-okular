@@ -17,10 +17,12 @@
 #include <qlist.h>
 #include <qmimedata.h>
 #include <qpainter.h>
+#include <qproxystyle.h>
 #include <qscrollbar.h>
 #include <qsplitter.h>
 #include <qtabbar.h>
 #include <qtabwidget.h>
+#include <qstyleoption.h>
 
 #include <KLocalizedString>
 #include <kcolorscheme.h>
@@ -29,6 +31,33 @@
 #include <qmenu.h>
 
 #include "settings.h"
+
+namespace
+{
+class UprightNavigationRailStyle final : public QProxyStyle
+{
+public:
+    using QProxyStyle::QProxyStyle;
+
+    void drawControl(ControlElement element,
+                     const QStyleOption *option,
+                     QPainter *painter,
+                     const QWidget *widget = nullptr) const override
+    {
+        if (element == CE_TabBarTabLabel) {
+            if (const auto *tab = qstyleoption_cast<const QStyleOptionTab *>(option)) {
+                QStyleOptionTab upright(*tab);
+                upright.shape = QTabBar::RoundedNorth;
+                upright.iconSize = QSize(18, 18);
+                upright.text.clear();
+                QProxyStyle::drawControl(element, &upright, painter, widget);
+                return;
+            }
+        }
+        QProxyStyle::drawControl(element, option, painter, widget);
+    }
+};
+}
 
 /* Private storage. */
 class Sidebar::Private
@@ -63,14 +92,25 @@ Sidebar::Sidebar(QWidget *parent)
 
     // d->sideContainer holds all the actual content
     d->sideContainer = new QWidget(d->splitter);
-    d->sideContainer->setMinimumWidth(90);
+    d->sideContainer->setMinimumWidth(44);
     d->sideContainer->setMaximumWidth(600);
     d->vlay = new QVBoxLayout(d->sideContainer);
     d->vlay->setContentsMargins(0, 0, 0, 0);
+    d->vlay->setSpacing(0);
 
     d->viewChooserTabs = new QTabWidget(d->sideContainer);
+    d->viewChooserTabs->setObjectName(QStringLiteral("redbeamNavigationTabs"));
     d->viewChooserTabs->setDocumentMode(true);
-    d->viewChooserTabs->tabBar()->setExpanding(true);
+    d->viewChooserTabs->setTabPosition(QTabWidget::West);
+    d->viewChooserTabs->setIconSize(QSize(17, 17));
+    d->viewChooserTabs->tabBar()->setObjectName(QStringLiteral("redbeamNavigationRail"));
+    auto *railStyle = new UprightNavigationRailStyle;
+    railStyle->setParent(d->viewChooserTabs->tabBar());
+    d->viewChooserTabs->tabBar()->setStyle(railStyle);
+    d->viewChooserTabs->tabBar()->setExpanding(false);
+    d->viewChooserTabs->tabBar()->setUsesScrollButtons(false);
+    d->viewChooserTabs->tabBar()->setFocusPolicy(Qt::TabFocus);
+    d->viewChooserTabs->tabBar()->setAccessibleName(i18n("Document navigation views"));
     d->vlay->addWidget(d->viewChooserTabs);
 
     connect(d->splitter, &QSplitter::splitterMoved, this, &Sidebar::splitterMoved);
@@ -90,9 +130,11 @@ int Sidebar::addItem(QWidget *widget, const QIcon &icon, const QString &text)
     widget->setParent(d->viewChooserTabs);
     d->viewChooserTabs->addTab(widget, icon, text);
     const int thisTabIndex = d->viewChooserTabs->count() - 1;
-    // Hide all text and use large icons
+    // The navigation switcher is a stable vertical rail. Labels stay available
+    // as tooltips and accessible names while the contextual panel owns the
+    // remaining width.
     d->viewChooserTabs->setTabText(thisTabIndex, QString());
-    d->viewChooserTabs->setIconSize(QSize(22, 22));
+    d->viewChooserTabs->setIconSize(QSize(17, 17));
     d->viewChooserTabs->setTabToolTip(thisTabIndex, text);
     return thisTabIndex;
 }

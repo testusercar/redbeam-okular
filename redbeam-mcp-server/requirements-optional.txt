@@ -1,0 +1,6 @@
+# Optional OCR and native-PDF geometry helpers.
+easyocr
+numpy
+opencv-python
+Pillow
+pypdfium2

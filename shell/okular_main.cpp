@@ -16,6 +16,7 @@
 #include <KLocalizedString>
 #include <KWindowSystem>
 #include <QApplication>
+#include <QFileInfo>
 #include <QMimeData>
 #include <QTemporaryFile>
 #include <QTextStream>
@@ -31,6 +32,7 @@
 #endif // HAVE_DBUS
 
 #include <iostream>
+#include <algorithm>
 
 #if HAVE_DBUS
 static QString startupId()
@@ -105,26 +107,44 @@ static bool attachExistingInstance(const QStringList &paths, const QString &seri
     const QStringList services = sessionInterface->registeredServiceNames().value();
 
     QScopedPointer<QDBusInterface> bestService;
+    QScopedPointer<QDBusInterface> fallbackService;
 #if HAVE_X11
     const int desktop = KWindowSystem::isPlatformX11() ? KX11Extras::currentDesktop() : 0;
 #else
     const int desktop = 0;
 #endif
 
-    // Select the first instance that isn't us (metric may change in future)
+    QString singleDocumentUrl;
+    if (paths.count() == 1 && paths.constFirst() != QLatin1String("-")) {
+        const QString page = ShellUtils::page(serializedOptions);
+        singleDocumentUrl = ShellUtils::urlFromArg(paths.constFirst(), ShellUtils::qfileExistFunc(), page).url();
+    }
+
+    // Prefer the process that already owns the matching REDBEAM project. If
+    // none does, retain the first normal document-capable process as fallback.
     const QString ownDbus = ShellUtils::currentProcessDbusName();
     for (const QString &service : services) {
         if (service.startsWith(ShellUtils::kPerProcessDbusPrefix) && service != ownDbus) {
-            bestService.reset(new QDBusInterface(service, QStringLiteral("/okularshell"), QStringLiteral("org.kde.okular")));
+            QScopedPointer<QDBusInterface> candidate(new QDBusInterface(service, QStringLiteral("/okularshell"), QStringLiteral("org.kde.okular")));
 
-            // Find a window that can handle our documents
-            const QDBusReply<bool> reply = bestService->call(QStringLiteral("canOpenDocs"), (int)paths.count(), desktop);
-            if (reply.isValid() && reply.value()) {
-                break;
+            if (!singleDocumentUrl.isEmpty()) {
+                const QDBusReply<bool> ownsProject = candidate->call(QStringLiteral("ownsProjectForDocument"), singleDocumentUrl);
+                if (ownsProject.isValid() && ownsProject.value()) {
+                    bestService.swap(candidate);
+                    break;
+                }
             }
 
-            bestService.reset();
+            // Find a window that can handle our documents
+            const QDBusReply<bool> reply = candidate->call(QStringLiteral("canOpenDocs"), (int)paths.count(), desktop);
+            if (reply.isValid() && reply.value() && !fallbackService) {
+                fallbackService.swap(candidate);
+            }
         }
+    }
+
+    if (!bestService) {
+        bestService.swap(fallbackService);
     }
 
     if (!bestService) {
@@ -217,8 +237,18 @@ Status main(const QStringList &paths, const QString &serializedOptions)
         return Error;
     }
 
-    // try to attach to existing session, unique or not
-    if (attachUniqueInstance(paths, serializedOptions) || attachExistingInstance(paths, serializedOptions)) {
+    const auto isProjectFolderArgument = [](const QString &path) {
+        if (path == QLatin1String("-")) {
+            return false;
+        }
+        const QUrl url = ShellUtils::urlFromArg(path, ShellUtils::qfileExistFunc(), QString());
+        return url.isLocalFile() && QFileInfo(url.toLocalFile()).isDir();
+    };
+    const bool containsProjectFolder = std::any_of(paths.cbegin(), paths.cend(), isProjectFolderArgument);
+
+    // Project folders are owned by REDBEAM's project registry and must not be
+    // sent to Okular's document-only D-Bus API.
+    if (!containsProjectFolder && (attachUniqueInstance(paths, serializedOptions) || attachExistingInstance(paths, serializedOptions))) {
         return AttachedOtherProcess;
     }
 
@@ -232,6 +262,13 @@ Status main(const QStringList &paths, const QString &serializedOptions)
         // Page only makes sense if we are opening one file
         const QString page = ShellUtils::page(serializedOptions);
         const QUrl url = ShellUtils::urlFromArg(paths[i], ShellUtils::qfileExistFunc(), page);
+        if (isProjectFolderArgument(paths[i])) {
+            if (!shell->openProjectFolder(url.toLocalFile())) {
+                return Error;
+            }
+            ++i;
+            continue;
+        }
         if (shell->openDocument(url, serializedOptions)) {
             ++i;
         } else {

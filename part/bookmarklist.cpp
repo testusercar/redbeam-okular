@@ -130,13 +130,12 @@ BookmarkList::BookmarkList(Okular::Document *document, QWidget *parent)
     KTitleWidget *titleWidget = new KTitleWidget(this);
     titleWidget->setLevel(4);
     titleWidget->setText(i18n("Bookmarks"));
-    mainlay->addWidget(titleWidget);
-    mainlay->setAlignment(titleWidget, Qt::AlignHCenter);
+    titleWidget->hide();
 
     m_showForAllDocumentsCheckbox = new QCheckBox(i18n("Show for all documents"), this);
-    m_showForAllDocumentsCheckbox->setChecked(true); // this setting isn't saved
+    m_showForAllDocumentsCheckbox->setChecked(false);
     connect(m_showForAllDocumentsCheckbox, &QCheckBox::toggled, this, &BookmarkList::slotShowAllBookmarks);
-    mainlay->addWidget(m_showForAllDocumentsCheckbox);
+    m_showForAllDocumentsCheckbox->hide();
 
     m_searchLine = new KTreeViewSearchLine(this);
     mainlay->addWidget(m_searchLine);
@@ -153,7 +152,7 @@ BookmarkList::BookmarkList(Okular::Document *document, QWidget *parent)
     m_tree->setHeaderLabels(cols);
     m_tree->setSortingEnabled(false);
     m_tree->setRootIsDecorated(true);
-    m_tree->setAlternatingRowColors(true);
+    m_tree->setAlternatingRowColors(false);
     m_tree->setItemDelegate(new PageItemDelegate(m_tree));
     m_tree->header()->hide();
     m_tree->setSelectionBehavior(QAbstractItemView::SelectRows);

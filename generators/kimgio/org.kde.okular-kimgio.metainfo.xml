@@ -110,30 +110,8 @@
   <summary xml:lang="zh-CN">增加对多种图像格式的阅读支持</summary>
   <summary xml:lang="zh-TW">加入讀取許多影像格式的支援</summary>
   <provides>
-    <mediatype>image/bmp</mediatype>
-    <mediatype>image/x-dds</mediatype>
-    <mediatype>image/x-eps</mediatype>
-    <mediatype>image/x-exr</mediatype>
-    <mediatype>image/gif</mediatype>
-    <mediatype>image/x-hdr</mediatype>
-    <mediatype>image/x-ico</mediatype>
-    <mediatype>image/jp2</mediatype>
     <mediatype>image/jpeg</mediatype>
-    <mediatype>video/x-mng</mediatype>
-    <mediatype>image/x-portable-bitmap</mediatype>
-    <mediatype>image/x-pcx</mediatype>
-    <mediatype>image/x-portable-graymap</mediatype>
     <mediatype>image/png</mediatype>
-    <mediatype>image/x-portable-pixmap</mediatype>
-    <mediatype>image/x-psd</mediatype>
-    <mediatype>image/x-rgb</mediatype>
-    <mediatype>image/x-tga</mediatype>
-    <mediatype>image/tiff</mediatype>
-    <mediatype>image/x-xbitmap</mediatype>
-    <mediatype>image/x-xcf</mediatype>
-    <mediatype>image/x-xpixmap</mediatype>
-    <mediatype>image/x-gzeps</mediatype>
-    <mediatype>image/x-bzeps</mediatype>
   </provides>
   <url type="homepage">https://okular.kde.org</url>
   <releases>

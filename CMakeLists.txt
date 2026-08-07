@@ -12,6 +12,13 @@ set(QT_REQUIRED_VERSION "6.6.0") # Remember to update the QT_DEPRECATED_WARNINGS
 set(KF_REQUIRED_VERSION "5.240.0") # Remember to update the KF_DEPRECATED_WARNINGS_SINCE below
 
 set(OKULAR_UI "" CACHE STRING "Which Okular user interface to build. Possible values: desktop, mobile, both. Default: desktop (except on Android, where it is 'mobile')")
+option(REDBEAM_FOCUSED_BUILD "Build the focused REDBEAM desktop product surface" ON)
+
+if(REDBEAM_FOCUSED_BUILD)
+    set(OKULAR_UI "desktop" CACHE STRING "REDBEAM builds the desktop UI only" FORCE)
+    set(OKULAR_FORCE_DRM ON CACHE BOOL "REDBEAM enforces document permissions internally" FORCE)
+    add_compile_definitions(REDBEAM_FOCUSED_BUILD=1 REDBEAM_DISABLE_SIGNATURE_AUTHORING=1)
+endif()
 
 set(FORCE_NOT_REQUIRED_DEPENDENCIES "" CACHE STRING "List (semicolon-separated) of dependencies that will be downgraded from REQUIRED to RECOMMENDED")
 
@@ -100,7 +107,7 @@ ecm_setup_version(${PROJECT_VERSION}
                   VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/core/version.h"
                   PACKAGE_VERSION_FILE "${CMAKE_CURRENT_BINARY_DIR}/Okular6ConfigVersion.cmake")
 
-find_package(Qt6 ${QT_REQUIRED_VERSION} CONFIG REQUIRED COMPONENTS Core Test Widgets PrintSupport Svg Xml Network)
+find_package(Qt6 ${QT_REQUIRED_VERSION} CONFIG REQUIRED COMPONENTS Core Concurrent Sql Test Widgets PrintSupport Svg Xml Network)
 
 find_package(KF6 ${KF_REQUIRED_VERSION} REQUIRED COMPONENTS
     Archive
@@ -132,10 +139,12 @@ find_package(KF6DocTools ${KF_REQUIRED_VERSION})
 set_okular_optional_package_properties(KF6DocTools PROPERTIES
     PURPOSE "Required for compiling and installing the user documentation.")
 
-find_package(Qt6Qml)
-set_okular_optional_package_properties(Qt6Qml PROPERTIES
-    PURPOSE "Required for supporting JavaScript in PDF documents")
-if(TARGET Qt6::Qml)
+if(NOT REDBEAM_FOCUSED_BUILD)
+    find_package(Qt6Qml)
+    set_okular_optional_package_properties(Qt6Qml PROPERTIES
+        PURPOSE "Required for supporting JavaScript in PDF documents")
+endif()
+if(TARGET Qt6::Qml AND NOT REDBEAM_FOCUSED_BUILD)
     set(HAVE_JS 1)
 else()
     set(HAVE_JS 0)
@@ -156,20 +165,22 @@ if (BUILD_DESKTOP)
 
     find_package(KF6 ${KF_REQUIRED_VERSION} REQUIRED COMPONENTS Parts ColorScheme Crash IconThemes TextWidgets WidgetsAddons)
 
-    find_package(KF6Purpose)
-    set_okular_optional_package_properties(KF6Purpose PROPERTIES
-        DESCRIPTION "A framework for services and actions integration"
-        PURPOSE "Required for enabling the share menu.")
-    if (KF6Purpose_FOUND)
+    if(NOT REDBEAM_FOCUSED_BUILD)
+        find_package(KF6Purpose)
+        set_okular_optional_package_properties(KF6Purpose PROPERTIES
+            DESCRIPTION "A framework for services and actions integration"
+            PURPOSE "Required for enabling the share menu.")
+
+        find_package(Qt6TextToSpeech ${QT_REQUIRED_VERSION} CONFIG)
+        set_okular_optional_package_properties(Qt6TextToSpeech PROPERTIES
+            PURPOSE "Enables speech features.")
+    endif()
+    if(KF6Purpose_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
         set(HAVE_PURPOSE 1)
     else()
         set(HAVE_PURPOSE 0)
     endif()
-
-    find_package(Qt6TextToSpeech ${QT_REQUIRED_VERSION} CONFIG)
-    set_okular_optional_package_properties(Qt6TextToSpeech PROPERTIES
-        PURPOSE "Enables speech features.")
-    if (Qt6TextToSpeech_FOUND)
+    if(Qt6TextToSpeech_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
         set(HAVE_SPEECH 1)
     else()
         set(HAVE_SPEECH 0)
@@ -204,13 +215,25 @@ if(NOT WIN32 AND NOT ANDROID AND NOT APPLE AND NOT HAIKU)
 else()
     set(HAVE_X11 FALSE)
 endif()
-find_package(Phonon4Qt6 CONFIG)
-set_okular_optional_package_properties(Phonon4Qt6 PROPERTIES
-    PURPOSE "Required for documents with audio or video elements")
-if (Phonon4Qt6_FOUND)
+if(NOT REDBEAM_FOCUSED_BUILD)
+    find_package(Phonon4Qt6 CONFIG)
+    set_okular_optional_package_properties(Phonon4Qt6 PROPERTIES
+        PURPOSE "Required for documents with audio or video elements")
+endif()
+if (Phonon4Qt6_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
     set(HAVE_PHONON 1)
 else()
     set(HAVE_PHONON 0)
+endif()
+
+if(REDBEAM_FOCUSED_BUILD)
+    # These inherited integration families are intentionally outside the
+    # focused takeoff product. Keeping the decision here makes dependency and
+    # package audits deterministic while leaving a one-release rollback switch.
+    set(HAVE_JS 0)
+    set(HAVE_PHONON 0)
+    set(HAVE_PURPOSE 0)
+    set(HAVE_SPEECH 0)
 endif()
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_SOURCE_DIR}/cmake/modules)
@@ -221,11 +244,13 @@ find_package(Poppler "24.08.0" COMPONENTS Qt6)
 set_okular_optional_package_properties(Poppler PROPERTIES
         PURPOSE "Support for PDF files in okular.")
 
-find_package(Freetype)
-set_okular_optional_package_properties(Freetype PROPERTIES
-        DESCRIPTION  "A font rendering engine"
-        URL "https://www.freetype.org"
-        PURPOSE "Provides freetype font support in the okular DVI generator.")
+if(NOT REDBEAM_FOCUSED_BUILD)
+    find_package(Freetype)
+    set_okular_optional_package_properties(Freetype PROPERTIES
+            DESCRIPTION  "A font rendering engine"
+            URL "https://www.freetype.org"
+            PURPOSE "Provides freetype font support in the okular DVI generator.")
+endif()
 
 find_package(TIFF)
 set_okular_optional_package_properties(TIFF PROPERTIES
@@ -233,12 +258,14 @@ set_okular_optional_package_properties(TIFF PROPERTIES
         URL "http://www.libtiff.org"
         PURPOSE "Support for TIFF files in okular.")
 
-set(LIBSPECTRE_MINIMUM_VERSION "0.2")
-find_package(LibSpectre "${LIBSPECTRE_MINIMUM_VERSION}")
-set_okular_optional_package_properties(LibSpectre PROPERTIES
-        DESCRIPTION  "A PostScript rendering library"
-        URL "https://libspectre.freedesktop.org"
-        PURPOSE "Support for PS files in okular.")
+if(NOT REDBEAM_FOCUSED_BUILD)
+    set(LIBSPECTRE_MINIMUM_VERSION "0.2")
+    find_package(LibSpectre "${LIBSPECTRE_MINIMUM_VERSION}")
+    set_okular_optional_package_properties(LibSpectre PROPERTIES
+            DESCRIPTION  "A PostScript rendering library"
+            URL "https://libspectre.freedesktop.org"
+            PURPOSE "Support for PS files in okular.")
+endif()
 
 find_package(KExiv2Qt6 CONFIG)
 set_okular_optional_package_properties(KExiv2Qt6 PROPERTIES
@@ -246,29 +273,31 @@ set_okular_optional_package_properties(KExiv2Qt6 PROPERTIES
         URL "https://commits.kde.org/libkexiv2"
         PURPOSE "Support for exif rotation in image files.")
 
-find_package(DjVuLibre "3.5.28")
-set_okular_optional_package_properties(DjVuLibre PROPERTIES
-        DESCRIPTION  "A library for dealing with DjVu formatted files"
-        URL "https://djvulibre.djvuzone.org"
-        PURPOSE "Support for DjVu files in okular.")
+if(NOT REDBEAM_FOCUSED_BUILD)
+    find_package(DjVuLibre "3.5.28")
+    set_okular_optional_package_properties(DjVuLibre PROPERTIES
+            DESCRIPTION  "A library for dealing with DjVu formatted files"
+            URL "https://djvulibre.djvuzone.org"
+            PURPOSE "Support for DjVu files in okular.")
 
-find_package(EPub)
-set_okular_optional_package_properties(EPub PROPERTIES
-        DESCRIPTION  "A library for reading EPub documents"
-        URL "http://sourceforge.net/projects/ebook-tools"
-        PURPOSE "Support for EPub documents in Okular.")
+    find_package(EPub)
+    set_okular_optional_package_properties(EPub PROPERTIES
+            DESCRIPTION  "A library for reading EPub documents"
+            URL "http://sourceforge.net/projects/ebook-tools"
+            PURPOSE "Support for EPub documents in Okular.")
 
-find_package(QMobipocket6 "2" CONFIG)
-set_okular_optional_package_properties(QMobiPocket6 PROPERTIES
-        DESCRIPTION  "A library for reading Mobipocket documents"
-        URL "https://commits.kde.org/kdegraphics-mobipocket"
-        PURPOSE "Support for Mobipocket documents in Okular.")
+    find_package(QMobipocket6 "2" CONFIG)
+    set_okular_optional_package_properties(QMobiPocket6 PROPERTIES
+            DESCRIPTION  "A library for reading Mobipocket documents"
+            URL "https://commits.kde.org/kdegraphics-mobipocket"
+            PURPOSE "Support for Mobipocket documents in Okular.")
 
-find_package(Discount)
-set_okular_optional_package_properties(Discount PROPERTIES
-        DESCRIPTION "A library that gives you formatting functions suitable for marking down entire documents or lines of text"
-        URL "https://www.pell.portland.or.us/~orc/Code/discount/"
-        PURPOSE "Support for Markdown documents in Okular.")
+    find_package(Discount)
+    set_okular_optional_package_properties(Discount PROPERTIES
+            DESCRIPTION "A library that gives you formatting functions suitable for marking down entire documents or lines of text"
+            URL "https://www.pell.portland.or.us/~orc/Code/discount/"
+            PURPOSE "Support for Markdown documents in Okular.")
+endif()
 
 add_definitions(-DTRANSLATION_DOMAIN="okular")
 add_definitions(-DQT_DEPRECATED_WARNINGS_SINCE=0x060600)
@@ -455,7 +484,7 @@ PUBLIC  # these are included from the installed headers
     Qt6::PrintSupport
     Qt6::Widgets
 )
-if (Phonon4Qt6_FOUND)
+if (Phonon4Qt6_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
     target_link_libraries(okularcore PRIVATE Phonon::phonon4qt6)
 endif()
 
@@ -463,7 +492,7 @@ endif()
 if (KF6Wallet_FOUND)
     target_link_libraries(okularcore PRIVATE KF6::Wallet)
 endif()
-if (TARGET Qt6::Qml)
+if (TARGET Qt6::Qml AND NOT REDBEAM_FOCUSED_BUILD)
     target_sources(okularcore PRIVATE
             core/script/executor_js.cpp
             core/script/js_app.cpp
@@ -554,6 +583,12 @@ if(BUILD_DESKTOP)
     part/redbeamautomationbridge.cpp
     part/redbeamdocumentidentity.h
     part/redbeamdocumentidentity.cpp
+    part/redbeamannotationadapter.h
+    part/redbeamannotationadapter.cpp
+    part/redbeamtakeoffrenderprofile.h
+    part/redbeamtakeoffrenderprofile.cpp
+    redbeam/redbeamicons.cpp
+    redbeam/redbeamicons.qrc
     part/redbeamscalecontext.h
     part/redbeamscalecontext.cpp
     part/redbeamoverlaymanager.h
@@ -585,7 +620,7 @@ if(BUILD_DESKTOP)
   )
   ki18n_wrap_ui(okularpart_SRCS part/selectcertificatedialog.ui)
 
-if (Qt6TextToSpeech_FOUND)
+if (Qt6TextToSpeech_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
    set(okularpart_SRCS ${okularpart_SRCS}
       part/tts.cpp)
 endif()
@@ -596,6 +631,7 @@ add_library(okularpart SHARED ${okularpart_SRCS})
 generate_export_header(okularpart BASE_NAME okularpart)
 
 target_link_libraries(okularpart okularcore
+    redbeamproject
     ${MATH_LIB}
     Qt6::Svg
     Qt6::Network
@@ -613,7 +649,7 @@ target_link_libraries(okularpart okularcore
 if (TARGET Qt6::DBus)
     target_link_libraries(okularpart Qt6::DBus)
 endif()
-if (Phonon4Qt6_FOUND)
+if (Phonon4Qt6_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
    target_link_libraries(okularpart Phonon::phonon4qt6)
 endif()
 
@@ -621,14 +657,14 @@ if(KF6Wallet_FOUND)
     target_link_libraries(okularpart KF6::Wallet)
 endif()
 
-if (KF6Purpose_FOUND)
+if (KF6Purpose_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
     target_link_libraries(okularpart KF6::PurposeWidgets)
 endif()
 
 set_target_properties(okularpart PROPERTIES PREFIX "")
 set_target_properties(okularpart PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/kf6/parts)
 
-if (Qt6TextToSpeech_FOUND)
+if (Qt6TextToSpeech_FOUND AND NOT REDBEAM_FOCUSED_BUILD)
    target_link_libraries(okularpart Qt6::TextToSpeech)
 endif()
 

@@ -50,6 +50,9 @@ public:
     // show current page in Thumbnails view
     void syncThumbnail();
 
+    // REDBEAM Pages supports a dense list and an adaptive thumbnail grid.
+    void setCompactListMode(bool compact);
+
 public Q_SLOTS:
     // these are connected to ThumbnailController buttons
     void slotFilterBookmarks(bool filterOn);
@@ -79,6 +82,10 @@ class ThumbnailsBox : public QWidget
 public:
     explicit ThumbnailsBox(QWidget *parent);
     QSize sizeHint() const override;
+
+Q_SIGNALS:
+    void thumbnailModeRequested();
+    void listModeRequested();
 };
 
 /**

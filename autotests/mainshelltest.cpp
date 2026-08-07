@@ -9,6 +9,7 @@
 #include <QTest>
 #include <config-okular.h>
 
+#include <KActionCollection>
 #include <KConfigGroup>
 #include <KLineEdit>
 #include <KRecentFilesAction>
@@ -18,11 +19,24 @@
 #include <QDBusConnectionInterface>
 #endif // HAVE_DBUS
 #include <QPrintDialog>
+#include <QCryptographicHash>
+#include <QAbstractButton>
+#include <QComboBox>
+#include <QDockWidget>
+#include <QDoubleSpinBox>
+#include <QDialog>
+#include <QFrame>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QStandardPaths>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryFile>
+#include <QTemporaryDir>
 #include <QTimer>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QTreeView>
 #include <qwidget.h>
 
 #include "../core/document_p.h"
@@ -31,6 +45,10 @@
 #include "../part/presentationwidget.h"
 #include "../settings.h"
 #include "../shell/okular_main.h"
+#include "../redbeam/redbeamprojectsession.h"
+#include "../shell/redbeamprojectnavigation.h"
+#include "../shell/redbeamsettingspage.h"
+#include "../shell/redbeamworkspace.h"
 #include "../shell/shell.h"
 #include "../shell/shellutils.h"
 #include "closedialoghelper.h"
@@ -109,6 +127,10 @@ private Q_SLOTS:
     void testOpenInvalidFiles_data();
     void testOpenInvalidFiles();
     void testOpenTheSameFileSeveralTimes();
+    void testRedbeamProjectFolderSlice();
+    void testRedbeamSettingsRouteRestoresWorkspace();
+    void testRedbeamScopeDefinitionIsDirectlyEditable();
+    void testRedbeamEstimateAndScopeCreationIsInline();
 
 private:
 };
@@ -166,9 +188,13 @@ void MainShellTest::init()
     Okular::Settings::self()->setDefaults();
 
     // Clean docdatas
-    const QList<QUrl> urls = {QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/file1.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/tocreload.pdf")),
-                              QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/contents.epub"))};
+    QList<QUrl> urls = {QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/file1.pdf")),
+                        QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/tocreload.pdf"))};
+#ifdef REDBEAM_FOCUSED_BUILD
+    urls.append(QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/simple-multipage.pdf")));
+#else
+    urls.append(QUrl::fromUserInput(QStringLiteral("file://" KDESRCDIR "data/contents.epub")));
+#endif
 
     for (const QUrl &url : urls) {
         QFileInfo fileReadTest(url.toLocalFile());
@@ -221,13 +247,16 @@ void MainShellTest::testShell_data()
 #if HAVE_DBUS
     QTest::newRow("two files sequence with tabs") << file1 << QString() << true << tocReload << 0u << false << false << false << 0u << false << false << QString();
 #endif // HAVE_DBUS
+#ifndef REDBEAM_FOCUSED_BUILD
     QTest::newRow("open file page number") << contentsEpub << optionsPage2 << false << QString() << 1u << false << false << false << 0u << false << false << QString();
     QTest::newRow("open file page number and presentation") << contentsEpub << optionsPage2Presentation << false << QString() << 1u << true << false << false << 0u << false << false << QString();
+#endif
     QTest::newRow("open file find") << file1 << optionsFind << false << QString() << 0u << false << false << false << 0u << false << false << QStringLiteral("si:next-testing parameters!");
     QTest::newRow("open file print") << file1 << optionsPrint << false << QString() << 0u << false << true << false << 0u << false << false << QString();
 #if HAVE_DBUS
     QTest::newRow("open two files unique") << file1 << optionsUnique << false << tocReload << 0u << false << false << true << 0u << false << false << QString();
     QTest::newRow("open two files unique tabs") << file1 << optionsUnique << true << tocReload << 0u << false << false << true << 0u << false << false << QString();
+#ifndef REDBEAM_FOCUSED_BUILD
     QTest::newRow("page number attach tabs") << file1 << QString() << true << contentsEpub[0] << 0u << false << false << false << 2u << false << false << QString();
     QTest::newRow("presentation attach tabs") << file1 << QString() << true << contentsEpub[0] << 0u << false << false << false << 2u << true << false << QString();
     QTest::newRow("print attach tabs") << file1 << QString() << true << contentsEpub[0] << 0u << false << true << false << 2u << false << true << QString();
@@ -237,6 +266,7 @@ void MainShellTest::testShell_data()
     QTest::newRow("page number attach unique tabs") << file1 << optionsUnique << true << contentsEpub[0] << 0u << false << false << true << 3u << false << false << QString();
     QTest::newRow("presentation attach unique tabs") << file1 << optionsUnique << true << contentsEpub[0] << 0u << false << false << true << 2u << true << false << QString();
     QTest::newRow("print attach unique tabs") << file1 << optionsUnique << true << contentsEpub[0] << 0u << false << false << true << 2u << false << true << QString();
+#endif
 #endif // HAVE_DBUS
 }
 
@@ -423,7 +453,11 @@ void MainShellTest::testFileRemembersPagePosition()
 {
     QFETCH(int, mode);
 
+#ifdef REDBEAM_FOCUSED_BUILD
+    const QStringList paths = QStringList(QStringLiteral(KDESRCDIR "data/simple-multipage.pdf"));
+#else
     const QStringList paths = QStringList(QStringLiteral(KDESRCDIR "data/contents.epub"));
+#endif
     QString serializedOptions;
     if (mode == 1 || mode == 3) {
         serializedOptions = ShellUtils::serializeOptions(false, false, false, false, false, QString(), QString(), QString());
@@ -718,6 +752,267 @@ void MainShellTest::testMiddleButtonCloseUndo()
     // Undo tab close
     s->undoCloseTab();
     QCOMPARE(s->m_tabWidget->count(), paths.size());
+}
+
+void MainShellTest::testRedbeamProjectFolderSlice()
+{
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+
+    const QString sourcePath = project.filePath(QStringLiteral("A-101.pdf"));
+    QFile source(sourcePath);
+    QVERIFY(source.open(QIODevice::WriteOnly));
+    const QByteArray sourceBytes("%PDF-1.4\nredbeam source evidence\n%%EOF");
+    QCOMPARE(source.write(sourceBytes), sourceBytes.size());
+    source.close();
+    const QByteArray beforeHash = QCryptographicHash::hash(sourceBytes, QCryptographicHash::Sha256);
+
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    QVERIFY(shell->openProjectFolder(project.path()));
+
+    auto *navigation = shell->findChild<RedbeamProjectNavigation *>();
+    QVERIFY(navigation);
+    auto *tree = navigation->findChild<QTreeView *>(QStringLiteral("redbeamProjectTree"));
+    QVERIFY(tree);
+    QTRY_VERIFY_WITH_TIMEOUT(tree->model() && tree->model()->rowCount(tree->rootIndex()) > 0, 5000);
+
+    QVERIFY(QFileInfo::exists(project.filePath(QStringLiteral(".redbeam/project.json"))));
+    QVERIFY(QFileInfo::exists(project.filePath(QStringLiteral(".redbeam/project.db"))));
+
+    QFile unchangedSource(sourcePath);
+    QVERIFY(unchangedSource.open(QIODevice::ReadOnly));
+    QCOMPARE(QCryptographicHash::hash(unchangedSource.readAll(), QCryptographicHash::Sha256), beforeHash);
+
+    auto *duplicateShell = new Shell;
+    QVERIFY(duplicateShell->openProjectFolder(project.path()));
+    QVERIFY(!duplicateShell->findChild<RedbeamProjectNavigation *>());
+    delete duplicateShell;
+    delete shell;
+}
+
+void MainShellTest::testRedbeamSettingsRouteRestoresWorkspace()
+{
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    auto *shell = new Shell;
+    QVERIFY(shell->isValid());
+    QVERIFY(shell->openProjectFolder(project.path()));
+    shell->show();
+    QCoreApplication::processEvents();
+
+    QWidget *workspace = shell->m_centralStackedWidget->currentWidget();
+    QVERIFY(workspace);
+    workspace->setFocusPolicy(Qt::StrongFocus);
+    workspace->setFocus(Qt::OtherFocusReason);
+    auto *sidebar = shell->findChild<QDockWidget *>(QStringLiteral("redbeamLeftDock"));
+    QVERIFY(sidebar);
+    sidebar->show();
+    shell->m_redbeamRightDock->show();
+    QCoreApplication::processEvents();
+    const bool sidebarVisible = sidebar->isVisible();
+    const bool rightDockVisible = shell->m_redbeamRightDock->isVisible();
+
+    QVERIFY(!shell->m_tabs.isEmpty());
+    auto *part = shell->m_tabs.constFirst().part;
+    QVERIFY(part);
+    QAction *paletteSettings = shell->actionCollection()->action(QStringLiteral("redbeam_settings"));
+    QVERIFY(paletteSettings);
+    QVERIFY(paletteSettings->isEnabled());
+    for (const QString &retiredId : {QStringLiteral("presentation"),
+                                    QStringLiteral("add_digital_signature"),
+                                    QStringLiteral("options_configure"),
+                                    QStringLiteral("colorscheme_menu")}) {
+        if (QAction *retired = part->actionCollection()->action(retiredId)) {
+            QVERIFY2(!retired->isVisible(), qPrintable(retiredId));
+            QVERIFY2(!retired->isEnabled(), qPrintable(retiredId));
+        }
+    }
+
+    shell->openSettings(QStringLiteral("input"), QStringLiteral("input.deviceMode"));
+    QVERIFY(shell->m_settingsOpen);
+    QVERIFY(shell->m_redbeamSettingsPage);
+    QCOMPARE(shell->minimumSize(), QSize(960, 640));
+    QCOMPARE(shell->m_centralStackedWidget->currentWidget(), static_cast<QWidget *>(shell->m_redbeamSettingsPage));
+    QVERIFY(!sidebar->isVisible());
+    QVERIFY(!shell->m_redbeamRightDock->isVisible());
+    auto *pages = shell->m_redbeamSettingsPage->findChild<QStackedWidget *>(QStringLiteral("redbeamSettingsPages"));
+    QVERIFY(pages);
+    QCOMPARE(pages->currentWidget()->objectName(), QStringLiteral("redbeamSettingsScroll_input"));
+
+    shell->returnToWorkspace();
+    QCOMPARE(shell->m_centralStackedWidget->currentWidget(), workspace);
+    QCOMPARE(sidebar->isVisible(), sidebarVisible);
+    QCOMPARE(shell->m_redbeamRightDock->isVisible(), rightDockVisible);
+    QTRY_COMPARE(QApplication::focusWidget(), workspace);
+    delete shell;
+}
+
+void MainShellTest::testRedbeamScopeDefinitionIsDirectlyEditable()
+{
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    RedbeamProjectSession session;
+    QString openError;
+    QVERIFY2(session.open(project.path(), {}, &openError), qPrintable(openError));
+
+    const RedbeamCommandResult estimate = session.commands()->execute(
+        {RedbeamCommandType::CreateEstimate,
+         {{QStringLiteral("name"), QStringLiteral("Bid Round 03")}},
+         RedbeamCommandOrigin::Manual,
+         QStringLiteral("test-user"),
+         {}});
+    QVERIFY2(estimate.ok, qPrintable(estimate.errorMessage));
+    const QString estimateId = estimate.data.value(QStringLiteral("entityId")).toString();
+    QVERIFY(session.setActiveEstimateId(estimateId));
+
+    const QJsonObject specifications{
+        {QStringLiteral("panelWidth"), QStringLiteral("2")},
+        {QStringLiteral("panelWidthUnit"), QStringLiteral("ft")},
+        {QStringLiteral("panelLength"), QStringLiteral("4")},
+        {QStringLiteral("panelLengthUnit"), QStringLiteral("ft")},
+        {QStringLiteral("panelGranularity"), QStringLiteral("full")},
+        {QStringLiteral("showOverflowPreview"), QStringLiteral("false")},
+    };
+    const RedbeamCommandResult scope = session.commands()->execute(
+        {RedbeamCommandType::CreateScope,
+         {{QStringLiteral("label"), QStringLiteral("Wood Wall Panels")},
+          {QStringLiteral("scopeType"), QStringLiteral("panels")},
+          {QStringLiteral("color"), QStringLiteral("#F0AB42")},
+          {QStringLiteral("specifications"), specifications}},
+         RedbeamCommandOrigin::Manual,
+         QStringLiteral("test-user"),
+         {}});
+    QVERIFY2(scope.ok, qPrintable(scope.errorMessage));
+    const QString scopeId = scope.data.value(QStringLiteral("entityId")).toString();
+
+    RedbeamRightWorkspace workspace;
+    workspace.setSession(&session);
+    workspace.resize(420, 860);
+    workspace.show();
+
+    auto *estimateList = workspace.findChild<QListWidget *>(QStringLiteral("redbeamEstimateList"));
+    QVERIFY(estimateList);
+    QTRY_COMPARE_WITH_TIMEOUT(estimateList->count(), 1, 3000);
+    QVERIFY(QMetaObject::invokeMethod(estimateList,
+                                      "itemClicked",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QListWidgetItem *, estimateList->item(0))));
+
+    auto *scopeList = workspace.findChild<QListWidget *>(QStringLiteral("redbeamEstimateScopeList"));
+    QVERIFY(scopeList);
+    QTRY_COMPARE_WITH_TIMEOUT(scopeList->count(), 1, 3000);
+    QVERIFY(QMetaObject::invokeMethod(scopeList,
+                                      "itemClicked",
+                                      Qt::DirectConnection,
+                                      Q_ARG(QListWidgetItem *, scopeList->item(0))));
+
+    auto *name = workspace.findChild<QLineEdit *>(QStringLiteral("redbeamScopeNameInput"));
+    auto *type = workspace.findChild<QComboBox *>(QStringLiteral("redbeamScopeTypeDropdown"));
+    auto *colour = workspace.findChild<QComboBox *>(QStringLiteral("redbeamScopeColorDropdown"));
+    auto *width = workspace.findChild<QDoubleSpinBox *>(QStringLiteral("redbeamScopePanelWidthInput"));
+    auto *widthUnit = workspace.findChild<QComboBox *>(QStringLiteral("redbeamScopePanelWidthUnitDropdown"));
+    auto *fullPanelsOnly = workspace.findChild<QAbstractButton *>(QStringLiteral("redbeamScopeFullPanelsOnlySwitch"));
+    QVERIFY(name);
+    QVERIFY(type);
+    QVERIFY(colour);
+    QVERIFY(width);
+    QVERIFY(widthUnit);
+    QVERIFY(fullPanelsOnly);
+    QVERIFY(!workspace.findChild<QToolButton *>(QStringLiteral("redbeamEditScopeButton")));
+    QCOMPARE(type->currentData().toString(), QStringLiteral("panels"));
+    QCOMPARE(width->value(), 2.0);
+    QCOMPARE(widthUnit->currentData().toString(), QStringLiteral("ft"));
+    QVERIFY(fullPanelsOnly->isChecked());
+
+    name->setText(QStringLiteral("Feature Wall Panels"));
+    QVERIFY(QMetaObject::invokeMethod(name, "editingFinished", Qt::DirectConnection));
+    width->setValue(610.0);
+    QVERIFY(QMetaObject::invokeMethod(width, "editingFinished", Qt::DirectConnection));
+    widthUnit->setCurrentIndex(widthUnit->findData(QStringLiteral("mm")));
+    fullPanelsOnly->click();
+
+    const RedbeamQueryResult updated = session.queries()->execute(
+        {RedbeamQueryType::ScopeWorkspace, {{QStringLiteral("scopeId"), scopeId}}});
+    QVERIFY2(updated.ok, qPrintable(updated.errorMessage));
+    const QJsonObject updatedScope = updated.data.value(QStringLiteral("scope")).toObject();
+    QCOMPARE(updatedScope.value(QStringLiteral("label")).toString(), QStringLiteral("Feature Wall Panels"));
+    const QJsonObject updatedSpecifications = updatedScope.value(QStringLiteral("specifications")).toObject();
+    QCOMPARE(updatedSpecifications.value(QStringLiteral("panelWidth")).toString(), QStringLiteral("610"));
+    QCOMPARE(updatedSpecifications.value(QStringLiteral("panelWidthUnit")).toString(), QStringLiteral("mm"));
+    QCOMPARE(updatedSpecifications.value(QStringLiteral("panelGranularity")).toString(), QStringLiteral("half"));
+
+}
+
+void MainShellTest::testRedbeamEstimateAndScopeCreationIsInline()
+{
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    RedbeamProjectSession session;
+    QString openError;
+    QVERIFY2(session.open(project.path(), {}, &openError), qPrintable(openError));
+
+    RedbeamRightWorkspace workspace;
+    workspace.setSession(&session);
+    workspace.resize(420, 860);
+    workspace.show();
+    QCoreApplication::processEvents();
+
+    auto *newEstimate = workspace.findChild<QToolButton *>(QStringLiteral("redbeamNewEstimateButton"));
+    auto *estimateEditor = workspace.findChild<QFrame *>(QStringLiteral("redbeamEstimateCreateEditor"));
+    auto *estimateName = workspace.findChild<QLineEdit *>(QStringLiteral("redbeamEstimateCreateName"));
+    auto *estimateAccept = workspace.findChild<QToolButton *>(QStringLiteral("redbeamEstimateCreateAccept"));
+    QVERIFY(newEstimate);
+    QVERIFY(estimateEditor);
+    QVERIFY(estimateName);
+    QVERIFY(estimateAccept);
+    QVERIFY(!workspace.findChild<QDialog *>(QStringLiteral("redbeamNewEstimateDialog")));
+
+    newEstimate->click();
+    QTRY_VERIFY(estimateEditor->isVisible());
+    QTRY_COMPARE(QApplication::focusWidget(), estimateName);
+    estimateName->setText(QStringLiteral("Bid Round 04"));
+    estimateAccept->click();
+    QTRY_VERIFY(!estimateEditor->isVisible());
+
+    const RedbeamQueryResult estimates = session.queries()->execute({RedbeamQueryType::Estimates, {}});
+    QVERIFY2(estimates.ok, qPrintable(estimates.errorMessage));
+    const QJsonArray estimateRows = estimates.data.value(QStringLiteral("estimates")).toArray();
+    QCOMPARE(estimateRows.size(), 1);
+    QCOMPARE(estimateRows.first().toObject().value(QStringLiteral("name")).toString(), QStringLiteral("Bid Round 04"));
+
+    auto *newScope = workspace.findChild<QToolButton *>(QStringLiteral("redbeamNewScopeButton"));
+    auto *scopeEditor = workspace.findChild<QFrame *>(QStringLiteral("redbeamScopeCreateEditor"));
+    auto *scopeName = workspace.findChild<QLineEdit *>(QStringLiteral("redbeamScopeCreateName"));
+    auto *scopeType = workspace.findChild<QComboBox *>(QStringLiteral("redbeamScopeCreateType"));
+    auto *scopeColor = workspace.findChild<QComboBox *>(QStringLiteral("redbeamScopeCreateColor"));
+    auto *scopeAccept = workspace.findChild<QToolButton *>(QStringLiteral("redbeamScopeCreateAccept"));
+    QVERIFY(newScope);
+    QVERIFY(scopeEditor);
+    QVERIFY(scopeName);
+    QVERIFY(scopeType);
+    QVERIFY(scopeColor);
+    QVERIFY(scopeAccept);
+    QVERIFY(!workspace.findChild<QDialog *>(QStringLiteral("redbeamNewScopeDialog")));
+
+    newScope->click();
+    QTRY_VERIFY(scopeEditor->isVisible());
+    QTRY_COMPARE(QApplication::focusWidget(), scopeName);
+    scopeName->setText(QStringLiteral("Acoustic Wood Panels"));
+    scopeType->setCurrentIndex(scopeType->findData(QStringLiteral("panels")));
+    scopeColor->setCurrentIndex(scopeColor->findData(QStringLiteral("#F4B740")));
+    scopeAccept->click();
+    QTRY_VERIFY(!scopeEditor->isVisible());
+
+    const RedbeamQueryResult estimate = session.queries()->execute(
+        {RedbeamQueryType::Estimate, {{QStringLiteral("estimateId"), session.activeEstimateId()}}});
+    QVERIFY2(estimate.ok, qPrintable(estimate.errorMessage));
+    const QJsonArray scopes = estimate.data.value(QStringLiteral("scopes")).toArray();
+    QCOMPARE(scopes.size(), 1);
+    const QJsonObject createdScope = scopes.first().toObject();
+    QCOMPARE(createdScope.value(QStringLiteral("label")).toString(), QStringLiteral("Acoustic Wood Panels"));
+    QCOMPARE(createdScope.value(QStringLiteral("scopeType")).toString(), QStringLiteral("panels"));
+    QCOMPARE(createdScope.value(QStringLiteral("color")).toString().toUpper(), QStringLiteral("#F4B740"));
 }
 
 QTEST_MAIN(MainShellTest)

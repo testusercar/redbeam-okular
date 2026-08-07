@@ -33,6 +33,7 @@ class SearchWidget : public QWidget
 public:
     SearchWidget(QWidget *parent, Okular::Document *document);
     void clearText();
+    QString searchText() const;
 
 private:
     QMenu *m_menu;

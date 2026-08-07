@@ -13,6 +13,7 @@
 #include <QPainter>
 #include <QPdfWriter>
 #include <QTextStream>
+#include <QUuid>
 
 #include <KLocalizedString>
 
@@ -341,6 +342,44 @@ bool writePdf(const Package &package, const QString &pdfPath, QString *errorMess
     return true;
 }
 
+bool publishStagedPair(const QString &stagedPdf,
+                       const QString &pdfPath,
+                       const QString &stagedTsv,
+                       const QString &tsvPath,
+                       const QString &token,
+                       QString *errorMessage)
+{
+    const QString pdfBackup = pdfPath + QStringLiteral(".redbeam-backup-") + token;
+    const QString tsvBackup = tsvPath + QStringLiteral(".redbeam-backup-") + token;
+    const bool hadPdf = QFileInfo::exists(pdfPath);
+    const bool hadTsv = QFileInfo::exists(tsvPath);
+    const auto fail = [errorMessage](const QString &message) {
+        if (errorMessage) *errorMessage = message;
+        return false;
+    };
+    if (hadPdf && !QFile::rename(pdfPath, pdfBackup)) {
+        return fail(i18n("Could not stage the existing PDF for atomic replacement."));
+    }
+    if (hadTsv && !QFile::rename(tsvPath, tsvBackup)) {
+        if (hadPdf) QFile::rename(pdfBackup, pdfPath);
+        return fail(i18n("Could not stage the existing TSV for atomic replacement."));
+    }
+    if (!QFile::rename(stagedPdf, pdfPath)) {
+        if (hadPdf) QFile::rename(pdfBackup, pdfPath);
+        if (hadTsv) QFile::rename(tsvBackup, tsvPath);
+        return fail(i18n("Could not atomically place the exported PDF."));
+    }
+    if (!QFile::rename(stagedTsv, tsvPath)) {
+        QFile::remove(pdfPath);
+        if (hadPdf) QFile::rename(pdfBackup, pdfPath);
+        if (hadTsv) QFile::rename(tsvBackup, tsvPath);
+        return fail(i18n("Could not atomically place the TSV sidecar; the previous output was restored."));
+    }
+    if (hadPdf) QFile::remove(pdfBackup);
+    if (hadTsv) QFile::remove(tsvBackup);
+    return true;
+}
+
 } // namespace
 
 WriteResult writePackage(const Package &package, const QString &pdfPath)
@@ -349,12 +388,30 @@ WriteResult writePackage(const Package &package, const QString &pdfPath)
     result.pdfPath = pdfPath;
     result.tsvPath = sidecarPathForPdf(pdfPath);
 
+    const QFileInfo destination(pdfPath);
+    if (!destination.dir().exists()) {
+        result.errorMessage = i18n("The selected export folder does not exist.");
+        return result;
+    }
+    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString stagedPdf = destination.dir().filePath(QStringLiteral(".%1.redbeam-stage-%2.pdf").arg(destination.completeBaseName(), token));
+    const QString stagedTsv = destination.dir().filePath(QStringLiteral(".%1.redbeam-stage-%2.tsv").arg(destination.completeBaseName(), token));
+
     QString error;
-    if (!writePdf(package, pdfPath, &error)) {
+    if (!writePdf(package, stagedPdf, &error)) {
+        QFile::remove(stagedPdf);
         result.errorMessage = error;
         return result;
     }
-    if (!writeTsv(package, result.tsvPath, &error)) {
+    if (!writeTsv(package, stagedTsv, &error)) {
+        QFile::remove(stagedPdf);
+        QFile::remove(stagedTsv);
+        result.errorMessage = error;
+        return result;
+    }
+    if (!publishStagedPair(stagedPdf, result.pdfPath, stagedTsv, result.tsvPath, token, &error)) {
+        QFile::remove(stagedPdf);
+        QFile::remove(stagedTsv);
         result.errorMessage = error;
         return result;
     }

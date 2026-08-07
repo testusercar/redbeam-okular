@@ -8,7 +8,10 @@
 #include "pageview.h"
 #include "redbeamscalecontext.h"
 #include "redbeamscopepanel.h"
+#include "redbeamtakeoffrenderprofile.h"
 #include "settings.h"
+#include "../redbeam/redbeamprojectsession.h"
+#include "../redbeam/redbeamtakeoffinference.h"
 
 #include "core/annotations.h"
 #include "core/area.h"
@@ -17,29 +20,64 @@
 #include "core/page.h"
 
 #include <QBuffer>
+#include <QAbstractButton>
+#include <QAbstractItemView>
+#include <QAbstractScrollArea>
+#include <QAbstractItemModel>
+#include <QAction>
+#include <QApplication>
+#include <QComboBox>
+#include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDialog>
 #include <QDir>
+#include <QDockWidget>
+#include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemModel>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QImage>
+#include <QKeyEvent>
+#include <QKeySequence>
+#include <QLabel>
+#include <QLayout>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QMenu>
+#include <QPainter>
 #include <QPair>
 #include <QPixmap>
+#include <QMouseEvent>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QSet>
+#include <QSortFilterProxyModel>
 #include <QStandardPaths>
+#include <QStackedWidget>
+#include <QStyle>
+#include <QSpinBox>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QTimer>
+#include <QTreeView>
 #include <QUuid>
 #include <QWidget>
 
+#include <KActionCollection>
+
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -47,6 +85,76 @@ namespace
 {
 
 static constexpr double defaultOpacity = 0.20;
+
+static QString sha256File(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    while (!file.atEnd()) hash.addData(file.read(4 * 1024 * 1024));
+    return QString::fromLatin1(hash.result().toHex()).toUpper();
+}
+
+static QJsonObject takeoffArtifactJson(const RedbeamTakeoffRenderArtifact &artifact)
+{
+    return {{QStringLiteral("pageNumber"), artifact.pageNumber},
+            {QStringLiteral("cacheKey"), artifact.cacheKey},
+            {QStringLiteral("semanticImagePath"), artifact.semanticImagePath},
+            {QStringLiteral("metadataPath"), artifact.metadataPath},
+            {QStringLiteral("boundaryTilePaths"), QJsonArray::fromStringList(artifact.boundaryTilePaths)},
+            {QStringLiteral("semanticWidth"), artifact.semanticWidth},
+            {QStringLiteral("semanticHeight"), artifact.semanticHeight},
+            {QStringLiteral("boundaryWidth"), artifact.boundaryWidth},
+            {QStringLiteral("boundaryHeight"), artifact.boundaryHeight},
+            {QStringLiteral("coordinateTransform"), artifact.coordinateTransform}};
+}
+
+static QString takeoffJobCheckpointPath(const QString &cacheRoot, const QString &jobId)
+{
+    static const QRegularExpression safeId(QStringLiteral("^[A-Za-z0-9-]{1,80}$"));
+    if (!safeId.match(jobId).hasMatch()) return {};
+    return QDir(cacheRoot).filePath(QStringLiteral("jobs/%1.json").arg(jobId));
+}
+
+static bool persistTakeoffJobContext(const QString &jobId, const QJsonObject &context, QString *error = nullptr)
+{
+    const QString cacheRoot = context.value(QStringLiteral("cacheRoot")).toString();
+    if (cacheRoot.isEmpty() || RedbeamTakeoffRenderService::isProtectedSharePointPath(cacheRoot)) {
+        if (error) *error = QStringLiteral("Takeoff checkpoints require a local non-SharePoint cache root.");
+        return false;
+    }
+    const QString path = takeoffJobCheckpointPath(cacheRoot, jobId);
+    if (path.isEmpty() || !QDir().mkpath(QFileInfo(path).absolutePath())) {
+        if (error) *error = QStringLiteral("Could not create the local takeoff job checkpoint directory.");
+        return false;
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)
+        || file.write(QJsonDocument(context).toJson(QJsonDocument::Indented)) < 0 || !file.commit()) {
+        if (error) *error = QStringLiteral("Could not publish the local takeoff job checkpoint.");
+        return false;
+    }
+    return true;
+}
+
+static QJsonObject loadTakeoffJobContext(const QString &cacheRoot, const QString &jobId, QString *error = nullptr)
+{
+    if (cacheRoot.isEmpty() || RedbeamTakeoffRenderService::isProtectedSharePointPath(cacheRoot)) {
+        if (error) *error = QStringLiteral("Takeoff checkpoints require a local non-SharePoint cache root.");
+        return {};
+    }
+    QFile file(takeoffJobCheckpointPath(cacheRoot, jobId));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (error) *error = QStringLiteral("The local takeoff job checkpoint was not found.");
+        return {};
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    if (!document.isObject()) {
+        if (error) *error = QStringLiteral("The local takeoff job checkpoint is corrupt.");
+        return {};
+    }
+    return document.object();
+}
 
 static void redbeamBridgeLog(const QString &message)
 {
@@ -672,6 +780,77 @@ RedbeamAutomationBridge::RedbeamAutomationBridge(Okular::Part *part)
     , m_token(QUuid::createUuid().toString(QUuid::WithoutBraces))
     , m_discoveryPath(QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/redbeam-okular-bridge.json"))
 {
+    m_takeoffInferenceClient = new RedbeamTakeoffInferenceClient(this);
+    connect(m_takeoffInferenceClient, &RedbeamTakeoffInferenceClient::proposalsReady, this, [this](const QString &requestId, QList<RedbeamTakeoffProposal> proposals) {
+        const QString jobId = m_takeoffRequestJobs.take(requestId);
+        QJsonObject jobContext = m_takeoffJobContexts.take(jobId);
+        if (jobId.isEmpty() || !m_part || !m_part->m_redbeamProjectSession) return;
+        for (RedbeamTakeoffProposal &proposal : proposals) {
+            if (proposal.pageId.isEmpty() && proposal.pageNumber > 0) {
+                proposal.pageId = m_part->m_redbeamProjectSession->pageId(proposal.documentId, proposal.pageNumber - 1);
+            }
+        }
+        if (jobContext.value(QStringLiteral("shadowMode")).toBool(false)) {
+            QJsonArray shadowProposals;
+            for (const RedbeamTakeoffProposal &proposal : std::as_const(proposals)) shadowProposals.append(proposal.toJson());
+            jobContext.insert(QStringLiteral("stage"), QStringLiteral("completed"));
+            jobContext.insert(QStringLiteral("proposals"), shadowProposals);
+            persistTakeoffJobContext(jobId, jobContext);
+            m_part->m_redbeamProjectSession->jobs()->update(
+                jobId,
+                QStringLiteral("completed"),
+                1.0,
+                {{QStringLiteral("shadowMode"), true},
+                 {QStringLiteral("proposals"), shadowProposals},
+                 {QStringLiteral("proposalCount"), proposals.size()},
+                 {QStringLiteral("visibleMarkupsCreated"), 0},
+                 {QStringLiteral("automaticAcceptanceAllowed"), false}});
+            return;
+        }
+        const RedbeamCommand command = RedbeamTakeoffProposalCommands::proposedChangeSet(
+            proposals, QStringLiteral("AI ceiling takeoff proposal"), jobId);
+        if (command.payload.value(QStringLiteral("commands")).toArray().isEmpty()) {
+            jobContext.insert(QStringLiteral("stage"), QStringLiteral("failed"));
+            jobContext.insert(QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_INVALID_GEOMETRY"));
+            persistTakeoffJobContext(jobId, jobContext);
+            m_part->m_redbeamProjectSession->jobs()->update(
+                jobId,
+                QStringLiteral("failed"),
+                1.0,
+                {{QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_INVALID_GEOMETRY")},
+                 {QStringLiteral("errorMessage"), QStringLiteral("The worker returned no valid page-bound polygon geometry.")}});
+            return;
+        }
+        const RedbeamCommandResult result = m_part->m_redbeamProjectSession->commands()->execute(command);
+        jobContext.insert(QStringLiteral("stage"), result.ok ? QStringLiteral("completed") : QStringLiteral("failed"));
+        jobContext.insert(QStringLiteral("changeSetId"), result.changeSetId);
+        persistTakeoffJobContext(jobId, jobContext);
+        m_part->m_redbeamProjectSession->jobs()->update(
+            jobId,
+            result.ok ? QStringLiteral("completed") : QStringLiteral("failed"),
+            1.0,
+            {{QStringLiteral("changeSetId"), result.changeSetId},
+             {QStringLiteral("activityId"), result.activityId},
+             {QStringLiteral("proposalCount"), proposals.size()},
+             {QStringLiteral("requiresReview"), true},
+             {QStringLiteral("automaticAcceptanceAllowed"), false},
+             {QStringLiteral("errorCode"), result.errorCode},
+             {QStringLiteral("errorMessage"), result.errorMessage}});
+    });
+    connect(m_takeoffInferenceClient, &RedbeamTakeoffInferenceClient::inferenceFailed, this, [this](const QString &requestId, const QString &code, const QString &message) {
+        const QString jobId = m_takeoffRequestJobs.take(requestId);
+        QJsonObject jobContext = m_takeoffJobContexts.take(jobId);
+        if (!jobContext.isEmpty()) {
+            jobContext.insert(QStringLiteral("stage"), QStringLiteral("failed"));
+            jobContext.insert(QStringLiteral("errorCode"), code);
+            jobContext.insert(QStringLiteral("errorMessage"), message);
+            persistTakeoffJobContext(jobId, jobContext);
+        }
+        if (!jobId.isEmpty() && m_part && m_part->m_redbeamProjectSession) {
+            m_part->m_redbeamProjectSession->jobs()->update(
+                jobId, QStringLiteral("failed"), 1.0, {{QStringLiteral("errorCode"), code}, {QStringLiteral("errorMessage"), message}});
+        }
+    });
     QLocalServer::removeServer(m_serverName);
     connect(m_server, &QLocalServer::newConnection, this, &RedbeamAutomationBridge::handleNewConnection);
     if (m_server->listen(m_serverName)) {
@@ -763,12 +942,51 @@ QJsonObject RedbeamAutomationBridge::dispatch(const QString &method, const QJson
     if (method == QLatin1String("hello")) {
         QJsonObject result;
         result[QStringLiteral("protocolVersion")] = 1;
+        result[QStringLiteral("supportedProtocolVersions")] = QJsonArray{1, 2};
         result[QStringLiteral("serverName")] = m_serverName;
         result[QStringLiteral("pid")] = static_cast<double>(QCoreApplication::applicationPid());
+        result[QStringLiteral("capabilities")] = capabilities();
         return result;
+    }
+    if (method == QLatin1String("get_capabilities")) {
+        return capabilities();
+    }
+    const QJsonObject targetBlocker = projectTargetBlocker(params);
+    if (!targetBlocker.isEmpty()) {
+        return targetBlocker;
+    }
+    if (method == QLatin1String("execute_command")) {
+        return executeProjectCommand(params);
+    }
+    if (method == QLatin1String("execute_query")) {
+        return executeProjectQuery(params);
+    }
+    if (method == QLatin1String("start_takeoff_inference")) {
+        return startTakeoffInference(params);
+    }
+    if (method == QLatin1String("resume_takeoff_inference")) {
+        return resumeTakeoffInference(params);
+    }
+    if (method == QLatin1String("cancel_takeoff_inference")) {
+        return cancelTakeoffInference(params);
     }
     if (method == QLatin1String("get_state")) {
         return state();
+    }
+    if (method == QLatin1String("get_ui_state")) {
+        return uiState();
+    }
+    if (method == QLatin1String("list_ui_actions")) {
+        return listUiActions();
+    }
+    if (method == QLatin1String("invoke_ui_action")) {
+        return invokeUiAction(params);
+    }
+    if (method == QLatin1String("send_ui_shortcut")) {
+        return sendUiShortcut(params);
+    }
+    if (method == QLatin1String("prepare_visual_test")) {
+        return prepareVisualTest(params);
     }
 
     const bool requiresHydratedRedbeamState = method == QLatin1String("get_scale") || method == QLatin1String("set_scale") || method == QLatin1String("list_scopes")
@@ -785,6 +1003,9 @@ QJsonObject RedbeamAutomationBridge::dispatch(const QString &method, const QJson
 
     if (method == QLatin1String("screenshot_viewport")) {
         return screenshotViewport();
+    }
+    if (method == QLatin1String("screenshot_window")) {
+        return screenshotWindow(params);
     }
     if (method == QLatin1String("search_text")) {
         return searchText(params);
@@ -860,6 +1081,7 @@ void RedbeamAutomationBridge::writeDiscoveryFile()
     discovery[QStringLiteral("token")] = m_token;
     discovery[QStringLiteral("pid")] = static_cast<double>(QCoreApplication::applicationPid());
     discovery[QStringLiteral("protocolVersion")] = 1;
+    discovery[QStringLiteral("supportedProtocolVersions")] = QJsonArray{1, 2};
     discovery[QStringLiteral("updatedAt")] = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
     if (m_part) {
         discovery[QStringLiteral("document")] = m_part->realUrl().toDisplayString(QUrl::PreferLocalFile);
@@ -987,6 +1209,423 @@ QJsonObject RedbeamAutomationBridge::scaleForPage(int pageIndex) const
     return object;
 }
 
+QJsonObject RedbeamAutomationBridge::projectTargetBlocker(const QJsonObject &params) const
+{
+    if (!m_part) {
+        return redbeamBridgeFailure(QStringLiteral("RB_WINDOW_NOT_READY"), QStringLiteral("The REDBEAM viewer is not ready."));
+    }
+
+    const QString requestedWindowId = params.value(QStringLiteral("windowId")).toString();
+    if (!requestedWindowId.isEmpty() && requestedWindowId != m_part->redbeamWindowId()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_WINDOW_TARGET_MISMATCH"),
+                                    QStringLiteral("The request targets a different REDBEAM window. Refresh capabilities before retrying."));
+    }
+
+    const QString requestedDocumentId = params.value(QStringLiteral("documentId")).toString();
+    if (!requestedDocumentId.isEmpty() && requestedDocumentId != m_part->redbeamDocumentId()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_DOCUMENT_TARGET_MISMATCH"),
+                                    QStringLiteral("The request targets a different focused document. Refresh capabilities before retrying."));
+    }
+
+    const QString requestedProjectId = params.value(QStringLiteral("projectId")).toString();
+    if (!requestedProjectId.isEmpty()) {
+        if (!m_part->m_redbeamProjectSession) {
+            return redbeamBridgeFailure(QStringLiteral("RB_PROJECT_NOT_OPEN"), QStringLiteral("No REDBEAM project session is attached to this viewer."));
+        }
+        if (requestedProjectId != m_part->m_redbeamProjectSession->projectId()) {
+            return redbeamBridgeFailure(QStringLiteral("RB_PROJECT_TARGET_MISMATCH"),
+                                        QStringLiteral("The request targets a different REDBEAM project. Refresh capabilities before retrying."));
+        }
+    }
+    return {};
+}
+
+QJsonObject RedbeamAutomationBridge::capabilities() const
+{
+    QJsonObject object;
+    object[QStringLiteral("protocolVersion")] = 2;
+    object[QStringLiteral("legacyV1Supported")] = true;
+    object[QStringLiteral("legacyV1Status")] = QStringLiteral("compatibility_release");
+    object[QStringLiteral("mutationMode")] = QStringLiteral("propose_then_review");
+    object[QStringLiteral("targeting")] = QJsonObject{
+        {QStringLiteral("projectData"), QJsonArray{QStringLiteral("projectId")}},
+        {QStringLiteral("focusedDocument"), QJsonArray{QStringLiteral("projectId"), QStringLiteral("documentId")}},
+        {QStringLiteral("viewport"), QJsonArray{QStringLiteral("projectId"), QStringLiteral("documentId"), QStringLiteral("windowId")}},
+        {QStringLiteral("mismatchBehavior"), QStringLiteral("reject")}};
+    object[QStringLiteral("commands")] = QJsonArray{
+        QStringLiteral("create_estimate"), QStringLiteral("copy_estimate"), QStringLiteral("create_scope"),
+        QStringLiteral("update_scope_specifications"), QStringLiteral("archive_scope"),
+        QStringLiteral("set_page_calibration"), QStringLiteral("create_markup"), QStringLiteral("update_markup"),
+        QStringLiteral("assign_markup"), QStringLiteral("delete_markup"), QStringLiteral("restore_markup"),
+        QStringLiteral("run_scope_calculation"), QStringLiteral("freeze_layout"), QStringLiteral("create_task"),
+        QStringLiteral("submit_task_message"), QStringLiteral("propose_change_set"), QStringLiteral("generate_artifact")};
+    object[QStringLiteral("manualOnlyCommands")] = QJsonArray{
+        QStringLiteral("accept_change_set"), QStringLiteral("reject_change_set"), QStringLiteral("revise_change_set"), QStringLiteral("export_artifact")};
+    object[QStringLiteral("queries")] = QJsonArray{
+        QStringLiteral("project_summary"), QStringLiteral("estimates"), QStringLiteral("estimate"),
+        QStringLiteral("documents"), QStringLiteral("document_navigation"),
+        QStringLiteral("search_project"), QStringLiteral("scopes"), QStringLiteral("scope_workspace"),
+        QStringLiteral("page_markup_projection"), QStringLiteral("calculation_result"), QStringLiteral("tasks"),
+        QStringLiteral("task"), QStringLiteral("reviews"), QStringLiteral("artifacts"), QStringLiteral("legacy_imports"), QStringLiteral("activity"),
+        QStringLiteral("job_status")};
+    object[QStringLiteral("takeoffInference")] = QJsonObject{
+        {QStringLiteral("methods"), QJsonArray{QStringLiteral("start_takeoff_inference"), QStringLiteral("resume_takeoff_inference"), QStringLiteral("cancel_takeoff_inference")}},
+        {QStringLiteral("renderProfile"), RedbeamTakeoffRenderProfile().toJson()},
+        {QStringLiteral("localOnly"), true},
+        {QStringLiteral("alwaysPropose"), true},
+        {QStringLiteral("automaticAcceptanceAllowed"), false}};
+    object[QStringLiteral("uiAutomation")] = QJsonObject{
+        {QStringLiteral("methods"), QJsonArray{QStringLiteral("get_ui_state"),
+                                                QStringLiteral("list_ui_actions"),
+                                                QStringLiteral("invoke_ui_action"),
+                                                QStringLiteral("send_ui_shortcut"),
+                                                QStringLiteral("prepare_visual_test"),
+                                                QStringLiteral("screenshot_window")}},
+        {QStringLiteral("windowCapture"), QStringLiteral("widget_render_no_focus")},
+        {QStringLiteral("shortcutDispatch"), QStringLiteral("in_process_no_os_injection")},
+        {QStringLiteral("maxCaptureScale"), 2}};
+    object[QStringLiteral("windowId")] = m_part ? m_part->redbeamWindowId() : QString();
+    object[QStringLiteral("windowRole")] = m_part && m_part->redbeamWindowRole() == RedbeamWindowRole::Context ? QStringLiteral("context") : QStringLiteral("project");
+    object[QStringLiteral("documentId")] = m_part ? m_part->redbeamDocumentId() : QString();
+    if (m_part && m_part->m_redbeamProjectSession) {
+        object[QStringLiteral("projectId")] = m_part->m_redbeamProjectSession->projectId();
+    }
+    return object;
+}
+
+QJsonObject RedbeamAutomationBridge::executeProjectCommand(const QJsonObject &params)
+{
+    if (!m_part || !m_part->m_redbeamProjectSession) {
+        return redbeamBridgeFailure(QStringLiteral("RB_PROJECT_NOT_OPEN"), QStringLiteral("No REDBEAM project session is attached to this viewer."));
+    }
+    const QString name = params.value(QStringLiteral("command")).toString().trimmed().toLower();
+    const QSet<QString> manualOnly{QStringLiteral("accept_change_set"),
+                                   QStringLiteral("reject_change_set"),
+                                   QStringLiteral("revise_change_set"),
+                                   QStringLiteral("export_artifact")};
+    if (manualOnly.contains(name)) {
+        return redbeamBridgeFailure(QStringLiteral("RB_REVIEW_USER_ACTION_REQUIRED"),
+                                    QStringLiteral("Accept, reject, revise, and Save As decisions must be performed by the user in REDBEAM."));
+    }
+    if (name == QLatin1String("propose_change_set")) {
+        const QJsonArray proposedCommands = params.value(QStringLiteral("payload")).toObject().value(QStringLiteral("commands")).toArray();
+        for (const QJsonValue &value : proposedCommands) {
+            const QString itemName = value.toObject().value(QStringLiteral("type")).toString().trimmed().toLower();
+            if (manualOnly.contains(itemName)) {
+                return redbeamBridgeFailure(QStringLiteral("RB_REVIEW_USER_ACTION_REQUIRED"),
+                                            QStringLiteral("A proposed change set cannot contain review decisions or artifact export records."));
+            }
+        }
+    }
+    static const QHash<QString, RedbeamCommandType> commands{
+        {QStringLiteral("create_estimate"), RedbeamCommandType::CreateEstimate},
+        {QStringLiteral("copy_estimate"), RedbeamCommandType::CopyEstimate},
+        {QStringLiteral("create_scope"), RedbeamCommandType::CreateScope},
+        {QStringLiteral("update_scope_specifications"), RedbeamCommandType::UpdateScopeSpecifications},
+        {QStringLiteral("archive_scope"), RedbeamCommandType::ArchiveScope},
+        {QStringLiteral("set_page_calibration"), RedbeamCommandType::SetPageCalibration},
+        {QStringLiteral("create_markup"), RedbeamCommandType::CreateMarkup},
+        {QStringLiteral("update_markup"), RedbeamCommandType::UpdateMarkup},
+        {QStringLiteral("assign_markup"), RedbeamCommandType::AssignMarkup},
+        {QStringLiteral("delete_markup"), RedbeamCommandType::DeleteMarkup},
+        {QStringLiteral("restore_markup"), RedbeamCommandType::RestoreMarkup},
+        {QStringLiteral("run_scope_calculation"), RedbeamCommandType::RunScopeCalculation},
+        {QStringLiteral("freeze_layout"), RedbeamCommandType::FreezeLayout},
+        {QStringLiteral("create_task"), RedbeamCommandType::CreateTask},
+        {QStringLiteral("submit_task_message"), RedbeamCommandType::SubmitTaskMessage},
+        {QStringLiteral("propose_change_set"), RedbeamCommandType::ProposeChangeSet},
+        {QStringLiteral("accept_change_set"), RedbeamCommandType::AcceptChangeSet},
+        {QStringLiteral("reject_change_set"), RedbeamCommandType::RejectChangeSet},
+        {QStringLiteral("revise_change_set"), RedbeamCommandType::ReviseChangeSet},
+        {QStringLiteral("generate_artifact"), RedbeamCommandType::GenerateArtifact},
+        {QStringLiteral("export_artifact"), RedbeamCommandType::ExportArtifact},
+    };
+    if (!commands.contains(name)) {
+        return redbeamBridgeFailure(QStringLiteral("RB_COMMAND_UNSUPPORTED"), QStringLiteral("The requested REDBEAM command is not supported."));
+    }
+    RedbeamCommand command;
+    command.type = commands.value(name);
+    command.payload = params.value(QStringLiteral("payload")).toObject();
+    command.origin = RedbeamCommandOrigin::Mcp;
+    command.actorId = params.value(QStringLiteral("actorId")).toString(QStringLiteral("mcp"));
+    command.idempotencyKey = params.value(QStringLiteral("idempotencyKey")).toString();
+    const RedbeamCommandResult result = m_part->m_redbeamProjectSession->commands()->execute(command);
+    return {{QStringLiteral("ok"), result.ok},
+            {QStringLiteral("errorCode"), result.errorCode},
+            {QStringLiteral("errorMessage"), result.errorMessage},
+            {QStringLiteral("activityId"), result.activityId},
+            {QStringLiteral("changeSetId"), result.changeSetId},
+            {QStringLiteral("data"), result.data}};
+}
+
+QJsonObject RedbeamAutomationBridge::executeProjectQuery(const QJsonObject &params) const
+{
+    if (!m_part || !m_part->m_redbeamProjectSession) {
+        return redbeamBridgeFailure(QStringLiteral("RB_PROJECT_NOT_OPEN"), QStringLiteral("No REDBEAM project session is attached to this viewer."));
+    }
+    const QString name = params.value(QStringLiteral("query")).toString().trimmed().toLower();
+    static const QHash<QString, RedbeamQueryType> queries{
+        {QStringLiteral("project_summary"), RedbeamQueryType::ProjectSummary},
+        {QStringLiteral("estimates"), RedbeamQueryType::Estimates},
+        {QStringLiteral("estimate"), RedbeamQueryType::Estimate},
+        {QStringLiteral("documents"), RedbeamQueryType::Documents},
+        {QStringLiteral("document_navigation"), RedbeamQueryType::DocumentNavigation},
+        {QStringLiteral("search_project"), RedbeamQueryType::SearchProject},
+        {QStringLiteral("scopes"), RedbeamQueryType::Scopes},
+        {QStringLiteral("scope_workspace"), RedbeamQueryType::ScopeWorkspace},
+        {QStringLiteral("page_markup_projection"), RedbeamQueryType::PageMarkupProjection},
+        {QStringLiteral("calculation_result"), RedbeamQueryType::CalculationResult},
+        {QStringLiteral("tasks"), RedbeamQueryType::Tasks},
+        {QStringLiteral("task"), RedbeamQueryType::Task},
+        {QStringLiteral("reviews"), RedbeamQueryType::Reviews},
+        {QStringLiteral("artifacts"), RedbeamQueryType::Artifacts},
+        {QStringLiteral("legacy_imports"), RedbeamQueryType::LegacyImports},
+        {QStringLiteral("activity"), RedbeamQueryType::Activity},
+        {QStringLiteral("job_status"), RedbeamQueryType::JobStatus},
+    };
+    if (!queries.contains(name)) {
+        return redbeamBridgeFailure(QStringLiteral("RB_QUERY_UNSUPPORTED"), QStringLiteral("The requested REDBEAM query is not supported."));
+    }
+    const RedbeamQueryResult result = m_part->m_redbeamProjectSession->queries()->execute(
+        {queries.value(name), params.value(QStringLiteral("parameters")).toObject()});
+    return {{QStringLiteral("ok"), result.ok},
+            {QStringLiteral("errorCode"), result.errorCode},
+            {QStringLiteral("errorMessage"), result.errorMessage},
+            {QStringLiteral("data"), result.data}};
+}
+
+QJsonObject RedbeamAutomationBridge::startTakeoffInference(const QJsonObject &params)
+{
+    if (!m_part || !m_part->m_document || !m_part->m_redbeamProjectSession || !m_part->m_redbeamScopeStore
+        || m_part->m_redbeamProjectDocumentId.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_NOT_READY"), QStringLiteral("A hydrated local REDBEAM project document is required."));
+    }
+    const QString scopeId = params.value(QStringLiteral("scopeId")).toString().trimmed();
+    const RedbeamScopeDefinition scope = m_part->m_redbeamScopeStore->scopeById(scopeId);
+    if (scope.id.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_SCOPE_NOT_FOUND"), QStringLiteral("The requested overhead scope does not exist."));
+    }
+    const QString documentPath = m_part->realUrl().toLocalFile();
+    const QString documentSha256 = params.value(QStringLiteral("documentSha256")).toString().trimmed().toUpper().isEmpty()
+        ? sha256File(documentPath)
+        : params.value(QStringLiteral("documentSha256")).toString().trimmed().toUpper();
+    if (documentPath.isEmpty() || documentSha256.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_DOCUMENT_HASH_FAILED"), QStringLiteral("The focused local drawing could not be hashed."));
+    }
+
+    QJsonArray candidatePages;
+    QSet<int> seenPages;
+    for (const QJsonValue &value : params.value(QStringLiteral("candidatePages")).toArray()) {
+        const int pageNumber = value.toInt();
+        if (pageNumber > 0 && pageNumber <= static_cast<int>(m_part->m_document->pages()) && !seenPages.contains(pageNumber)) {
+            seenPages.insert(pageNumber);
+            candidatePages.append(pageNumber);
+        }
+    }
+    if (candidatePages.isEmpty()) {
+        for (int pageNumber = 1; pageNumber <= static_cast<int>(m_part->m_document->pages()); ++pageNumber) candidatePages.append(pageNumber);
+    }
+
+    QJsonObject pageIds;
+    for (const QJsonValue &value : candidatePages) {
+        const int pageNumber = value.toInt();
+        const QString pageId = m_part->m_redbeamProjectSession->pageId(m_part->m_redbeamProjectDocumentId, pageNumber - 1);
+        if (pageId.isEmpty()) {
+            return redbeamBridgeFailure(QStringLiteral("RB_PROJECT_PAGE_NOT_FOUND"), QStringLiteral("The project page registry is incomplete."));
+        }
+        pageIds.insert(QString::number(pageNumber), pageId);
+    }
+
+    QJsonObject drawingEvidence = params.value(QStringLiteral("drawingEvidence")).toObject();
+    drawingEvidence.insert(QStringLiteral("pageIds"), pageIds);
+    RedbeamTakeoffInferenceRequest request;
+    request.requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    request.projectId = m_part->m_redbeamProjectSession->projectId();
+    request.estimateId = params.value(QStringLiteral("estimateId")).toString(m_part->m_redbeamProjectSession->activeEstimateId());
+    request.scopeId = scope.id;
+    request.documentId = m_part->m_redbeamProjectDocumentId;
+    request.documentSha256 = documentSha256;
+    request.documentPath = documentPath;
+    request.drawingEvidence = drawingEvidence;
+    for (const QJsonValue &value : candidatePages) request.candidatePages.append(value.toInt());
+    request.modelVersion = params.value(QStringLiteral("modelVersion")).toString(QStringLiteral("unconfigured"));
+    request.alwaysPropose = true;
+
+    QString error;
+    const QString jobId = m_part->m_redbeamProjectSession->jobs()->create(QStringLiteral("takeoff_inference"), request.toJson(), &error);
+    if (jobId.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_JOB_FAILED"), error);
+    }
+    QString cacheRoot = params.value(QStringLiteral("cacheRoot")).toString();
+    if (cacheRoot.isEmpty()) cacheRoot = QDir(m_part->m_redbeamProjectSession->rootPath()).filePath(QStringLiteral(".redbeam/cache/takeoff"));
+    if (RedbeamTakeoffRenderService::isProtectedSharePointPath(cacheRoot)) {
+        m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("failed"), 1.0, {{QStringLiteral("errorCode"), QStringLiteral("RB_SHAREPOINT_WRITE_BLOCKED")}});
+        return redbeamBridgeFailure(QStringLiteral("RB_SHAREPOINT_WRITE_BLOCKED"), QStringLiteral("Model caches may never be written inside the protected SharePoint source."));
+    }
+    QJsonObject context{{QStringLiteral("schemaVersion"), 2},
+                        {QStringLiteral("jobId"), jobId},
+                        {QStringLiteral("request"), request.toJson()},
+                        {QStringLiteral("cacheRoot"), cacheRoot},
+                        {QStringLiteral("candidatePages"), candidatePages},
+                        {QStringLiteral("nextPage"), 0},
+                        {QStringLiteral("artifacts"), QJsonArray()},
+                        {QStringLiteral("shadowMode"), params.value(QStringLiteral("shadowMode")).toBool(false)},
+                        {QStringLiteral("stage"), QStringLiteral("rendering")}};
+    if (!persistTakeoffJobContext(jobId, context, &error)) {
+        m_part->m_redbeamProjectSession->jobs()->update(
+            jobId,
+            QStringLiteral("failed"),
+            1.0,
+            {{QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_CHECKPOINT_FAILED")}, {QStringLiteral("errorMessage"), error}});
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_CHECKPOINT_FAILED"), error);
+    }
+    m_takeoffRequestJobs.insert(request.requestId, jobId);
+    m_takeoffJobContexts.insert(jobId, context);
+    m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("running"), 0.01, {{QStringLiteral("stage"), QStringLiteral("rendering")}});
+    QTimer::singleShot(0, this, [this, jobId] { continueTakeoffRender(jobId); });
+    return {{QStringLiteral("ok"), true},
+            {QStringLiteral("jobId"), jobId},
+            {QStringLiteral("requestId"), request.requestId},
+            {QStringLiteral("candidatePages"), candidatePages},
+            {QStringLiteral("shadowMode"), params.value(QStringLiteral("shadowMode")).toBool(false)},
+            {QStringLiteral("status"), QStringLiteral("queued_for_local_render")}};
+}
+
+QJsonObject RedbeamAutomationBridge::resumeTakeoffInference(const QJsonObject &params)
+{
+    if (!m_part || !m_part->m_document || !m_part->m_redbeamProjectSession || m_part->m_redbeamProjectDocumentId.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_NOT_READY"), QStringLiteral("A hydrated local REDBEAM project document is required."));
+    }
+    const QString jobId = params.value(QStringLiteral("jobId")).toString().trimmed();
+    if (jobId.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_JOB_NOT_FOUND"), QStringLiteral("A takeoff job id is required."));
+    }
+    if (m_takeoffJobContexts.contains(jobId)) {
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("jobId"), jobId}, {QStringLiteral("status"), QStringLiteral("already_running")}};
+    }
+    QString cacheRoot = params.value(QStringLiteral("cacheRoot")).toString();
+    if (cacheRoot.isEmpty()) cacheRoot = QDir(m_part->m_redbeamProjectSession->rootPath()).filePath(QStringLiteral(".redbeam/cache/takeoff"));
+    QString error;
+    QJsonObject context = loadTakeoffJobContext(cacheRoot, jobId, &error);
+    if (context.isEmpty()) return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_CHECKPOINT_NOT_FOUND"), error);
+    const QString priorStage = context.value(QStringLiteral("stage")).toString();
+    if (priorStage == QLatin1String("completed")) {
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("jobId"), jobId}, {QStringLiteral("status"), QStringLiteral("already_completed")}};
+    }
+    if (priorStage == QLatin1String("cancelled") && !params.value(QStringLiteral("restartCancelled")).toBool(false)) {
+        return redbeamBridgeFailure(
+            QStringLiteral("RB_TAKEOFF_JOB_CANCELLED"),
+            QStringLiteral("The job was cancelled intentionally; set restartCancelled to resume it."));
+    }
+    const RedbeamTakeoffInferenceRequest request = RedbeamTakeoffInferenceRequest::fromJson(context.value(QStringLiteral("request")).toObject());
+    if (request.projectId != m_part->m_redbeamProjectSession->projectId()
+        || request.documentId != m_part->m_redbeamProjectDocumentId
+        || request.documentSha256 != sha256File(m_part->realUrl().toLocalFile())) {
+        return redbeamBridgeFailure(
+            QStringLiteral("RB_TAKEOFF_CHECKPOINT_TARGET_MISMATCH"),
+            QStringLiteral("The checkpoint belongs to a different project or drawing revision."));
+    }
+    context.insert(QStringLiteral("stage"), QStringLiteral("rendering"));
+    context.insert(QStringLiteral("cacheRoot"), cacheRoot);
+    if (!persistTakeoffJobContext(jobId, context, &error)) {
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_CHECKPOINT_FAILED"), error);
+    }
+    m_takeoffRequestJobs.insert(request.requestId, jobId);
+    m_takeoffJobContexts.insert(jobId, context);
+    m_part->m_redbeamProjectSession->jobs()->update(
+        jobId,
+        QStringLiteral("running"),
+        0.05,
+        {{QStringLiteral("stage"), QStringLiteral("resuming")}, {QStringLiteral("requestId"), request.requestId}});
+    QTimer::singleShot(0, this, [this, jobId] { continueTakeoffRender(jobId); });
+    return {{QStringLiteral("ok"), true},
+            {QStringLiteral("jobId"), jobId},
+            {QStringLiteral("requestId"), request.requestId},
+            {QStringLiteral("nextPage"), context.value(QStringLiteral("nextPage"))},
+            {QStringLiteral("status"), QStringLiteral("resumed_from_local_checkpoint")}};
+}
+
+void RedbeamAutomationBridge::continueTakeoffRender(const QString &jobId)
+{
+    if (!m_takeoffJobContexts.contains(jobId) || !m_part || !m_part->m_document || !m_part->m_redbeamProjectSession) return;
+    QJsonObject context = m_takeoffJobContexts.value(jobId);
+    const QJsonArray pages = context.value(QStringLiteral("candidatePages")).toArray();
+    const int nextPage = context.value(QStringLiteral("nextPage")).toInt();
+    if (nextPage >= pages.size()) {
+        RedbeamTakeoffInferenceRequest request = RedbeamTakeoffInferenceRequest::fromJson(context.value(QStringLiteral("request")).toObject());
+        request.drawingEvidence.insert(QStringLiteral("renderArtifacts"), context.value(QStringLiteral("artifacts")));
+        context.insert(QStringLiteral("stage"), QStringLiteral("inference"));
+        context.insert(QStringLiteral("request"), request.toJson());
+        m_takeoffJobContexts[jobId] = context;
+        QString checkpointError;
+        if (!persistTakeoffJobContext(jobId, context, &checkpointError)) {
+            m_takeoffJobContexts.remove(jobId);
+            m_takeoffRequestJobs.remove(request.requestId);
+            m_part->m_redbeamProjectSession->jobs()->update(
+                jobId,
+                QStringLiteral("failed"),
+                1.0,
+                {{QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_CHECKPOINT_FAILED")},
+                 {QStringLiteral("errorMessage"), checkpointError}});
+            return;
+        }
+        m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("running"), 0.70, {{QStringLiteral("stage"), QStringLiteral("inference")}});
+        m_takeoffInferenceClient->infer(request);
+        return;
+    }
+
+    const int pageNumber = pages.at(nextPage).toInt();
+    const RedbeamTakeoffInferenceRequest request = RedbeamTakeoffInferenceRequest::fromJson(context.value(QStringLiteral("request")).toObject());
+    RedbeamTakeoffRenderService renderer(m_part->m_document);
+    RedbeamTakeoffRenderArtifact artifact;
+    QString error;
+    if (!renderer.renderPage(pageNumber - 1, request.documentSha256, context.value(QStringLiteral("cacheRoot")).toString(), request.renderProfile, &artifact, &error)) {
+        m_takeoffJobContexts.remove(jobId);
+        m_takeoffRequestJobs.remove(request.requestId);
+        m_part->m_redbeamProjectSession->jobs()->update(
+            jobId, QStringLiteral("failed"), 1.0, {{QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_RENDER_FAILED")}, {QStringLiteral("errorMessage"), error}});
+        return;
+    }
+    QJsonArray artifacts = context.value(QStringLiteral("artifacts")).toArray();
+    artifacts.append(takeoffArtifactJson(artifact));
+    context.insert(QStringLiteral("artifacts"), artifacts);
+    context.insert(QStringLiteral("nextPage"), nextPage + 1);
+    context.insert(QStringLiteral("stage"), QStringLiteral("rendering"));
+    m_takeoffJobContexts[jobId] = context;
+    QString checkpointError;
+    if (!persistTakeoffJobContext(jobId, context, &checkpointError)) {
+        m_takeoffJobContexts.remove(jobId);
+        m_takeoffRequestJobs.remove(request.requestId);
+        m_part->m_redbeamProjectSession->jobs()->update(
+            jobId,
+            QStringLiteral("failed"),
+            1.0,
+            {{QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_CHECKPOINT_FAILED")},
+             {QStringLiteral("errorMessage"), checkpointError}});
+        return;
+    }
+    const double progress = 0.05 + 0.60 * double(nextPage + 1) / double(std::max<qsizetype>(1, pages.size()));
+    m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("running"), progress, {{QStringLiteral("stage"), QStringLiteral("rendering")}, {QStringLiteral("pageNumber"), pageNumber}});
+    QTimer::singleShot(0, this, [this, jobId] { continueTakeoffRender(jobId); });
+}
+
+QJsonObject RedbeamAutomationBridge::cancelTakeoffInference(const QJsonObject &params)
+{
+    const QString jobId = params.value(QStringLiteral("jobId")).toString();
+    QJsonObject context = m_takeoffJobContexts.take(jobId);
+    if (jobId.isEmpty() || context.isEmpty() || !m_part || !m_part->m_redbeamProjectSession) {
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_JOB_NOT_FOUND"), QStringLiteral("The takeoff job is not active."));
+    }
+    const QString requestId = context.value(QStringLiteral("request")).toObject().value(QStringLiteral("requestId")).toString();
+    m_takeoffRequestJobs.remove(requestId);
+    m_takeoffInferenceClient->cancel(requestId);
+    context.insert(QStringLiteral("stage"), QStringLiteral("cancelled"));
+    persistTakeoffJobContext(jobId, context);
+    m_part->m_redbeamProjectSession->jobs()->requestCancellation(jobId);
+    m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("cancelled"), 1.0, {{QStringLiteral("requestId"), requestId}});
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("jobId"), jobId}, {QStringLiteral("status"), QStringLiteral("cancelled")}};
+}
+
 QJsonObject RedbeamAutomationBridge::state() const
 {
     QJsonObject object;
@@ -1014,7 +1653,517 @@ QJsonObject RedbeamAutomationBridge::state() const
     object[QStringLiteral("documentLoadGeneration")] = m_part->m_redbeamDocumentContextLoadGeneration;
     object[QStringLiteral("viewport")] = m_part->m_pageView->redbeamAutomationViewportState();
     object[QStringLiteral("calibration")] = getScale();
+    object[QStringLiteral("projectId")] = m_part->m_redbeamProjectSession ? m_part->m_redbeamProjectSession->projectId() : QString();
+    object[QStringLiteral("documentId")] = m_part->redbeamDocumentId();
+    object[QStringLiteral("windowId")] = m_part->redbeamWindowId();
+    object[QStringLiteral("windowRole")] = m_part->redbeamWindowRole() == RedbeamWindowRole::Context ? QStringLiteral("context") : QStringLiteral("project");
+    object[QStringLiteral("capabilities")] = capabilities();
     return object;
+}
+
+QJsonObject RedbeamAutomationBridge::uiState() const
+{
+    QJsonObject object;
+    QWidget *window = m_part && m_part->widget() ? m_part->widget()->window() : nullptr;
+    if (!window) {
+        object[QStringLiteral("ready")] = false;
+        object[QStringLiteral("reason")] = QStringLiteral("window-not-ready");
+        return object;
+    }
+
+    object[QStringLiteral("ready")] = true;
+    object[QStringLiteral("window")] = QJsonObject{
+        {QStringLiteral("objectName"), window->objectName()},
+        {QStringLiteral("title"), window->windowTitle()},
+        {QStringLiteral("width"), window->width()},
+        {QStringLiteral("height"), window->height()},
+        {QStringLiteral("visible"), window->isVisible()},
+        {QStringLiteral("active"), window->isActiveWindow()},
+        {QStringLiteral("maximized"), window->isMaximized()},
+        {QStringLiteral("devicePixelRatio"), window->devicePixelRatioF()}};
+
+    QWidget *focus = QApplication::focusWidget();
+    if (focus && focus->window() == window) {
+        object[QStringLiteral("focus")] = QJsonObject{
+            {QStringLiteral("objectName"), focus->objectName()},
+            {QStringLiteral("className"), QString::fromLatin1(focus->metaObject()->className())}};
+    }
+
+    QJsonArray controls;
+    const QList<QWidget *> widgets = window->findChildren<QWidget *>();
+    for (QWidget *widget : widgets) {
+        if (!widget || widget->objectName().isEmpty()) {
+            continue;
+        }
+        const QString objectName = widget->objectName();
+        const bool isAutomationSurface = objectName.startsWith(QLatin1String("redbeam"))
+            || objectName == QLatin1String("okularCommandPalette")
+            || objectName == QLatin1String("okular::pageView")
+            || objectName == QLatin1String("iSearchBar")
+            || objectName == QLatin1String("SearchLineEdit");
+        if (!isAutomationSurface) continue;
+        const QRect geometry = widget->geometry();
+        const QPoint windowOrigin = widget->parentWidget() ? widget->parentWidget()->mapTo(window, geometry.topLeft()) : geometry.topLeft();
+        QJsonObject item{
+            {QStringLiteral("objectName"), widget->objectName()},
+            {QStringLiteral("className"), QString::fromLatin1(widget->metaObject()->className())},
+            {QStringLiteral("visible"), widget->isVisibleTo(window)},
+            {QStringLiteral("enabled"), widget->isEnabled()},
+            {QStringLiteral("focused"), widget->hasFocus()},
+            {QStringLiteral("hovered"), widget->underMouse() || widget->property("redbeamAutomationHovered").toBool()},
+            {QStringLiteral("pressed"), widget->property("redbeamAutomationPressed").toBool()},
+            {QStringLiteral("x"), windowOrigin.x()},
+            {QStringLiteral("y"), windowOrigin.y()},
+            {QStringLiteral("width"), geometry.width()},
+            {QStringLiteral("height"), geometry.height()}};
+
+        if (auto *button = qobject_cast<QAbstractButton *>(widget)) {
+            item[QStringLiteral("text")] = button->text().left(240);
+            item[QStringLiteral("checkable")] = button->isCheckable();
+            item[QStringLiteral("checked")] = button->isChecked();
+            item[QStringLiteral("pressed")] = button->isDown() || widget->property("redbeamAutomationPressed").toBool();
+        } else if (auto *label = qobject_cast<QLabel *>(widget)) {
+            item[QStringLiteral("text")] = label->text().left(240);
+        } else if (auto *tabs = qobject_cast<QTabBar *>(widget)) {
+            item[QStringLiteral("currentIndex")] = tabs->currentIndex();
+            QJsonArray tabItems;
+            for (int index = 0; index < tabs->count(); ++index) {
+                tabItems.append(QJsonObject{{QStringLiteral("index"), index},
+                                            {QStringLiteral("text"), tabs->tabText(index)},
+                                            {QStringLiteral("enabled"), tabs->isTabEnabled(index)},
+                                            {QStringLiteral("visible"), tabs->isTabVisible(index)}});
+            }
+            item[QStringLiteral("tabs")] = tabItems;
+        } else if (auto *stack = qobject_cast<QStackedWidget *>(widget)) {
+            item[QStringLiteral("currentIndex")] = stack->currentIndex();
+            item[QStringLiteral("count")] = stack->count();
+        } else if (auto *combo = qobject_cast<QComboBox *>(widget)) {
+            item[QStringLiteral("currentIndex")] = combo->currentIndex();
+            item[QStringLiteral("currentText")] = combo->currentText().left(240);
+            item[QStringLiteral("currentData")] = QJsonValue::fromVariant(combo->currentData());
+        } else if (auto *spin = qobject_cast<QDoubleSpinBox *>(widget)) {
+            item[QStringLiteral("value")] = spin->value();
+            item[QStringLiteral("minimum")] = spin->minimum();
+            item[QStringLiteral("maximum")] = spin->maximum();
+        } else if (auto *edit = qobject_cast<QLineEdit *>(widget)) {
+            item[QStringLiteral("placeholderText")] = edit->placeholderText().left(240);
+            item[QStringLiteral("hasText")] = !edit->text().isEmpty();
+            item[QStringLiteral("passwordProtected")] = edit->echoMode() != QLineEdit::Normal;
+        }
+        if (auto *view = qobject_cast<QAbstractItemView *>(widget)) {
+            QJsonObject selection{{QStringLiteral("count"), view->selectionModel() ? view->selectionModel()->selectedIndexes().size() : 0},
+                                  {QStringLiteral("currentRow"), view->currentIndex().row()},
+                                  {QStringLiteral("currentColumn"), view->currentIndex().column()}};
+            if (view->currentIndex().isValid()) {
+                selection[QStringLiteral("currentText")] = view->currentIndex().data(Qt::DisplayRole).toString().left(240);
+                selection[QStringLiteral("currentData")] = QJsonValue::fromVariant(view->currentIndex().data(Qt::UserRole));
+            }
+            item[QStringLiteral("selection")] = selection;
+        }
+        controls.append(item);
+    }
+    object[QStringLiteral("controls")] = controls;
+    object[QStringLiteral("controlCount")] = controls.size();
+    return object;
+}
+
+QJsonObject RedbeamAutomationBridge::listUiActions() const
+{
+    QJsonObject object;
+    QWidget *window = m_part && m_part->widget() ? m_part->widget()->window() : nullptr;
+    if (!m_part || !window) {
+        return redbeamBridgeFailure(QStringLiteral("RB_WINDOW_NOT_READY"), QStringLiteral("The REDBEAM window is not ready."));
+    }
+
+    QJsonArray actions;
+    QSet<QAction *> seen;
+    QList<QAction *> candidates = m_part->actionCollection()->actions();
+    candidates.append(window->findChildren<QAction *>());
+    for (QAction *action : std::as_const(candidates)) {
+        if (!action || seen.contains(action) || action->objectName().isEmpty()) {
+            continue;
+        }
+        seen.insert(action);
+        QJsonArray shortcuts;
+        for (const QKeySequence &sequence : action->shortcuts()) {
+            if (!sequence.isEmpty()) shortcuts.append(sequence.toString(QKeySequence::PortableText));
+        }
+        actions.append(QJsonObject{{QStringLiteral("id"), action->objectName()},
+                                   {QStringLiteral("text"), action->text().remove(QLatin1Char('&'))},
+                                   {QStringLiteral("enabled"), action->isEnabled()},
+                                   {QStringLiteral("checkable"), action->isCheckable()},
+                                   {QStringLiteral("checked"), action->isChecked()},
+                                   {QStringLiteral("shortcuts"), shortcuts}});
+    }
+
+    QJsonArray controls;
+    for (QWidget *widget : window->findChildren<QWidget *>()) {
+        if (!widget || widget->objectName().isEmpty()) continue;
+        QStringList operations{QStringLiteral("focus")};
+        operations.append(QStringLiteral("context_menu"));
+        operations.append(QStringLiteral("hover"));
+        operations.append(QStringLiteral("clear_hover"));
+        if (qobject_cast<QAbstractButton *>(widget)) {
+            operations.append(QStringLiteral("click"));
+            operations.append(QStringLiteral("button_down"));
+            operations.append(QStringLiteral("button_up"));
+        }
+        if (qobject_cast<QTabBar *>(widget) || qobject_cast<QTabWidget *>(widget)
+            || qobject_cast<QStackedWidget *>(widget) || qobject_cast<QComboBox *>(widget)
+            || qobject_cast<QSpinBox *>(widget)) {
+            operations.append(QStringLiteral("set_index"));
+        }
+        if (qobject_cast<QDoubleSpinBox *>(widget)) operations.append(QStringLiteral("set_value"));
+        if (qobject_cast<QListWidget *>(widget)) operations.append(QStringLiteral("activate_index"));
+        if (qobject_cast<QTreeView *>(widget)) {
+            operations.append(QStringLiteral("activate_text"));
+            operations.append(QStringLiteral("activate_path"));
+            operations.append(QStringLiteral("expand_all"));
+            operations.append(QStringLiteral("collapse_all"));
+        }
+        if (auto *edit = qobject_cast<QLineEdit *>(widget); edit && edit->echoMode() == QLineEdit::Normal) {
+            operations.append(QStringLiteral("set_text"));
+        }
+        controls.append(QJsonObject{{QStringLiteral("id"), widget->objectName()},
+                                    {QStringLiteral("className"), QString::fromLatin1(widget->metaObject()->className())},
+                                    {QStringLiteral("visible"), widget->isVisibleTo(window)},
+                                    {QStringLiteral("enabled"), widget->isEnabled()},
+                                    {QStringLiteral("operations"), QJsonArray::fromStringList(operations)}});
+    }
+    object[QStringLiteral("ok")] = true;
+    object[QStringLiteral("actions")] = actions;
+    object[QStringLiteral("controls")] = controls;
+    return object;
+}
+
+QJsonObject RedbeamAutomationBridge::invokeUiAction(const QJsonObject &params)
+{
+    QWidget *window = m_part && m_part->widget() ? m_part->widget()->window() : nullptr;
+    if (!m_part || !window) {
+        return redbeamBridgeFailure(QStringLiteral("RB_WINDOW_NOT_READY"), QStringLiteral("The REDBEAM window is not ready."));
+    }
+    const QString target = params.value(QStringLiteral("target")).toString().trimmed();
+    const QString operation = params.value(QStringLiteral("operation")).toString(QStringLiteral("click")).trimmed().toLower();
+    static const QRegularExpression safeTarget(QStringLiteral("^[A-Za-z0-9_.:#-]{1,160}$"));
+    if (operation == QLatin1String("clear_hover")) {
+        int cleared = 0;
+        for (QWidget *candidate : window->findChildren<QWidget *>()) {
+            if (!candidate || !candidate->property("redbeamAutomationHovered").toBool()) continue;
+            if (!target.isEmpty() && candidate->objectName() != target) continue;
+            candidate->setProperty("redbeamAutomationHovered", false);
+            candidate->setAttribute(Qt::WA_UnderMouse, false);
+            QEvent leave(QEvent::Leave);
+            QCoreApplication::sendEvent(candidate, &leave);
+            candidate->style()->unpolish(candidate);
+            candidate->style()->polish(candidate);
+            candidate->update();
+            ++cleared;
+        }
+        return {{QStringLiteral("ok"), true},
+                {QStringLiteral("target"), target},
+                {QStringLiteral("operation"), operation},
+                {QStringLiteral("cleared"), cleared},
+                {QStringLiteral("ui"), uiState()}};
+    }
+    if (!safeTarget.match(target).hasMatch()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_UI_TARGET_INVALID"), QStringLiteral("A stable UI target object name is required."));
+    }
+
+    QAction *action = m_part->actionCollection()->action(target);
+    if (!action) {
+        const QList<QAction *> candidates = window->findChildren<QAction *>();
+        for (QAction *candidate : candidates) {
+            if (candidate && candidate->objectName() == target) {
+                action = candidate;
+                break;
+            }
+        }
+    }
+    if (action) {
+        if (!action->isEnabled()) return redbeamBridgeFailure(QStringLiteral("RB_UI_ACTION_DISABLED"), QStringLiteral("The requested UI action is disabled."));
+        if (operation != QLatin1String("click") && operation != QLatin1String("trigger")) {
+            return redbeamBridgeFailure(QStringLiteral("RB_UI_OPERATION_UNSUPPORTED"), QStringLiteral("Actions support click or trigger."));
+        }
+        // Queue activations so modal UI opened by an action cannot block the
+        // named-pipe response that initiated it. The next MCP call can then
+        // inspect and drive the dialog through the same in-process channel.
+        QTimer::singleShot(0, action, &QAction::trigger);
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("target"), target}, {QStringLiteral("operation"), QStringLiteral("trigger")}, {QStringLiteral("ui"), uiState()}};
+    }
+
+    QWidget *widget = window->findChild<QWidget *>(target);
+    if (!widget) {
+        return redbeamBridgeFailure(QStringLiteral("RB_UI_TARGET_NOT_FOUND"), QStringLiteral("The requested UI target was not found in the focused window."));
+    }
+    if (!widget->isEnabled()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_UI_ACTION_DISABLED"), QStringLiteral("The requested UI control is disabled."));
+    }
+
+    bool invoked = false;
+    if (operation == QLatin1String("focus")) {
+        widget->setFocus(Qt::OtherFocusReason);
+        invoked = true;
+    } else if (operation == QLatin1String("hover")) {
+        for (QWidget *candidate : window->findChildren<QWidget *>()) {
+            if (!candidate || candidate == widget || !candidate->property("redbeamAutomationHovered").toBool()) continue;
+            candidate->setProperty("redbeamAutomationHovered", false);
+            candidate->setAttribute(Qt::WA_UnderMouse, false);
+            QEvent leave(QEvent::Leave);
+            QCoreApplication::sendEvent(candidate, &leave);
+            candidate->update();
+        }
+        widget->setProperty("redbeamAutomationHovered", true);
+        widget->setAttribute(Qt::WA_UnderMouse, true);
+        QEvent enter(QEvent::Enter);
+        QCoreApplication::sendEvent(widget, &enter);
+        widget->style()->unpolish(widget);
+        widget->style()->polish(widget);
+        widget->update();
+        invoked = true;
+    } else if (operation == QLatin1String("button_down") || operation == QLatin1String("button_up")) {
+        if (auto *button = qobject_cast<QAbstractButton *>(widget)) {
+            const bool down = operation == QLatin1String("button_down");
+            button->setDown(down);
+            button->setProperty("redbeamAutomationPressed", down);
+            button->update();
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("context_menu")) {
+        QWidget *eventTarget = widget;
+        if (auto *scrollArea = qobject_cast<QAbstractScrollArea *>(widget); scrollArea && scrollArea->viewport()) {
+            eventTarget = scrollArea->viewport();
+        }
+        QPoint local = eventTarget->rect().center();
+        if (auto *view = qobject_cast<QAbstractItemView *>(widget); view && view->currentIndex().isValid()) {
+            const QRect currentRect = view->visualRect(view->currentIndex());
+            if (currentRect.isValid() && eventTarget->rect().intersects(currentRect)) local = currentRect.center();
+        }
+        const QPoint global = eventTarget->mapToGlobal(local);
+        QContextMenuEvent event(QContextMenuEvent::Mouse, local, global);
+        QCoreApplication::sendEvent(eventTarget, &event);
+        invoked = true;
+    } else if (operation == QLatin1String("click")) {
+        if (auto *button = qobject_cast<QAbstractButton *>(widget)) {
+            QTimer::singleShot(0, button, &QAbstractButton::click);
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("set_index")) {
+        const int index = params.value(QStringLiteral("index")).toInt(-1);
+        if (auto *tabs = qobject_cast<QTabBar *>(widget); tabs && index >= 0 && index < tabs->count()) {
+            tabs->setCurrentIndex(index);
+            invoked = true;
+        } else if (auto *tabs = qobject_cast<QTabWidget *>(widget); tabs && index >= 0 && index < tabs->count()) {
+            tabs->setCurrentIndex(index);
+            invoked = true;
+        } else if (auto *stack = qobject_cast<QStackedWidget *>(widget); stack && index >= 0 && index < stack->count()) {
+            stack->setCurrentIndex(index);
+            invoked = true;
+        } else if (auto *combo = qobject_cast<QComboBox *>(widget); combo && index >= 0 && index < combo->count()) {
+            combo->setCurrentIndex(index);
+            invoked = true;
+        } else if (auto *spin = qobject_cast<QSpinBox *>(widget); spin && index >= spin->minimum() && index <= spin->maximum()) {
+            spin->setValue(index);
+            QMetaObject::invokeMethod(spin, "editingFinished", Qt::DirectConnection);
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("set_text")) {
+        const QString text = params.value(QStringLiteral("text")).toString().left(2000);
+        if (auto *edit = qobject_cast<QLineEdit *>(widget); edit && edit->echoMode() == QLineEdit::Normal) {
+            edit->setText(text);
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("set_value")) {
+        const double value = params.value(QStringLiteral("value")).toDouble(std::numeric_limits<double>::quiet_NaN());
+        if (auto *spin = qobject_cast<QDoubleSpinBox *>(widget); spin && std::isfinite(value)
+            && value >= spin->minimum() && value <= spin->maximum()) {
+            spin->setValue(value);
+            QMetaObject::invokeMethod(spin, "editingFinished", Qt::DirectConnection);
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("activate_index")) {
+        const int index = params.value(QStringLiteral("index")).toInt(-1);
+        if (auto *list = qobject_cast<QListWidget *>(widget); list && index >= 0 && index < list->count()) {
+            QListWidgetItem *item = list->item(index);
+            list->setCurrentItem(item);
+            Q_EMIT list->itemClicked(item);
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("expand_all")) {
+        if (auto *tree = qobject_cast<QTreeView *>(widget)) {
+            tree->expandAll();
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("collapse_all")) {
+        if (auto *tree = qobject_cast<QTreeView *>(widget)) {
+            tree->collapseAll();
+            invoked = true;
+        }
+    } else if (operation == QLatin1String("activate_text")) {
+        const QString requestedText = params.value(QStringLiteral("text")).toString().trimmed().left(512);
+        if (auto *tree = qobject_cast<QTreeView *>(widget); tree && !requestedText.isEmpty() && tree->model()) {
+            QAbstractItemModel *model = tree->model();
+            QModelIndex match;
+            const auto findMatch = [&](const auto &self, const QModelIndex &parent, int depth) -> bool {
+                if (depth > 48) return false;
+                const int rows = model->rowCount(parent);
+                for (int row = 0; row < rows; ++row) {
+                    const QModelIndex index = model->index(row, 0, parent);
+                    if (!index.isValid()) continue;
+                    if (model->data(index, Qt::DisplayRole).toString().compare(requestedText, Qt::CaseInsensitive) == 0) {
+                        match = index;
+                        return true;
+                    }
+                    if (self(self, index, depth + 1)) return true;
+                }
+                return false;
+            };
+            if (findMatch(findMatch, tree->rootIndex(), 0)) {
+                QModelIndex ancestor = match.parent();
+                while (ancestor.isValid()) {
+                    tree->setExpanded(ancestor, true);
+                    ancestor = ancestor.parent();
+                }
+                tree->setCurrentIndex(match);
+                tree->scrollTo(match, QAbstractItemView::PositionAtCenter);
+                QMetaObject::invokeMethod(tree, "activated", Qt::DirectConnection, Q_ARG(QModelIndex, match));
+                invoked = true;
+            } else {
+                return redbeamBridgeFailure(QStringLiteral("RB_UI_TEXT_NOT_FOUND"),
+                                            QStringLiteral("No visible tree row exactly matched the requested text."));
+            }
+        }
+    } else if (operation == QLatin1String("activate_path")) {
+        const QString requestedPath = QDir::cleanPath(QDir::fromNativeSeparators(params.value(QStringLiteral("text")).toString().trimmed()));
+        if (auto *tree = qobject_cast<QTreeView *>(widget); tree && !requestedPath.isEmpty() && tree->model()) {
+            auto *proxy = qobject_cast<QSortFilterProxyModel *>(tree->model());
+            auto *files = proxy ? qobject_cast<QFileSystemModel *>(proxy->sourceModel()) : qobject_cast<QFileSystemModel *>(tree->model());
+            if (files) {
+                const QModelIndex root = proxy ? proxy->mapToSource(tree->rootIndex()) : tree->rootIndex();
+                const QString rootPath = QDir::cleanPath(QDir::fromNativeSeparators(files->filePath(root)));
+#ifdef Q_OS_WIN
+                const bool inRoot = requestedPath.compare(rootPath, Qt::CaseInsensitive) == 0
+                    || requestedPath.startsWith(rootPath + QLatin1Char('/'), Qt::CaseInsensitive);
+#else
+                const bool inRoot = requestedPath == rootPath || requestedPath.startsWith(rootPath + QLatin1Char('/'));
+#endif
+                if (!inRoot || !QFileInfo::exists(requestedPath)) {
+                    return redbeamBridgeFailure(QStringLiteral("RB_UI_PATH_OUTSIDE_PROJECT"),
+                                                QStringLiteral("The requested path must exist inside the visible project tree root."));
+                }
+                const QModelIndex sourceIndex = files->index(requestedPath);
+                const QModelIndex match = proxy ? proxy->mapFromSource(sourceIndex) : sourceIndex;
+                if (match.isValid()) {
+                    QModelIndex ancestor = match.parent();
+                    while (ancestor.isValid() && ancestor != tree->rootIndex()) {
+                        tree->setExpanded(ancestor, true);
+                        ancestor = ancestor.parent();
+                    }
+                    tree->setCurrentIndex(match);
+                    tree->scrollTo(match, QAbstractItemView::PositionAtCenter);
+                    QMetaObject::invokeMethod(tree, "activated", Qt::DirectConnection, Q_ARG(QModelIndex, match));
+                    invoked = true;
+                }
+            }
+        }
+    }
+
+    if (!invoked) {
+        return redbeamBridgeFailure(QStringLiteral("RB_UI_OPERATION_UNSUPPORTED"), QStringLiteral("The requested operation is not supported for this UI control."));
+    }
+    return {{QStringLiteral("ok"), true}, {QStringLiteral("target"), target}, {QStringLiteral("operation"), operation}, {QStringLiteral("ui"), uiState()}};
+}
+
+QJsonObject RedbeamAutomationBridge::sendUiShortcut(const QJsonObject &params)
+{
+    QWidget *window = m_part && m_part->widget() ? m_part->widget()->window() : nullptr;
+    if (!m_part || !window) {
+        return redbeamBridgeFailure(QStringLiteral("RB_WINDOW_NOT_READY"), QStringLiteral("The REDBEAM window is not ready."));
+    }
+    const QString input = params.value(QStringLiteral("shortcut")).toString().trimmed();
+    const QKeySequence sequence = QKeySequence::fromString(input, QKeySequence::PortableText);
+    if (sequence.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_UI_SHORTCUT_INVALID"), QStringLiteral("A valid portable shortcut such as Ctrl+K is required."));
+    }
+    const QString normalized = sequence.toString(QKeySequence::PortableText);
+    if (normalized == QLatin1String("Ctrl+K") || normalized == QLatin1String("Ctrl+P")) {
+        if (m_part->m_commandPalette && m_part->m_commandPalette->isEnabled()) {
+            m_part->m_commandPalette->trigger();
+            return {{QStringLiteral("ok"), true}, {QStringLiteral("shortcut"), normalized}, {QStringLiteral("action"), QStringLiteral("command_palette")}, {QStringLiteral("ui"), uiState()}};
+        }
+    }
+    if (normalized == QLatin1String("Esc")) {
+        if (QWidget *palette = window->findChild<QWidget *>(QStringLiteral("okularCommandPalette")); palette && palette->isVisible()) {
+            palette->hide();
+            return {{QStringLiteral("ok"), true}, {QStringLiteral("shortcut"), normalized}, {QStringLiteral("action"), QStringLiteral("dismiss_palette")}, {QStringLiteral("ui"), uiState()}};
+        }
+        for (QWidget *topLevel : QApplication::topLevelWidgets()) {
+            if (auto *menu = qobject_cast<QMenu *>(topLevel); menu && menu->isVisible()) {
+                menu->close();
+                return {{QStringLiteral("ok"), true}, {QStringLiteral("shortcut"), normalized}, {QStringLiteral("action"), QStringLiteral("dismiss_menu")}, {QStringLiteral("ui"), uiState()}};
+            }
+        }
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()); dialog && dialog->isVisible()) {
+            QTimer::singleShot(0, dialog, &QDialog::reject);
+            return {{QStringLiteral("ok"), true}, {QStringLiteral("shortcut"), normalized}, {QStringLiteral("action"), QStringLiteral("dismiss_dialog")}, {QStringLiteral("ui"), uiState()}};
+        }
+        if (QWidget *settings = window->findChild<QWidget *>(QStringLiteral("redbeamSettingsPage")); settings && settings->isVisible()) {
+            if (auto *back = window->findChild<QAbstractButton *>(QStringLiteral("redbeamSettingsBack")); back && back->isEnabled()) {
+                QTimer::singleShot(0, back, &QAbstractButton::click);
+                return {{QStringLiteral("ok"), true}, {QStringLiteral("shortcut"), normalized}, {QStringLiteral("action"), QStringLiteral("settings_back")}, {QStringLiteral("ui"), uiState()}};
+            }
+        }
+    }
+
+    QList<QAction *> actions = m_part->actionCollection()->actions();
+    actions.append(window->findChildren<QAction *>());
+    for (QAction *action : std::as_const(actions)) {
+        if (!action || !action->isEnabled()) continue;
+        for (const QKeySequence &candidate : action->shortcuts()) {
+            if (!candidate.isEmpty() && candidate.matches(sequence) == QKeySequence::ExactMatch) {
+                action->trigger();
+                return {{QStringLiteral("ok"), true},
+                        {QStringLiteral("shortcut"), normalized},
+                        {QStringLiteral("action"), action->objectName()},
+                        {QStringLiteral("ui"), uiState()}};
+            }
+        }
+    }
+    return redbeamBridgeFailure(QStringLiteral("RB_UI_SHORTCUT_NOT_BOUND"), QStringLiteral("The shortcut is not bound to an enabled REDBEAM action."));
+}
+
+QJsonObject RedbeamAutomationBridge::prepareVisualTest(const QJsonObject &params)
+{
+    QWidget *window = m_part && m_part->widget() ? m_part->widget()->window() : nullptr;
+    if (!window) {
+        return redbeamBridgeFailure(QStringLiteral("RB_WINDOW_NOT_READY"), QStringLiteral("The REDBEAM window is not ready."));
+    }
+    const QString platform = QGuiApplication::platformName().toLower();
+    if (platform != QLatin1String("offscreen") && platform != QLatin1String("minimal")) {
+        return redbeamBridgeFailure(QStringLiteral("RB_VISUAL_TEST_REQUIRES_HEADLESS_PLATFORM"),
+                                    QStringLiteral("Visual-test resizing is restricted to Qt offscreen or minimal instances so it cannot disturb the user's live window."));
+    }
+    const int width = qBound(800, params.value(QStringLiteral("width")).toInt(1600), 3840);
+    const int height = qBound(600, params.value(QStringLiteral("height")).toInt(1000), 2160);
+    const QString scenario = params.value(QStringLiteral("scenario")).toString().trimmed();
+    window->resize(width, height);
+    if (auto *leftDock = window->findChild<QDockWidget *>(QStringLiteral("redbeamLeftDock"))) {
+        int sidebarWidth = 324;
+        if (scenario == QLatin1String("pages-two-columns")) sidebarWidth = 484;
+        else if (scenario == QLatin1String("pages-three-columns")) sidebarWidth = 664;
+        leftDock->setFixedWidth(sidebarWidth);
+    }
+    if (window->layout()) window->layout()->activate();
+    const QList<QWidget *> descendants = window->findChildren<QWidget *>();
+    for (QWidget *widget : descendants) {
+        if (widget && widget->layout()) widget->layout()->activate();
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+    return {{QStringLiteral("ok"), true},
+            {QStringLiteral("platform"), platform},
+            {QStringLiteral("width"), window->width()},
+            {QStringLiteral("height"), window->height()},
+            {QStringLiteral("scenario"), scenario},
+            {QStringLiteral("ui"), uiState()}};
 }
 
 QJsonObject RedbeamAutomationBridge::screenshotViewport() const
@@ -1036,6 +2185,56 @@ QJsonObject RedbeamAutomationBridge::screenshotViewport() const
     object[QStringLiteral("width")] = pixmap.width();
     object[QStringLiteral("height")] = pixmap.height();
     object[QStringLiteral("state")] = state();
+    return object;
+}
+
+QJsonObject RedbeamAutomationBridge::screenshotWindow(const QJsonObject &params) const
+{
+    QJsonObject object;
+    QWidget *window = m_part && m_part->widget() ? m_part->widget()->window() : nullptr;
+    if (!window) {
+        return redbeamBridgeFailure(QStringLiteral("RB_WINDOW_NOT_READY"), QStringLiteral("The REDBEAM window is not ready."));
+    }
+
+    const qreal scale = qBound<qreal>(1.0, params.value(QStringLiteral("scale")).toDouble(1.0), 2.0);
+    QImage image(qMax(1, qRound(window->width() * scale)),
+                 qMax(1, qRound(window->height() * scale)),
+                 QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(scale);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    window->render(&painter, QPoint(), QRegion(), QWidget::DrawWindowBackground | QWidget::DrawChildren);
+    const QPoint windowOrigin = window->mapToGlobal(QPoint(0, 0));
+    for (QWidget *topLevel : QApplication::topLevelWidgets()) {
+        if (!topLevel || topLevel == window || !topLevel->isVisible()) continue;
+        QObject *owner = topLevel->parent();
+        bool belongsToWindow = false;
+        while (owner) {
+            if (owner == window) {
+                belongsToWindow = true;
+                break;
+            }
+            owner = owner->parent();
+        }
+        if (!belongsToWindow && !qobject_cast<QMenu *>(topLevel)) continue;
+        const QPoint offset = topLevel->mapToGlobal(QPoint(0, 0)) - windowOrigin;
+        topLevel->render(&painter, offset, QRegion(), QWidget::DrawWindowBackground | QWidget::DrawChildren);
+    }
+    painter.end();
+
+    QByteArray png;
+    QBuffer buffer(&png);
+    buffer.open(QIODevice::WriteOnly);
+    image.save(&buffer, "PNG");
+    object[QStringLiteral("mimeType")] = QStringLiteral("image/png");
+    object[QStringLiteral("imageBase64")] = QString::fromLatin1(png.toBase64());
+    object[QStringLiteral("width")] = image.width();
+    object[QStringLiteral("height")] = image.height();
+    object[QStringLiteral("logicalWidth")] = window->width();
+    object[QStringLiteral("logicalHeight")] = window->height();
+    object[QStringLiteral("scale")] = scale;
+    object[QStringLiteral("captureMode")] = QStringLiteral("widget_render_composited_no_focus");
+    object[QStringLiteral("ui")] = uiState();
     return object;
 }
 
@@ -1181,6 +2380,7 @@ QJsonObject RedbeamAutomationBridge::setScale(const QJsonObject &params)
     } else {
         setFeetPerPdfPoint(m_part->m_document, m_part->realUrl().toDisplayString(QUrl::PreferLocalFile), pageIndex, newScale, QStringLiteral("bridge-set-scale"));
     }
+    m_part->redbeamPersistProjectCalibration(pageIndex, newScale, QStringLiteral("bridge-set-scale"));
 
     Okular::LineAnnotation *annotation = new Okular::LineAnnotation();
     initializeAnnotation(annotation, uniqueName(QStringLiteral("redbeam-calibration")), QStringLiteral("Redbeam Scale: %1").arg(formatFeetInches(realFeet)), QColor(QStringLiteral("#8a2be2")), 1.0);
@@ -1548,14 +2748,19 @@ QJsonObject RedbeamAutomationBridge::createArea(const QJsonObject &params, bool 
         ? (cutout ? QStringLiteral("redbeam-cutout-mcp") : QStringLiteral("redbeam-area-mcp"))
         : QStringLiteral("%1-scope-%2").arg(cutout ? QStringLiteral("redbeam-cutout-mcp") : QStringLiteral("redbeam-area-mcp"), scopeSlug);
     Okular::LineAnnotation *annotation = new Okular::LineAnnotation();
+    QColor scopeColor(scope.parameters.value(QStringLiteral("scopeColor")).toString());
+    if (!scopeColor.isValid()) {
+        scopeColor = QColor(QStringLiteral("#007eee"));
+    }
+    const QColor annotationColor = cutout ? scopeColor.darker(125) : scopeColor;
     initializeAnnotation(annotation,
                          uniqueName(prefix),
                          areaContents(areaPdf, cutout, scale),
-                         QColor(cutout ? QStringLiteral("#ff6a00") : QStringLiteral("#007eee")),
+                         annotationColor,
                          defaultOpacity);
     annotation->setLinePoints(points);
     annotation->setLineClosed(true);
-    annotation->setLineInnerColor(QColor(cutout ? QStringLiteral("#ff6a00") : QStringLiteral("#007eee")));
+    annotation->setLineInnerColor(annotationColor);
     annotation->setBoundingRectangle(boundingRectForPoints(points));
     m_part->m_document->addPageAnnotation(pageIndex, annotation);
 

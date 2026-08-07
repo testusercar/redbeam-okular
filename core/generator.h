@@ -660,7 +660,17 @@ class OKULARCORE_EXPORT PixmapRequest
     friend class DocumentPrivate;
 
 public:
-    enum PixmapRequestFeature { NoFeature = 0, Asynchronous = 1, Preload = 2 };
+    enum PixmapRequestFeature {
+        NoFeature = 0,
+        Asynchronous = 1,
+        Preload = 2,
+        /**
+         * Produce stable model input without native PDF annotations. UI
+         * annotations, highlights, and selections must also be omitted by the
+         * caller's PagePainter flags.
+         */
+        ModelInput = 4,
+    };
     Q_DECLARE_FLAGS(PixmapRequestFeatures, PixmapRequestFeature)
 
     /**
@@ -721,6 +731,11 @@ public:
      * i.e. it's just for speeding up future rendering
      */
     bool preload() const;
+
+    /**
+     * Returns whether this request is for annotation-free model input.
+     */
+    bool modelInput() const;
 
     /**
      * Returns a pointer to the page where the pixmap shall be generated for.

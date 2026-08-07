@@ -21,6 +21,9 @@
 */
 
 #include "part.h"
+#include "../redbeam/redbeamprojectsession.h"
+#include "redbeamannotationadapter.h"
+#include "redbeamicons.h"
 
 #include "config-okular.h"
 
@@ -30,6 +33,7 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QDateTime>
 #if HAVE_DBUS
 #include <QDBusConnection>
@@ -41,6 +45,10 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QFontMetrics>
+#include <QGraphicsDropShadowEffect>
+#include <QHideEvent>
+#include <QHash>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QKeyEvent>
@@ -51,6 +59,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMimeDatabase>
+#include <QPainter>
 #include <QPrintDialog>
 #include <QPrintPreviewDialog>
 #include <QPrinter>
@@ -63,7 +72,10 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
+#include <QStyledItemDelegate>
+#include <QTabWidget>
 #include <QTemporaryFile>
+#include <QTextLayout>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -137,6 +149,7 @@
 #include "redbeamscalecontext.h"
 #include "redbeamscopehud.h"
 #include "redbeamscopepanel.h"
+#include "../redbeam/redbeamsettingsservice.h"
 #include "searchwidget.h"
 #include "settings.h"
 #include "side_reviews.h"
@@ -567,7 +580,7 @@ QString commandPaletteShortcut(const QAction *action)
 
 bool isCommandPaletteAction(const QAction *action)
 {
-    return action && !action->isSeparator() && action->isEnabled() && !action->menu() && !qobject_cast<const QWidgetAction *>(action) && !commandPaletteLabel(action).isEmpty();
+    return action && !action->isSeparator() && !action->menu() && !qobject_cast<const QWidgetAction *>(action) && !commandPaletteLabel(action).isEmpty();
 }
 
 bool isCommandPaletteShortcut(const QKeyEvent *event)
@@ -585,6 +598,181 @@ struct CommandPaletteEntry {
     QString label;
     QString shortcut;
     QString keywords;
+    QString section;
+    QIcon icon;
+};
+
+QString commandPaletteSection(const QAction *action)
+{
+    const QString haystack = QStringLiteral("%1 %2").arg(action->objectName(), commandPaletteLabel(action)).toLower();
+    if (action->objectName().startsWith(QLatin1String("redbeam_scale_"))
+        || action->objectName() == QLatin1String("redbeam_manual_calibration")
+        || action->objectName().startsWith(QLatin1String("redbeam_tool_"))) {
+        return i18nc("@title:group command palette", "Takeoff");
+    }
+    if (haystack.contains(QLatin1String("annot")) || haystack.contains(QLatin1String("draw"))
+        || haystack.contains(QLatin1String("highlight")) || haystack.contains(QLatin1String("stamp"))
+        || haystack.contains(QLatin1String("signature"))) {
+        return i18nc("@title:group command palette", "Markup");
+    }
+    if (haystack.contains(QLatin1String("setting")) || haystack.contains(QLatin1String("config"))
+        || haystack.contains(QLatin1String("preference"))) {
+        return i18nc("@title:group command palette", "Settings");
+    }
+    if (haystack.contains(QLatin1String("zoom")) || haystack.contains(QLatin1String("view"))
+        || haystack.contains(QLatin1String("page")) || haystack.contains(QLatin1String("presentation"))
+        || haystack.contains(QLatin1String("fullscreen")) || haystack.contains(QLatin1String("rotate"))) {
+        return i18nc("@title:group command palette", "View");
+    }
+    if (haystack.contains(QLatin1String("open")) || haystack.contains(QLatin1String("find"))
+        || haystack.contains(QLatin1String("search")) || haystack.contains(QLatin1String("go to"))) {
+        return i18nc("@title:group command palette", "Suggested");
+    }
+    if (haystack.contains(QLatin1String("save")) || haystack.contains(QLatin1String("print"))
+        || haystack.contains(QLatin1String("export")) || haystack.contains(QLatin1String("document"))
+        || haystack.contains(QLatin1String("file")) || haystack.contains(QLatin1String("close"))
+        || haystack.contains(QLatin1String("reload"))) {
+        return i18nc("@title:group command palette", "Document");
+    }
+    return i18nc("@title:group command palette", "More");
+}
+
+int commandPaletteSectionRank(const QString &section)
+{
+    const QStringList order = {
+        i18nc("@title:group command palette", "Suggested"),
+        i18nc("@title:group command palette", "Document"),
+        i18nc("@title:group command palette", "View"),
+        i18nc("@title:group command palette", "Takeoff"),
+        i18nc("@title:group command palette", "Markup"),
+        i18nc("@title:group command palette", "Settings"),
+        i18nc("@title:group command palette", "More"),
+    };
+    const int index = order.indexOf(section);
+    return index < 0 ? order.size() : index;
+}
+
+QIcon commandPaletteIcon(const QAction *action, const QString &section)
+{
+    const RedbeamIcons::Role role = action->isEnabled() ? RedbeamIcons::Role::Default : RedbeamIcons::Role::Disabled;
+    static const QHash<QString, QString> iconByActionName = {
+        {QStringLiteral("edit_find"), QStringLiteral("search")},
+        {QStringLiteral("edit_find_next"), QStringLiteral("arrow-down")},
+        {QStringLiteral("edit_find_prev"), QStringLiteral("arrow-up")},
+        {QStringLiteral("file_open"), QStringLiteral("folder-open")},
+        {QStringLiteral("open_containing_folder"), QStringLiteral("folder-open")},
+        {QStringLiteral("file_save"), QStringLiteral("export")},
+        {QStringLiteral("file_save_as"), QStringLiteral("export")},
+        {QStringLiteral("file_export_as"), QStringLiteral("export")},
+        {QStringLiteral("file_redbeam_takeoff_export"), QStringLiteral("export")},
+        {QStringLiteral("file_close"), QStringLiteral("x")},
+        {QStringLiteral("reload"), QStringLiteral("refresh")},
+        {QStringLiteral("view_zoom_in"), QStringLiteral("zoom-in")},
+        {QStringLiteral("view_zoom_out"), QStringLiteral("zoom-out")},
+        {QStringLiteral("first_page"), QStringLiteral("arrow-up")},
+        {QStringLiteral("last_page"), QStringLiteral("arrow-down")},
+        {QStringLiteral("previous_page"), QStringLiteral("arrow-up")},
+        {QStringLiteral("next_page"), QStringLiteral("arrow-down")},
+        {QStringLiteral("redbeam_manual_calibration"), QStringLiteral("ruler")},
+        {QStringLiteral("redbeam_tool_pan"), QStringLiteral("move")},
+        {QStringLiteral("redbeam_tool_area"), QStringLiteral("polygon")},
+        {QStringLiteral("redbeam_tool_linear"), QStringLiteral("direction")},
+        {QStringLiteral("redbeam_tool_count"), QStringLiteral("crosshair")},
+        {QStringLiteral("redbeam_tool_cutout"), QStringLiteral("rectangle-selection")},
+        {QStringLiteral("redbeam_tool_highlight"), QStringLiteral("highlighter")},
+        {QStringLiteral("redbeam_tool_callout"), QStringLiteral("comment")},
+        {QStringLiteral("redbeam_settings"), QStringLiteral("settings")},
+        {QStringLiteral("options_configure"), QStringLiteral("settings")},
+        {QStringLiteral("command_palette"), QStringLiteral("search")},
+    };
+    const auto mapped = iconByActionName.constFind(action->objectName());
+    if (mapped != iconByActionName.constEnd()) {
+        return RedbeamIcons::icon(*mapped, role);
+    }
+    if (action->objectName().startsWith(QLatin1String("redbeam_scale_preset_"))) return RedbeamIcons::icon(QStringLiteral("ruler"), role);
+    if (section == i18nc("@title:group command palette", "Takeoff")) return RedbeamIcons::icon(QStringLiteral("ruler"), role);
+    if (section == i18nc("@title:group command palette", "Settings")) return RedbeamIcons::icon(QStringLiteral("settings"), role);
+    if (section == i18nc("@title:group command palette", "Markup")) return RedbeamIcons::icon(QStringLiteral("pencil"), role);
+    if (section == i18nc("@title:group command palette", "View")) return RedbeamIcons::icon(QStringLiteral("visible"), role);
+    return RedbeamIcons::icon(QStringLiteral("document"), role);
+}
+
+class CommandPaletteDelegate final : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        const bool dark = option.palette.color(QPalette::Window).lightness() < 128;
+        if (index.data(Qt::UserRole + 2).toBool()) {
+            painter->save();
+            QFont sectionFont = option.font;
+            sectionFont.setPointSizeF(qMax(8.0, sectionFont.pointSizeF() - 1.0));
+            sectionFont.setWeight(QFont::DemiBold);
+            painter->setFont(sectionFont);
+            painter->setPen(QColor(dark ? QStringLiteral("#8f8f8f") : QStringLiteral("#6a6a66")));
+            painter->drawText(option.rect.adjusted(12, 5, -12, 0), Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString());
+            painter->restore();
+            return;
+        }
+
+        QStyleOptionViewItem background(option);
+        initStyleOption(&background, index);
+        background.text.clear();
+        background.icon = QIcon();
+        const QWidget *widget = option.widget;
+        QStyle *style = widget ? widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &background, painter, widget);
+
+        const QRect row = option.rect.adjusted(2, 1, -2, -1);
+        const bool selected = option.state.testFlag(QStyle::State_Selected);
+        const bool enabled = option.state.testFlag(QStyle::State_Enabled);
+        painter->save();
+        if (selected || option.state.testFlag(QStyle::State_MouseOver)) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(selected
+                                  ? QColor(dark ? QStringLiteral("#202020") : QStringLiteral("#dededa"))
+                                  : QColor(dark ? QStringLiteral("#181818") : QStringLiteral("#e8e8e5")));
+            painter->drawRoundedRect(row, 5, 5);
+        }
+
+        const QRect iconRect(row.left() + 11, row.center().y() - 9, 18, 18);
+        const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
+        icon.paint(painter, iconRect, Qt::AlignCenter, enabled ? (selected ? QIcon::Selected : QIcon::Normal) : QIcon::Disabled);
+
+        const QRect labelRect = row.adjusted(40, 0, -12, 0);
+        painter->setPen(!enabled
+                            ? QColor(dark ? QStringLiteral("#666666") : QStringLiteral("#9a9a96"))
+                            : (selected
+                                   ? QColor(dark ? QStringLiteral("#f2f2f2") : QStringLiteral("#1f1f1f"))
+                                   : QColor(dark ? QStringLiteral("#b8b8b8") : QStringLiteral("#555552"))));
+        painter->drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString());
+        const QString shortcut = index.data(Qt::UserRole + 1).toString();
+        if (!shortcut.isEmpty()) {
+            QFont shortcutFont = option.font;
+            shortcutFont.setPointSizeF(qMax(8.0, shortcutFont.pointSizeF() - 1.0));
+            painter->setFont(shortcutFont);
+            const QFontMetrics metrics(shortcutFont);
+            const int pillWidth = metrics.horizontalAdvance(shortcut) + 16;
+            const QRect pill(row.right() - pillWidth - 8, row.center().y() - 11, pillWidth, 22);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(selected
+                                  ? QColor(dark ? QStringLiteral("#3a3a3a") : QStringLiteral("#d0d0cc"))
+                                  : QColor(dark ? QStringLiteral("#2a2a2a") : QStringLiteral("#e8e8e5")));
+            painter->drawRoundedRect(pill, 11, 11);
+            painter->setPen(QColor(dark ? QStringLiteral("#c8c8c8") : QStringLiteral("#555552")));
+            painter->drawText(pill, Qt::AlignCenter, shortcut);
+        }
+        painter->restore();
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QSize result = QStyledItemDelegate::sizeHint(option, index);
+        result.setHeight(index.data(Qt::UserRole + 2).toBool() ? 24 : qMax(36, result.height()));
+        return result;
+    }
 };
 
 class CommandPalettePopup final : public QFrame
@@ -596,28 +784,45 @@ public:
         setObjectName(QStringLiteral("okularCommandPalette"));
         setAttribute(Qt::WA_DeleteOnClose, false);
         setAutoFillBackground(true);
+        setAttribute(Qt::WA_StyledBackground, true);
         setFrameShape(QFrame::StyledPanel);
         setFrameShadow(QFrame::Raised);
 
+        auto *shadow = new QGraphicsDropShadowEffect(this);
+        shadow->setBlurRadius(18);
+        shadow->setOffset(0, 8);
+        shadow->setColor(QColor(0, 0, 0, 150));
+        setGraphicsEffect(shadow);
+
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(12, 12, 12, 12);
-        layout->setSpacing(8);
+        layout->setSpacing(6);
 
         m_filterEdit = new QLineEdit(this);
-        m_filterEdit->setPlaceholderText(i18nc("@info:placeholder", "Type to search actions"));
+        m_filterEdit->setObjectName(QStringLiteral("redbeamCommandPaletteSearch"));
+        m_filterEdit->setPlaceholderText(i18nc("@info:placeholder", "Search actions or run a command"));
+        m_filterEdit->addAction(RedbeamIcons::icon(QStringLiteral("search")), QLineEdit::LeadingPosition);
+        m_filterEdit->setClearButtonEnabled(true);
         m_filterEdit->installEventFilter(this);
         layout->addWidget(m_filterEdit);
 
         m_results = new QListWidget(this);
-        m_results->setAlternatingRowColors(true);
+        m_results->setObjectName(QStringLiteral("redbeamCommandPaletteResults"));
+        m_results->setAlternatingRowColors(false);
         m_results->setFocusPolicy(Qt::NoFocus);
         m_results->setSelectionMode(QAbstractItemView::SingleSelection);
         m_results->setUniformItemSizes(true);
+        m_results->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        m_results->setMouseTracking(true);
+        m_results->setItemDelegate(new CommandPaletteDelegate(m_results));
         layout->addWidget(m_results);
 
         connect(m_filterEdit, &QLineEdit::textChanged, this, &CommandPalettePopup::updateResults);
         connect(m_filterEdit, &QLineEdit::returnPressed, this, &CommandPalettePopup::triggerCurrentAction);
         connect(m_results, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
+            triggerAction(item);
+        });
+        connect(m_results, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
             triggerAction(item);
         });
         connect(m_results, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
@@ -636,12 +841,12 @@ public:
             return;
         }
 
-        const int preferredWidth = std::clamp(anchor->width() - 48, 360, 640);
-        const int preferredHeight = std::clamp(anchor->height() / 2, 240, 420);
+        const int preferredWidth = std::clamp(anchor->width() - 64, 440, 760);
+        const int preferredHeight = std::clamp((anchor->height() * 3) / 5, 320, 560);
         resize(preferredWidth, preferredHeight);
 
         int x = (anchor->width() - width()) / 2;
-        int y = std::clamp(anchor->height() / 10, 24, 72);
+        int y = std::clamp(anchor->height() / 12, 24, 64);
         const int minX = 12;
         const int maxX = std::max(minX, anchor->width() - width() - 12);
         const int minY = 12;
@@ -655,12 +860,30 @@ public:
             m_filterEdit->clear();
         }
         updateResults();
+        if (!m_backdrop || m_backdrop->parentWidget() != anchor) {
+            delete m_backdrop;
+            m_backdrop = new QWidget(anchor);
+            m_backdrop->setObjectName(QStringLiteral("redbeamCommandPaletteBackdrop"));
+            m_backdrop->setAttribute(Qt::WA_StyledBackground, true);
+            m_backdrop->setStyleSheet(QStringLiteral("background:rgba(0,0,0,89);"));
+        }
+        m_backdrop->setGeometry(anchor->rect());
+        m_backdrop->show();
+        m_backdrop->raise();
         show();
         raise();
         m_filterEdit->setFocus(Qt::ShortcutFocusReason);
     }
 
 protected:
+    void hideEvent(QHideEvent *event) override
+    {
+        if (m_backdrop) {
+            m_backdrop->hide();
+        }
+        QFrame::hideEvent(event);
+    }
+
     bool event(QEvent *event) override
     {
         if (event->type() == QEvent::WindowDeactivate) {
@@ -709,6 +932,7 @@ private:
         const QStringList needles = m_filterEdit->text().simplified().toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
 
         m_results->clear();
+        QString currentSection;
         for (const CommandPaletteEntry &entry : m_entries) {
             bool matches = true;
             for (const QString &needle : needles) {
@@ -721,9 +945,21 @@ private:
                 continue;
             }
 
-            auto *item = new QListWidgetItem(entry.action->icon(), entry.shortcut.isEmpty() ? entry.label : i18nc("@item:inlist action with shortcut", "%1 (%2)", entry.label, entry.shortcut), m_results);
+            if (entry.section != currentSection) {
+                currentSection = entry.section;
+                auto *section = new QListWidgetItem(currentSection, m_results);
+                section->setData(Qt::UserRole + 2, true);
+                section->setFlags(Qt::NoItemFlags);
+            }
+
+            auto *item = new QListWidgetItem(entry.label, m_results);
+            item->setIcon(entry.icon);
+            item->setData(Qt::UserRole + 1, entry.shortcut);
             item->setData(Qt::UserRole, QVariant::fromValue<quintptr>(reinterpret_cast<quintptr>(entry.action)));
             item->setToolTip(entry.action->toolTip().isEmpty() ? entry.action->whatsThis() : entry.action->toolTip());
+            if (!entry.action->isEnabled()) {
+                item->setFlags(item->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
+            }
         }
 
         if (m_results->count() == 0) {
@@ -732,17 +968,29 @@ private:
             return;
         }
 
-        m_results->setCurrentRow(0);
+        for (int row = 0; row < m_results->count(); ++row) {
+            if (m_results->item(row)->flags().testFlag(Qt::ItemIsSelectable)) {
+                m_results->setCurrentRow(row);
+                break;
+            }
+        }
     }
 
     void moveSelection(int delta)
     {
-        if (m_results->count() == 0 || !m_results->item(0)->flags().testFlag(Qt::ItemIsSelectable)) {
+        if (m_results->count() == 0) {
             return;
         }
 
-        const int currentRow = std::max(0, m_results->currentRow());
-        const int nextRow = std::clamp(currentRow + delta, 0, m_results->count() - 1);
+        int nextRow = std::clamp(std::max(0, m_results->currentRow()) + delta, 0, m_results->count() - 1);
+        const int direction = delta < 0 ? -1 : 1;
+        while (nextRow >= 0 && nextRow < m_results->count()
+               && !m_results->item(nextRow)->flags().testFlag(Qt::ItemIsSelectable)) {
+            nextRow += direction;
+        }
+        if (nextRow < 0 || nextRow >= m_results->count()) {
+            return;
+        }
         m_results->setCurrentRow(nextRow);
         m_results->scrollToItem(m_results->currentItem());
     }
@@ -759,7 +1007,7 @@ private:
         }
 
         QAction *action = reinterpret_cast<QAction *>(item->data(Qt::UserRole).value<quintptr>());
-        if (!action) {
+        if (!action || !action->isEnabled()) {
             return;
         }
 
@@ -768,8 +1016,98 @@ private:
     }
 
     QList<CommandPaletteEntry> m_entries;
+    QPointer<QWidget> m_backdrop;
     QLineEdit *m_filterEdit = nullptr;
     QListWidget *m_results = nullptr;
+};
+
+class PdfSearchResultDelegate final : public QStyledItemDelegate
+{
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        const bool dark = option.palette.color(QPalette::Window).lightness() < 128;
+        if (!index.data(Qt::UserRole).isValid()) {
+            painter->save();
+            painter->setPen(QColor(dark ? QStringLiteral("#8f8f8f") : QStringLiteral("#6a6a66")));
+            painter->drawText(option.rect.adjusted(8, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                              index.data(Qt::DisplayRole).toString());
+            painter->restore();
+            return;
+        }
+        painter->save();
+        const bool selected = option.state.testFlag(QStyle::State_Selected);
+        const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+        const bool firstOnPage = index.data(Qt::UserRole + 4).toBool();
+        if (selected || hovered) {
+            painter->fillRect(option.rect,
+                              selected ? QColor(dark ? QStringLiteral("#202020") : QStringLiteral("#dededa"))
+                                       : QColor(dark ? QStringLiteral("#181818") : QStringLiteral("#e8e8e5")));
+        }
+        painter->setPen(QColor(dark ? QStringLiteral("#2a2a2a") : QStringLiteral("#d0d0cc")));
+        painter->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+        if (firstOnPage && index.row() > 0) {
+            painter->setPen(QColor(dark ? QStringLiteral("#3a3a3a") : QStringLiteral("#b8b8b2")));
+            painter->drawLine(option.rect.topLeft(), option.rect.topRight());
+        }
+
+        QFont metadataFont = option.font;
+        metadataFont.setPointSizeF(8.25);
+        metadataFont.setWeight(QFont::DemiBold);
+        painter->setFont(metadataFont);
+        painter->setPen(selected
+                            ? QColor(dark ? QStringLiteral("#f2f2f2") : QStringLiteral("#1f1f1f"))
+                            : QColor(dark ? QStringLiteral("#8f8f8f") : QStringLiteral("#6a6a66")));
+        const int page = index.data(Qt::UserRole).toInt() + 1;
+        const int occurrence = index.data(Qt::UserRole + 3).toInt();
+        painter->drawText(option.rect.adjusted(8, 5, -8, 0), Qt::AlignLeft | Qt::AlignTop,
+                          i18n("Page %1  ·  result %2", page, occurrence));
+
+        const QString snippet = index.data(Qt::UserRole + 1).toString();
+        const QString query = index.data(Qt::UserRole + 2).toString();
+        QFont snippetFont = option.font;
+        snippetFont.setPointSizeF(9.0);
+        QTextLayout layout(snippet, snippetFont);
+        QVector<QTextLayout::FormatRange> formats;
+        int match = snippet.indexOf(query, 0, Qt::CaseInsensitive);
+        while (match >= 0 && !query.isEmpty()) {
+            QTextLayout::FormatRange range;
+            range.start = match;
+            range.length = query.size();
+            range.format.setForeground(selected
+                                           ? QColor(dark ? QStringLiteral("#050505") : QStringLiteral("#ffffff"))
+                                           : QColor(dark ? QStringLiteral("#f2f2f2") : QStringLiteral("#1f1f1f")));
+            range.format.setBackground(selected
+                                           ? QColor(dark ? QStringLiteral("#d8d8d8") : QStringLiteral("#555552"))
+                                           : QColor(dark ? QStringLiteral("#3a3a3a") : QStringLiteral("#d0d0cc")));
+            range.format.setFontWeight(QFont::DemiBold);
+            formats.push_back(range);
+            match = snippet.indexOf(query, match + qMax(1, query.size()), Qt::CaseInsensitive);
+        }
+        layout.setFormats(formats);
+        layout.beginLayout();
+        qreal y = 0;
+        for (int lineNumber = 0; lineNumber < 2; ++lineNumber) {
+            QTextLine line = layout.createLine();
+            if (!line.isValid()) break;
+            line.setLineWidth(qMax(40, option.rect.width() - 16));
+            line.setPosition(QPointF(0, y));
+            y += line.height();
+        }
+        layout.endLayout();
+        painter->setPen(selected
+                            ? QColor(dark ? QStringLiteral("#f2f2f2") : QStringLiteral("#1f1f1f"))
+                            : QColor(dark ? QStringLiteral("#b8b8b8") : QStringLiteral("#555552")));
+        layout.draw(painter, QPointF(option.rect.left() + 8, option.rect.top() + 23));
+        painter->restore();
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &index) const override
+    {
+        return QSize(0, index.data(Qt::UserRole + 4).toBool() ? 68 : 64);
+    }
 };
 }
 
@@ -831,8 +1169,10 @@ Part::Part(QObject *parent, const QVariantList &args)
     m_document = new Okular::Document(widget());
     connect(m_document, &Document::linkFind, this, &Part::slotFind);
     connect(m_document, &Document::linkGoToPage, this, &Part::slotGoToPage);
+#ifndef REDBEAM_FOCUSED_BUILD
     connect(m_document, &Document::linkPresentation, this, &Part::slotShowPresentation);
     connect(m_document, &Document::linkEndPresentation, this, &Part::slotHidePresentation);
+#endif
     connect(m_document, &Document::openUrl, this, &Part::openUrlFromDocument);
     connect(m_document->bookmarkManager(), &BookmarkManager::openUrl, this, &Part::openUrlFromBookmarks);
     connect(m_document, &Document::close, this, &Part::close);
@@ -865,26 +1205,172 @@ Part::Part(QObject *parent, const QVariantList &args)
     m_layers = new Layers(nullptr, m_document);
     connect(m_layers.data(), &Layers::hasLayers, this, &Part::enableLayers);
 
-    // [left toolbox: Thumbnails and Bookmarks] | []
+    // REDBEAM PDF navigation: Pages, combined Contents/Bookmarks, and a
+    // current-document search view. Project Files is supplied by the shell.
     QWidget *thumbsBox = new ThumbnailsBox(nullptr);
+    m_redbeamPagesBox = thumbsBox;
     thumbsBox->layout()->setSpacing(6);
-    m_searchWidget = new SearchWidget(thumbsBox, m_document);
-    thumbsBox->layout()->addWidget(m_searchWidget);
     m_thumbnailList = new ThumbnailList(thumbsBox, m_document);
     thumbsBox->layout()->addWidget(m_thumbnailList);
-    //	ThumbnailController * m_tc = new ThumbnailController( thumbsBox, m_thumbnailList );
+    if (auto *pagesBox = qobject_cast<ThumbnailsBox *>(thumbsBox)) {
+        connect(pagesBox, &ThumbnailsBox::thumbnailModeRequested, m_thumbnailList.data(), [this] {
+            if (m_thumbnailList) m_thumbnailList->setCompactListMode(false);
+        });
+        connect(pagesBox, &ThumbnailsBox::listModeRequested, m_thumbnailList.data(), [this] {
+            if (m_thumbnailList) m_thumbnailList->setCompactListMode(true);
+        });
+    }
     connect(m_thumbnailList.data(), &ThumbnailList::rightClick, this, &Part::slotShowMenu);
-    m_sidebar->addItem(thumbsBox, QIcon::fromTheme(QStringLiteral("view-preview")), i18n("Thumbnails"));
+    m_sidebar->addItem(thumbsBox, RedbeamIcons::icon(QStringLiteral("view-preview"), RedbeamIcons::Role::Default), i18n("Pages"));
 
     m_sidebar->setCurrentItem(thumbsBox);
 
-    // [left toolbox: Reviews] | []
+    // The annotations model remains available to application actions, but is
+    // intentionally not a primary navigation destination.
     m_reviewsWidget = new Reviews(nullptr, m_document);
-    m_sidebar->addItem(m_reviewsWidget, QIcon::fromTheme(QStringLiteral("draw-freehand")), i18n("Annotations"));
 
-    // [left toolbox: Bookmarks] | []
+    m_redbeamOutlineContainer = new QWidget(nullptr);
+    m_redbeamOutlineContainer->setObjectName(QStringLiteral("redbeamOutlineContainer"));
+    auto *outlineLayout = new QVBoxLayout(m_redbeamOutlineContainer);
+    outlineLayout->setContentsMargins(0, 0, 0, 0);
+    outlineLayout->setSpacing(0);
+    m_redbeamOutlineTabs = new QTabWidget(m_redbeamOutlineContainer);
+    m_redbeamOutlineTabs->setObjectName(QStringLiteral("redbeamOutlineTabs"));
+    m_redbeamOutlineTabs->setDocumentMode(true);
     m_bookmarkList = new BookmarkList(m_document, nullptr);
-    m_sidebar->addItem(m_bookmarkList, QIcon::fromTheme(QStringLiteral("bookmarks")), i18n("Bookmarks"));
+    m_redbeamOutlineTabs->addTab(m_toc, i18n("Contents"));
+    m_redbeamOutlineTabs->addTab(m_bookmarkList, i18n("Bookmarks"));
+    outlineLayout->addWidget(m_redbeamOutlineTabs);
+    m_sidebar->addItem(m_redbeamOutlineContainer,
+                       RedbeamIcons::icon(QStringLiteral("contents"), RedbeamIcons::Role::Default),
+                       i18n("Contents and bookmarks"));
+
+    m_redbeamSearchPanel = new QWidget(nullptr);
+    m_redbeamSearchPanel->setObjectName(QStringLiteral("redbeamSearchPanel"));
+    auto *searchLayout = new QVBoxLayout(m_redbeamSearchPanel);
+    searchLayout->setContentsMargins(8, 8, 8, 8);
+    searchLayout->setSpacing(6);
+    auto *searchTitle = new QLabel(i18n("Search current PDF"), m_redbeamSearchPanel);
+    searchTitle->setObjectName(QStringLiteral("redbeamSearchTitle"));
+    searchLayout->addWidget(searchTitle);
+    m_searchWidget = new SearchWidget(m_redbeamSearchPanel, m_document);
+    m_searchWidget->setObjectName(QStringLiteral("redbeamPdfSearchInput"));
+    searchLayout->addWidget(m_searchWidget);
+    m_redbeamSearchResults = new QListWidget(m_redbeamSearchPanel);
+    m_redbeamSearchResults->setObjectName(QStringLiteral("redbeamPdfSearchResults"));
+    m_redbeamSearchResults->setWordWrap(true);
+    m_redbeamSearchResults->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_redbeamSearchResults->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_redbeamSearchResults->setMouseTracking(true);
+    m_redbeamSearchResults->setItemDelegate(new PdfSearchResultDelegate(m_redbeamSearchResults));
+    searchLayout->addWidget(m_redbeamSearchResults, 1);
+    auto rebuildSearchResults = [this, searchTitle](const QString &requestedQuery) {
+        if (!m_redbeamSearchResults || !m_searchWidget) return;
+        QElapsedTimer presentationTimer;
+        presentationTimer.start();
+        m_redbeamSearchResults->clear();
+        const QString query = requestedQuery.trimmed();
+        if (query.size() < 3) {
+            searchTitle->setText(i18n("Search current PDF"));
+            return;
+        }
+        int displayedCount = 0;
+        int totalCount = 0;
+        if (m_redbeamProjectSession && !m_redbeamProjectDocumentId.isEmpty()) {
+            const RedbeamQueryResult indexed = m_redbeamProjectSession->queries()->execute(
+                {RedbeamQueryType::SearchProject,
+                 {{QStringLiteral("text"), query},
+                  {QStringLiteral("documentId"), m_redbeamProjectDocumentId},
+                  {QStringLiteral("limit"), 60}}});
+            if (indexed.ok) {
+                const QJsonArray matches = indexed.data.value(QStringLiteral("matches")).toArray();
+                for (const QJsonValue &value : matches) {
+                    const QJsonObject match = value.toObject();
+                    QString excerpt = match.value(QStringLiteral("snippet")).toString();
+                    excerpt.replace(QStringLiteral("<b>"), QString()).replace(QStringLiteral("</b>"), QString());
+                    auto *item = new QListWidgetItem(m_redbeamSearchResults);
+                    item->setData(Qt::UserRole, match.value(QStringLiteral("pageNumber")).toInt());
+                    item->setData(Qt::UserRole + 1, excerpt);
+                    item->setData(Qt::UserRole + 2, query);
+                    item->setData(Qt::UserRole + 3, 1);
+                    item->setData(Qt::UserRole + 4, true);
+                    item->setToolTip(excerpt);
+                    ++displayedCount;
+                }
+                totalCount = matches.size();
+            }
+        }
+        if (totalCount == 0) {
+            auto *item = new QListWidgetItem(i18n("No matches in this PDF"), m_redbeamSearchResults);
+            item->setFlags(Qt::NoItemFlags);
+            item->setSizeHint(QSize(0, 36));
+            searchTitle->setText(i18n("0 results"));
+        } else if (displayedCount < totalCount) {
+            searchTitle->setText(i18n("Showing %1 of %2", displayedCount, totalCount));
+        } else {
+            searchTitle->setText(i18np("%1 result", "%1 results", totalCount));
+        }
+        redbeamPartUiLog(QStringLiteral("search-sidebar queryLength=%1 results=%2 durationMs=%3 indexed=%4")
+                             .arg(query.size())
+                             .arg(totalCount)
+                             .arg(presentationTimer.elapsed())
+                             .arg(m_redbeamProjectSession && !m_redbeamProjectDocumentId.isEmpty() ? QStringLiteral("true") : QStringLiteral("false")));
+    };
+    auto *searchPresentationTimer = new QTimer(m_redbeamSearchPanel);
+    searchPresentationTimer->setSingleShot(true);
+    searchPresentationTimer->setInterval(160);
+    connect(searchPresentationTimer, &QTimer::timeout, this, [this, rebuildSearchResults] {
+        if (m_searchWidget) rebuildSearchResults(m_searchWidget->searchText());
+    });
+    if (QLineEdit *searchLineEdit = m_searchWidget->findChild<QLineEdit *>(QStringLiteral("redbeamPdfSearchLineEdit"))) {
+        connect(searchLineEdit, &QLineEdit::textChanged, this, [searchTitle, searchPresentationTimer, rebuildSearchResults](const QString &query) {
+            if (query.trimmed().size() < 3) {
+                searchPresentationTimer->stop();
+                rebuildSearchResults(query);
+                return;
+            }
+            searchTitle->setText(i18n("Searching current PDF…"));
+            searchPresentationTimer->start();
+        });
+    }
+    connect(m_document, &Okular::Document::searchFinished, this, [this, rebuildSearchResults](int searchId, Okular::Document::SearchStatus status) {
+        if (searchId == SW_SEARCH_ID && status != Okular::Document::SearchCancelled && m_searchWidget) {
+            rebuildSearchResults(m_searchWidget->searchText());
+        }
+    });
+    const auto centerSearchResult = [this](QListWidgetItem *item) {
+        if (!item || !item->data(Qt::UserRole).isValid() || !m_document || !m_pageView) return;
+        const int pageIndex = item->data(Qt::UserRole).toInt();
+        const QString query = item->data(Qt::UserRole + 2).toString();
+        const int occurrence = qMax(1, item->data(Qt::UserRole + 3).toInt());
+        const Okular::Page *page = m_document->page(pageIndex);
+        if (!page || query.isEmpty()) return;
+        std::unique_ptr<Okular::RegularAreaRect> lastMatch;
+        for (int index = 0; index < occurrence; ++index) {
+            Okular::RegularAreaRect *found = page->findText(920001,
+                                                            query,
+                                                            lastMatch ? Okular::NextResult : Okular::FromTop,
+                                                            Qt::CaseInsensitive,
+                                                            lastMatch.get());
+            if (!found) break;
+            lastMatch.reset(found);
+        }
+        if (!lastMatch || lastMatch->isEmpty()) {
+            m_document->setViewportPage(pageIndex, nullptr, true);
+            return;
+        }
+        QRectF target;
+        for (const Okular::NormalizedRect &rect : *lastMatch) {
+            const QRectF next(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+            target = target.isNull() ? next : target.united(next);
+        }
+        m_pageView->redbeamAutomationCenterOn(pageIndex, target, 0.0);
+    };
+    connect(m_redbeamSearchResults, &QListWidget::itemActivated, this, centerSearchResult);
+    connect(m_redbeamSearchResults, &QListWidget::itemClicked, this, centerSearchResult);
+    m_sidebar->addItem(m_redbeamSearchPanel,
+                       RedbeamIcons::icon(QStringLiteral("search"), RedbeamIcons::Role::Default),
+                       i18n("Search current PDF"));
 
     m_redbeamScopeStore = new RedbeamScopeStore(this);
 
@@ -979,6 +1465,7 @@ Part::Part(QObject *parent, const QVariantList &args)
     documentPaneLayout->setSpacing(0);
 
     m_pageView = new PageView(documentPane, m_document);
+    m_pageView->setObjectName(QStringLiteral("redbeamDocumentViewport"));
     rightContainer->setFocusProxy(m_pageView);
     QMetaObject::invokeMethod(m_pageView, "setFocus", Qt::QueuedConnection); // usability setting
     //    m_splitter->setFocusProxy(m_pageView);
@@ -990,7 +1477,9 @@ Part::Part(QObject *parent, const QVariantList &args)
     connect(m_document, &Document::error, this, &Part::errorMessage);
     connect(m_document, &Document::warning, this, &Part::warningMessage);
     connect(m_document, &Document::notice, this, &Part::noticeMessage);
+#ifndef REDBEAM_FOCUSED_BUILD
     connect(m_document, &Document::sourceReferenceActivated, this, &Part::slotHandleActivatedSourceReference);
+#endif
     connect(m_pageView.data(), &PageView::fitWindowToPage, this, &Part::fitWindowToPage);
     documentPaneLayout->addWidget(m_pageView);
     m_layers->setPageView(m_pageView);
@@ -1013,6 +1502,9 @@ Part::Part(QObject *parent, const QVariantList &args)
     connect(m_redbeamScopePanel, &RedbeamScopePanel::documentContextHydrated, this, [this](const QString &documentPath, int generation) {
         if (documentPath == realUrl().toDisplayString(QUrl::PreferLocalFile)) {
             redbeamCompleteDocumentContextHydration(documentPath, generation);
+            redbeamSynchronizeProjectPages();
+            redbeamImportLegacyCalibrations();
+            redbeamProjectAllMarkups();
             updateRedbeamScalePresetCombo();
         }
     });
@@ -1120,6 +1612,11 @@ Part::Part(QObject *parent, const QVariantList &args)
 
     // also update the state of the actions in the page view
     m_pageView->updateActionState(false, false);
+
+    // Apply the retired-action policy before any project is attached so the
+    // focused product never exposes upstream-only commands on its welcome or
+    // standalone-document surfaces.
+    setRedbeamWorkspaceMode(RedbeamWorkspaceMode::Classic);
 
     if (m_embedMode == NativeShellMode) {
         m_sidebar->setAutoFillBackground(false);
@@ -1258,7 +1755,7 @@ void Part::setupViewerActions()
 
     QAction *prefs = KStandardAction::preferences(this, SLOT(slotPreferences()), ac);
     if (m_embedMode == NativeShellMode) {
-        prefs->setText(i18n("Configure Okular…"));
+        prefs->setText(i18n("Settings…"));
     } else {
         // TODO: improve this message
         prefs->setText(i18n("Configure Viewer…"));
@@ -1267,9 +1764,9 @@ void Part::setupViewerActions()
     QAction *genPrefs = new QAction(ac);
     ac->addAction(QStringLiteral("options_configure_generators"), genPrefs);
     if (m_embedMode == ViewerWidgetMode) {
-        genPrefs->setText(i18n("Configure Viewer Backends…"));
+        genPrefs->setText(i18n("Viewer rendering settings…"));
     } else {
-        genPrefs->setText(i18n("Configure Backends…"));
+        genPrefs->setText(i18n("PDF rendering settings…"));
     }
     genPrefs->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
     genPrefs->setEnabled(m_document->configurableGenerators() > 0);
@@ -1340,9 +1837,32 @@ void Part::setupViewerActions()
     redbeamScalePreset->setDefaultWidget(m_redbeamScalePresetCombo);
     ac->addAction(QStringLiteral("redbeam_preset_scale"), redbeamScalePreset);
 
+    int redbeamScalePresetIndex = 0;
+    for (const auto &preset : redbeamScalePresetFeetPerDrawingInch()) {
+        QAction *presetAction = ac->addAction(QStringLiteral("redbeam_scale_preset_%1").arg(redbeamScalePresetIndex++));
+        presetAction->setText(i18n("Set Page Scale: %1", preset.first));
+        presetAction->setIcon(RedbeamIcons::icon(QStringLiteral("ruler")));
+        presetAction->setToolTip(i18n("Apply %1 to the current page.", preset.first));
+        presetAction->setProperty("redbeamScalePresetAction", true);
+        presetAction->setProperty("redbeamScalePresetFeetPerDrawingInch", preset.second);
+        connect(presetAction, &QAction::triggered, this, [this, preset]() {
+            if (!m_redbeamScalePresetCombo) {
+                return;
+            }
+            for (int index = 1; index < m_redbeamScalePresetCombo->count(); ++index) {
+                bool ok = false;
+                const double value = m_redbeamScalePresetCombo->itemData(index).toDouble(&ok);
+                if (ok && qAbs(value - preset.second) <= 1e-9) {
+                    slotRedbeamScalePresetSelected(index);
+                    return;
+                }
+            }
+        });
+    }
+
     QAction *redbeamManualCalibration = ac->addAction(QStringLiteral("redbeam_manual_calibration"));
-    redbeamManualCalibration->setText(i18n("Redbeam Manual Calibration"));
-    redbeamManualCalibration->setIcon(QIcon::fromTheme(QStringLiteral("measure")));
+    redbeamManualCalibration->setText(i18n("Set Page Scale: Calibrate from Drawing"));
+    redbeamManualCalibration->setIcon(RedbeamIcons::icon(QStringLiteral("ruler")));
     redbeamManualCalibration->setToolTip(i18n("Draw a calibration line and enter its real-world length for the current page."));
     connect(redbeamManualCalibration, &QAction::triggered, this, [this]() {
         if (!m_pageView || !m_pageView->annotator()) {
@@ -1353,12 +1873,48 @@ void Part::setupViewerActions()
         m_pageView->setFocus();
     });
 
+    struct RedbeamPaletteTool {
+        const char *id;
+        QString label;
+        const char *icon;
+    };
+    const RedbeamPaletteTool redbeamPaletteTools[] = {
+        {"area", i18n("Area Takeoff"), "polygon"},
+        {"linear", i18n("Linear Takeoff"), "direction"},
+        {"count", i18n("Count Takeoff"), "crosshair"},
+        {"cutout", i18n("Cutout"), "rectangle-selection"},
+        {"highlight", i18n("Highlight"), "highlighter"},
+        {"callout", i18n("Callout"), "comment"},
+    };
+    QAction *redbeamPanTool = ac->addAction(QStringLiteral("redbeam_tool_pan"));
+    redbeamPanTool->setText(i18n("Pan Tool"));
+    redbeamPanTool->setIcon(RedbeamIcons::icon(QStringLiteral("move")));
+    connect(redbeamPanTool, &QAction::triggered, this, [this]() {
+        if (QAction *pan = actionCollection()->action(QStringLiteral("mouse_drag"))) pan->trigger();
+    });
+    for (const RedbeamPaletteTool &tool : redbeamPaletteTools) {
+        const QString toolId = QString::fromLatin1(tool.id);
+        QAction *toolAction = ac->addAction(QStringLiteral("redbeam_tool_%1").arg(toolId));
+        toolAction->setText(tool.label);
+        toolAction->setIcon(RedbeamIcons::icon(QString::fromLatin1(tool.icon)));
+        toolAction->setToolTip(i18n("Activate %1 for the current scope.", tool.label));
+        connect(toolAction, &QAction::triggered, this, [this, toolId]() {
+            if (!m_redbeamScopePanel) return;
+            const QString scopeId = m_redbeamScopePanel->activeScopeId();
+            if (scopeId.isEmpty()) {
+                displayInfoMessage(i18n("Select a scope before choosing a scope tool."), KMessageWidget::Information, 2500);
+                return;
+            }
+            m_redbeamScopePanel->activateWorkspaceTool(scopeId, toolId);
+        });
+    }
+
     QWidgetAction *pageno = new QWidgetAction(ac);
     pageno->setText(i18n("Page Number"));
     pageno->setDefaultWidget(m_pageNumberTool);
     ac->addAction(QStringLiteral("page_number"), pageno);
 
-    QAction *configureColorModes = new QAction(i18nc("@action", "Configure Color Modes…"), ac);
+    QAction *configureColorModes = new QAction(i18nc("@action", "Accessibility color settings…"), ac);
     ac->addAction(QStringLiteral("options_configure_color_modes"), configureColorModes);
     configureColorModes->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
     connect(configureColorModes, &QAction::triggered, this, &Part::slotAccessibilityPreferences);
@@ -1427,6 +1983,12 @@ void Part::setupActions()
         widget()->addAction(m_commandPalette);
     }
     connect(m_commandPalette, &QAction::triggered, this, &Part::slotShowCommandPalette);
+
+    QAction *redbeamSettings = ac->addAction(QStringLiteral("redbeam_settings"));
+    redbeamSettings->setText(i18n("Settings…"));
+    redbeamSettings->setIcon(QIcon::fromTheme(QStringLiteral("settings-configure")));
+    redbeamSettings->setToolTip(i18n("Open REDBEAM Settings"));
+    connect(redbeamSettings, &QAction::triggered, this, &Part::slotPreferences);
 
     m_save = KStandardAction::save(this, [this] { saveFile(); }, ac);
 
@@ -1535,7 +2097,7 @@ void Part::setupActions()
     eraseDrawingAction->setIcon(QIcon::fromTheme(QStringLiteral("draw-eraser-delete-objects")));
     eraseDrawingAction->setEnabled(false);
 
-    QAction *configureAnnotations = new QAction(i18n("Configure Annotations…"), ac);
+    QAction *configureAnnotations = new QAction(i18n("Takeoff defaults…"), ac);
     ac->addAction(QStringLiteral("options_configure_annotations"), configureAnnotations);
     configureAnnotations->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
     connect(configureAnnotations, &QAction::triggered, this, &Part::slotAnnotationPreferences);
@@ -1612,7 +2174,11 @@ bool Part::openDocument(const QUrl &url, uint page)
 
 void Part::startPresentation()
 {
+#ifdef REDBEAM_FOCUSED_BUILD
+    return;
+#else
     m_cliPresentation = true;
+#endif
 }
 
 QStringList Part::supportedMimeTypes() const
@@ -1689,6 +2255,629 @@ QWidget *Part::getSideContainer() const
     return m_sidebar->getSideContainer();
 }
 
+void Part::attachRedbeamProject(RedbeamProjectSession *session,
+                                const QString &documentId,
+                                const QString &windowId,
+                                RedbeamWindowRole role)
+{
+    if (m_redbeamProjectSession) {
+        disconnect(m_redbeamProjectSession, nullptr, this, nullptr);
+    }
+    m_redbeamProjectSession = session;
+    m_redbeamProjectDocumentId = documentId;
+    m_redbeamProjectWindowId = windowId;
+    m_redbeamProjectWindowRole = role;
+    if (m_redbeamScopeStore) {
+        m_redbeamScopeStore->attachProjectSession(session);
+    }
+
+    if (m_pageView) {
+        m_pageView->setProperty("redbeamProjectSession", QVariant::fromValue(static_cast<QObject *>(session)));
+        m_pageView->setProperty("redbeamProjectId", session ? session->projectId() : QString());
+        m_pageView->setProperty("redbeamProjectDocumentId", documentId);
+        m_pageView->setProperty("redbeamProjectWindowId", windowId);
+        m_pageView->setProperty("redbeamProjectWindowRole", role == RedbeamWindowRole::Context ? QStringLiteral("context") : QStringLiteral("project"));
+    }
+
+    if (session) {
+        connect(session, &RedbeamProjectSession::projectChanged, this, [this](const QString &entityType, const QString &) {
+            if (entityType == QLatin1String("markup") || entityType == QLatin1String("scope") || entityType == QLatin1String("calibration")
+                || entityType == QLatin1String("change_set")) {
+                if (m_pageView) {
+                    m_pageView->update();
+                }
+                if ((entityType == QLatin1String("markup") || entityType == QLatin1String("change_set")) && !m_redbeamProjectingMarkups) {
+                    QTimer::singleShot(0, this, [this] { redbeamProjectAllMarkups(); });
+                }
+            }
+        });
+        redbeamSynchronizeProjectPages();
+    }
+}
+
+void Part::detachRedbeamProject()
+{
+    if (m_redbeamProjectSession) {
+        disconnect(m_redbeamProjectSession, nullptr, this, nullptr);
+    }
+    m_redbeamProjectSession.clear();
+    m_redbeamProjectDocumentId.clear();
+    m_redbeamProjectWindowId.clear();
+    m_redbeamProjectWindowRole = RedbeamWindowRole::Project;
+    m_redbeamKnownMarkupIds.clear();
+    if (m_redbeamScopeStore) {
+        m_redbeamScopeStore->attachProjectSession(nullptr);
+    }
+    if (m_pageView) {
+        m_pageView->setProperty("redbeamProjectSession", QVariant());
+        m_pageView->setProperty("redbeamProjectId", QString());
+        m_pageView->setProperty("redbeamProjectDocumentId", QString());
+        m_pageView->setProperty("redbeamProjectWindowId", QString());
+        m_pageView->setProperty("redbeamProjectWindowRole", QString());
+    }
+}
+
+QString Part::redbeamDocumentId() const
+{
+    return m_redbeamProjectDocumentId;
+}
+
+QString Part::redbeamWindowId() const
+{
+    return m_redbeamProjectWindowId;
+}
+
+RedbeamWindowRole Part::redbeamWindowRole() const
+{
+    return m_redbeamProjectWindowRole;
+}
+
+QWidget *Part::redbeamScopeWorkspaceWidget() const
+{
+    return m_redbeamScopePanel;
+}
+
+void Part::setRedbeamWorkspaceMode(RedbeamWorkspaceMode mode)
+{
+    m_redbeamWorkspaceMode = mode;
+    const bool workspace = mode != RedbeamWorkspaceMode::Classic;
+    if (workspace && m_redbeamProjectSession) {
+        // A project PDF is a read-only source. REDBEAM geometry and calibration
+        // are durable in project.db and exported copies are artifacts; neither
+        // an autosave nor the generic Okular save path may overwrite the source.
+        redbeamDisarmAutosave(QStringLiteral("project-sidecar-authority"));
+        KParts::ReadWritePart::setModified(false);
+        if (m_save) m_save->setEnabled(false);
+        if (m_saveAs) m_saveAs->setEnabled(false);
+    }
+    if (m_redbeamScopeHud) {
+        m_redbeamScopeHud->setWorkspaceHidden(workspace);
+    }
+    if (m_bottomBar) {
+        m_bottomBar->setVisible(!workspace);
+    }
+    if (m_redbeamScopePanel && workspace) {
+        m_redbeamScopePanel->setMinimumWidth(0);
+        m_redbeamScopePanel->setMaximumWidth(QWIDGETSIZE_MAX);
+    }
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->setWorkspacePresentation(workspace);
+    }
+    const QStringList retiredActions{
+        QStringLiteral("get_new_stuff"),
+        QStringLiteral("import_ps"),
+        QStringLiteral("file_share"),
+        QStringLiteral("presentation"),
+        QStringLiteral("presentation_play_pause"),
+        QStringLiteral("presentation_erase_drawings"),
+        QStringLiteral("switch_blackscreen_mode"),
+        QStringLiteral("add_digital_signature"),
+        QStringLiteral("speak_document"),
+        QStringLiteral("speak_from_current_page"),
+        QStringLiteral("speak_current_page"),
+        QStringLiteral("speak_stop_all"),
+        QStringLiteral("speak_pause_resume"),
+        QStringLiteral("help_about_backend"),
+        QStringLiteral("options_configure"),
+        QStringLiteral("options_configure_generators"),
+        QStringLiteral("options_configure_color_modes"),
+        QStringLiteral("options_configure_annotations"),
+        QStringLiteral("colorscheme_menu"),
+    };
+    for (const QString &actionName : retiredActions) {
+        if (QAction *action = actionCollection()->action(actionName)) {
+            action->setVisible(false);
+            action->setEnabled(false);
+        }
+    }
+    if (workspace && m_pageView) {
+        auto *settings = RedbeamSettingsService::instance();
+        m_pageView->setRedbeamInputDeviceMode(settings->value(QStringLiteral("input.deviceMode")).toString());
+        m_pageView->setRedbeamReducedMotion(settings->value(QStringLiteral("accessibility.reducedMotion")).toBool());
+    }
+}
+
+void Part::applyRedbeamApplicationSetting(const QString &settingId, const QVariant &value)
+{
+    if (m_pageView && settingId == QLatin1String("input.deviceMode")) {
+        m_pageView->setRedbeamInputDeviceMode(value.toString());
+    }
+    if (m_pageView && settingId == QLatin1String("accessibility.reducedMotion")) {
+        m_pageView->setRedbeamReducedMotion(value.toBool());
+    }
+    if (m_redbeamScopePanel && settingId == QLatin1String("appearance.dimPageContent")) {
+        m_redbeamScopePanel->refreshScopeViews();
+    }
+    Okular::Settings::self()->load();
+    Okular::SettingsCore::self()->load();
+    slotNewConfig();
+}
+
+bool Part::openRedbeamSettingsRoute(const QString &categoryId, const QString &settingId)
+{
+    if (!widget()) return false;
+#ifndef REDBEAM_FOCUSED_BUILD
+    if (m_redbeamWorkspaceMode == RedbeamWorkspaceMode::Classic) return false;
+#endif
+    QWidget *window = widget()->window();
+    if (!window) return false;
+    return QMetaObject::invokeMethod(window,
+                                     "openSettings",
+                                     Qt::DirectConnection,
+                                     Q_ARG(QString, categoryId),
+                                     Q_ARG(QString, settingId));
+}
+
+void Part::setRedbeamActiveScope(const QString &scopeId)
+{
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->setActiveScopeId(scopeId);
+    }
+}
+
+void Part::activateRedbeamTool(const QString &scopeId, const QString &toolId)
+{
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->activateWorkspaceTool(scopeId, toolId);
+    }
+}
+
+QString Part::createRedbeamScope(const QString &label, const QString &scopeType)
+{
+    if (!m_redbeamScopeStore || label.trimmed().isEmpty()) return {};
+    QString productType = QStringLiteral("Baffle");
+    if (scopeType == QLatin1String("baffle_cassette")) productType = QStringLiteral("Baffle Cassette");
+    else if (scopeType == QLatin1String("panels")) productType = QStringLiteral("Panels");
+    else if (scopeType == QLatin1String("planks")) productType = QStringLiteral("Planks");
+    else if (scopeType == QLatin1String("custom_assembly")) productType = QStringLiteral("Custom Assembly");
+    return m_redbeamScopeStore->addScope(label, productType).id;
+}
+
+bool Part::openRedbeamScopeEditor(const QString &scopeId)
+{
+    if (!m_redbeamScopePanel || scopeId.isEmpty()) return false;
+    m_redbeamScopePanel->setActiveScopeId(scopeId);
+    return QMetaObject::invokeMethod(m_redbeamScopePanel, "popOut", Qt::QueuedConnection);
+}
+
+double Part::redbeamZoomPercent() const
+{
+    if (!m_pageView) return 100.0;
+    return m_pageView->redbeamAutomationViewportState().value(QStringLiteral("zoomFactor")).toDouble(1.0) * 100.0;
+}
+
+void Part::redbeamSynchronizeProjectPages()
+{
+    if (!m_redbeamProjectSession || !m_document || m_redbeamProjectDocumentId.isEmpty() || m_document->pages() == 0) {
+        return;
+    }
+    QList<RedbeamPageDescriptor> descriptors;
+    descriptors.reserve(static_cast<qsizetype>(m_document->pages()));
+    for (uint index = 0; index < m_document->pages(); ++index) {
+        const Okular::Page *page = m_document->page(static_cast<int>(index));
+        if (!page) {
+            continue;
+        }
+        RedbeamPageDescriptor descriptor;
+        descriptor.pageNumber = static_cast<int>(index);
+        descriptor.label = page->label();
+        descriptor.widthPdfPoints = page->width();
+        descriptor.heightPdfPoints = page->height();
+        descriptor.rotation = static_cast<int>(page->orientation());
+        descriptor.nativeTextAvailable = page->hasTextPage() && !page->text().trimmed().isEmpty();
+        descriptors.append(descriptor);
+    }
+    QString error;
+    if (!m_redbeamProjectSession->synchronizeDocumentPages(m_redbeamProjectDocumentId, descriptors, nullptr, &error)) {
+        qWarning() << "REDBEAM could not synchronize project pages:" << error;
+        return;
+    }
+    if (!m_redbeamTextIndexTimer) {
+        m_redbeamTextIndexTimer = new QTimer(this);
+        m_redbeamTextIndexTimer->setInterval(0);
+        connect(m_redbeamTextIndexTimer, &QTimer::timeout, this, &Part::redbeamProcessNextTextIndex);
+    }
+    if (!m_redbeamTextIndexJobId.isEmpty()) {
+        m_redbeamProjectSession->jobs()->update(m_redbeamTextIndexJobId,
+                                                QStringLiteral("cancelled"),
+                                                0.0,
+                                                {{QStringLiteral("reason"), QStringLiteral("document-changed")}});
+    }
+    m_redbeamTextIndexQueue.clear();
+    for (uint index = 0; index < m_document->pages(); ++index) {
+        const Okular::Page *page = m_document->page(static_cast<int>(index));
+        if (page && page->hasTextPage()) m_redbeamTextIndexQueue.append(static_cast<int>(index));
+    }
+    m_redbeamTextIndexTotal = m_redbeamTextIndexQueue.size();
+    m_redbeamTextIndexJobId.clear();
+    if (m_redbeamTextIndexTotal > 0) {
+        m_redbeamTextIndexJobId = m_redbeamProjectSession->jobs()->create(
+            QStringLiteral("native_text_index"),
+            {{QStringLiteral("documentId"), m_redbeamProjectDocumentId}, {QStringLiteral("pageCount"), m_redbeamTextIndexTotal}});
+        if (!m_redbeamTextIndexJobId.isEmpty()) {
+            m_redbeamProjectSession->jobs()->update(m_redbeamTextIndexJobId, QStringLiteral("running"), 0.0, {});
+        }
+        m_redbeamTextIndexTimer->start();
+    }
+}
+
+void Part::redbeamProcessNextTextIndex()
+{
+    if (!m_redbeamProjectSession || !m_document || m_redbeamTextIndexQueue.isEmpty()) {
+        if (m_redbeamTextIndexTimer) m_redbeamTextIndexTimer->stop();
+        if (m_redbeamProjectSession && !m_redbeamTextIndexJobId.isEmpty()) {
+            m_redbeamProjectSession->jobs()->update(m_redbeamTextIndexJobId,
+                                                    QStringLiteral("completed"),
+                                                    1.0,
+                                                    {{QStringLiteral("indexedPages"), m_redbeamTextIndexTotal}});
+        }
+        m_redbeamTextIndexJobId.clear();
+        m_redbeamTextIndexTotal = 0;
+        return;
+    }
+    const int pageNumber = m_redbeamTextIndexQueue.takeFirst();
+    redbeamIndexAvailablePageText(pageNumber);
+    if (!m_redbeamTextIndexJobId.isEmpty() && m_redbeamTextIndexTotal > 0) {
+        const int completed = m_redbeamTextIndexTotal - m_redbeamTextIndexQueue.size();
+        m_redbeamProjectSession->jobs()->update(m_redbeamTextIndexJobId,
+                                                QStringLiteral("running"),
+                                                static_cast<double>(completed) / m_redbeamTextIndexTotal,
+                                                {{QStringLiteral("indexedPages"), completed}});
+    }
+}
+
+void Part::redbeamIndexAvailablePageText(int pageNumber)
+{
+    if (!m_redbeamProjectSession || !m_document || m_redbeamProjectDocumentId.isEmpty() || pageNumber < 0
+        || pageNumber >= static_cast<int>(m_document->pages())) {
+        return;
+    }
+    const Okular::Page *page = m_document->page(pageNumber);
+    if (!page || !page->hasTextPage()) {
+        return;
+    }
+    QString error;
+    const QString pageIdValue = m_redbeamProjectSession->pageId(m_redbeamProjectDocumentId, pageNumber, &error);
+    if (pageIdValue.isEmpty() || !m_redbeamProjectSession->indexPageText(m_redbeamProjectDocumentId, pageIdValue, page->text(), &error)) {
+        qWarning() << "REDBEAM could not index project page text:" << error;
+    }
+}
+
+double Part::redbeamProjectCalibrationForPage(int pageNumber, QString *pageIdValue) const
+{
+    if (!m_redbeamProjectSession || m_redbeamProjectDocumentId.isEmpty()) {
+        return 0.0;
+    }
+    const RedbeamQueryResult navigation = m_redbeamProjectSession->queries()->execute(
+        {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), m_redbeamProjectDocumentId}}});
+    if (!navigation.ok) {
+        return 0.0;
+    }
+    const QJsonArray pages = navigation.data.value(QStringLiteral("pages")).toArray();
+    for (const QJsonValue &value : pages) {
+        const QJsonObject page = value.toObject();
+        if (page.value(QStringLiteral("pageNumber")).toInt(-1) == pageNumber) {
+            if (pageIdValue) {
+                *pageIdValue = page.value(QStringLiteral("id")).toString();
+            }
+            return page.value(QStringLiteral("feetPerPdfPoint")).toDouble();
+        }
+    }
+    return 0.0;
+}
+
+void Part::redbeamPersistProjectCalibration(int pageNumber, double feetPerPdfPoint, const QString &source, RedbeamCommandOrigin origin)
+{
+    if (!m_redbeamProjectSession || m_redbeamProjectDocumentId.isEmpty() || feetPerPdfPoint <= 0.0) {
+        return;
+    }
+    QString pageIdValue;
+    redbeamProjectCalibrationForPage(pageNumber, &pageIdValue);
+    if (pageIdValue.isEmpty()) {
+        redbeamSynchronizeProjectPages();
+        pageIdValue = m_redbeamProjectSession->pageId(m_redbeamProjectDocumentId, pageNumber);
+    }
+    if (pageIdValue.isEmpty()) {
+        return;
+    }
+    const RedbeamCommandResult saved = m_redbeamProjectSession->commands()->execute(
+        {RedbeamCommandType::SetPageCalibration,
+         {{QStringLiteral("documentId"), m_redbeamProjectDocumentId},
+          {QStringLiteral("pageId"), pageIdValue},
+          {QStringLiteral("feetPerPdfPoint"), feetPerPdfPoint},
+          {QStringLiteral("source"), source}},
+         origin,
+         QStringLiteral("viewer"),
+         {}});
+    if (!saved.ok) {
+        qWarning() << "REDBEAM could not persist project calibration:" << saved.errorCode << saved.errorMessage;
+    }
+}
+
+void Part::redbeamImportLegacyCalibrations()
+{
+    if (!m_redbeamProjectSession || !m_document || m_redbeamProjectDocumentId.isEmpty()) {
+        return;
+    }
+    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+    for (uint index = 0; index < m_document->pages(); ++index) {
+        const int pageNumber = static_cast<int>(index);
+        const double projectValue = redbeamProjectCalibrationForPage(pageNumber);
+        const double legacyValue = redbeamPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber);
+        if (projectValue > 0.0) {
+            if (legacyValue > 0.0) {
+                const QByteArray evidence = QStringLiteral("%1|%2|%3")
+                                                .arg(pageNumber)
+                                                .arg(projectValue, 0, 'g', 17)
+                                                .arg(legacyValue, 0, 'g', 17)
+                                                .toUtf8();
+                const bool conflict = !qFuzzyCompare(projectValue, legacyValue);
+                m_redbeamProjectSession->recordLegacyImportReport(
+                    m_redbeamProjectDocumentId,
+                    QStringLiteral("legacy-calibration"),
+                    QString::fromLatin1(QCryptographicHash::hash(evidence, QCryptographicHash::Sha256).toHex()),
+                    conflict ? QStringLiteral("conflict") : QStringLiteral("ignored"),
+                    {{QStringLiteral("summary"),
+                      conflict ? QStringLiteral("A legacy page calibration differs from the authoritative project database value.")
+                               : QStringLiteral("The legacy page calibration matches the authoritative project database value.")},
+                     {QStringLiteral("pageNumber"), pageNumber},
+                     {QStringLiteral("projectFeetPerPdfPoint"), projectValue},
+                     {QStringLiteral("legacyFeetPerPdfPoint"), legacyValue}});
+            }
+            redbeamSetPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber, projectValue, QStringLiteral("project-database"));
+            if (m_redbeamScopePanel) {
+                m_redbeamScopePanel->setPageCalibrationFeetPerPdfPoint(pageNumber, projectValue, QStringLiteral("project-database"));
+            }
+            continue;
+        }
+        if (legacyValue > 0.0) {
+            redbeamPersistProjectCalibration(pageNumber, legacyValue, QStringLiteral("legacy-import"), RedbeamCommandOrigin::Import);
+            const QByteArray evidence = QStringLiteral("%1|%2").arg(pageNumber).arg(legacyValue, 0, 'g', 17).toUtf8();
+            m_redbeamProjectSession->recordLegacyImportReport(
+                m_redbeamProjectDocumentId,
+                QStringLiteral("legacy-calibration"),
+                QString::fromLatin1(QCryptographicHash::hash(evidence, QCryptographicHash::Sha256).toHex()),
+                QStringLiteral("imported"),
+                {{QStringLiteral("summary"), QStringLiteral("Imported a legacy page calibration because the project database had no value.")},
+                 {QStringLiteral("pageNumber"), pageNumber},
+                 {QStringLiteral("feetPerPdfPoint"), legacyValue}});
+        }
+    }
+}
+
+void Part::redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes)
+{
+    if (m_redbeamProjectingMarkups || !m_redbeamProjectSession || !m_document || !m_redbeamScopeStore || m_redbeamProjectDocumentId.isEmpty()
+        || pageNumber < 0 || pageNumber >= static_cast<int>(m_document->pages())) {
+        return;
+    }
+    if (m_redbeamScopePanel) {
+        QString hydrationReason;
+        if (!m_redbeamScopePanel->isDocumentContextHydrated(realUrl().toDisplayString(QUrl::PreferLocalFile), &hydrationReason)) {
+            return;
+        }
+    }
+    const Okular::Page *page = m_document->page(pageNumber);
+    if (!page) {
+        return;
+    }
+    const QString pageIdValue = m_redbeamProjectSession->pageId(m_redbeamProjectDocumentId, pageNumber);
+    if (pageIdValue.isEmpty()) {
+        return;
+    }
+
+    const RedbeamQueryResult projection = m_redbeamProjectSession->queries()->execute(
+        {RedbeamQueryType::PageMarkupProjection, {{QStringLiteral("pageId"), pageIdValue}}});
+    if (!projection.ok) {
+        return;
+    }
+    QSet<QString> existingIds;
+    QHash<QString, QJsonObject> existingById;
+    for (const QJsonValue &value : projection.data.value(QStringLiteral("markups")).toArray()) {
+        const QJsonObject markup = value.toObject();
+        existingIds.insert(markup.value(QStringLiteral("id")).toString());
+        existingById.insert(markup.value(QStringLiteral("id")).toString(), markup);
+    }
+
+    QScopedValueRollback<bool> projectingGuard(m_redbeamProjectingMarkups, true);
+    QSet<QString> currentIds;
+    QJsonArray legacySnapshot;
+    for (Okular::Annotation *annotation : page->annotations()) {
+        if (!RedbeamAnnotationAdapter::isManaged(annotation)) {
+            continue;
+        }
+        const QString id = RedbeamAnnotationAdapter::markupId(annotation, m_redbeamProjectSession->projectId());
+        if (id.isEmpty()) {
+            continue;
+        }
+        currentIds.insert(id);
+        legacySnapshot.append(QJsonObject{{QStringLiteral("id"), id},
+                                          {QStringLiteral("scopeId"), RedbeamAnnotationAdapter::scopeId(annotation, m_redbeamScopeStore->scopes())},
+                                          {QStringLiteral("kind"), RedbeamAnnotationAdapter::kind(annotation)},
+                                          {QStringLiteral("geometry"), RedbeamAnnotationAdapter::geometry(annotation)},
+                                          {QStringLiteral("style"), RedbeamAnnotationAdapter::style(annotation)},
+                                          {QStringLiteral("content"), RedbeamAnnotationAdapter::content(annotation)}});
+    }
+
+    if (!allowDeletes && !existingIds.isEmpty() && !legacySnapshot.isEmpty()) {
+        bool equivalent = currentIds == existingIds;
+        if (equivalent) {
+            for (const QJsonValue &value : std::as_const(legacySnapshot)) {
+                const QJsonObject legacy = value.toObject();
+                const QJsonObject project = existingById.value(legacy.value(QStringLiteral("id")).toString());
+                if (legacy.value(QStringLiteral("geometry")) != project.value(QStringLiteral("geometry"))
+                    || legacy.value(QStringLiteral("style")) != project.value(QStringLiteral("style"))
+                    || legacy.value(QStringLiteral("content")) != project.value(QStringLiteral("content"))) {
+                    equivalent = false;
+                    break;
+                }
+            }
+        }
+        const QByteArray evidence = QJsonDocument(legacySnapshot).toJson(QJsonDocument::Compact);
+        m_redbeamProjectSession->recordLegacyImportReport(
+            m_redbeamProjectDocumentId,
+            QStringLiteral("embedded-v3-or-settings-markups"),
+            QString::fromLatin1(QCryptographicHash::hash(evidence, QCryptographicHash::Sha256).toHex()),
+            equivalent ? QStringLiteral("ignored") : QStringLiteral("conflict"),
+            {{QStringLiteral("summary"),
+              equivalent ? QStringLiteral("Legacy markups match project.db and were ignored by precedence.")
+                         : QStringLiteral("Legacy markups differ from project.db. Project data was kept and the legacy source was staged for review.")},
+             {QStringLiteral("pageNumber"), pageNumber},
+             {QStringLiteral("projectMarkupCount"), existingIds.size()},
+             {QStringLiteral("legacyMarkupCount"), legacySnapshot.size()}});
+        m_redbeamKnownMarkupIds.insert(pageNumber, existingIds);
+        return;
+    }
+
+    for (Okular::Annotation *annotation : page->annotations()) {
+        if (!RedbeamAnnotationAdapter::isManaged(annotation)) continue;
+        const QString id = RedbeamAnnotationAdapter::markupId(annotation, m_redbeamProjectSession->projectId());
+        if (id.isEmpty()) continue;
+        RedbeamCommand command;
+        command.origin = allowDeletes ? RedbeamCommandOrigin::Manual : RedbeamCommandOrigin::Import;
+        command.actorId = allowDeletes ? QStringLiteral("viewer") : QStringLiteral("legacy-annotation-import");
+        if (existingIds.contains(id)) {
+            command.type = RedbeamCommandType::UpdateMarkup;
+            command.payload = {{QStringLiteral("markupId"), id},
+                               {QStringLiteral("geometry"), RedbeamAnnotationAdapter::geometry(annotation)},
+                               {QStringLiteral("style"), RedbeamAnnotationAdapter::style(annotation)},
+                               {QStringLiteral("content"), RedbeamAnnotationAdapter::content(annotation)}};
+        } else {
+            command.type = RedbeamCommandType::CreateMarkup;
+            command.payload = {{QStringLiteral("id"), id},
+                               {QStringLiteral("documentId"), m_redbeamProjectDocumentId},
+                               {QStringLiteral("pageId"), pageIdValue},
+                               {QStringLiteral("scopeId"), RedbeamAnnotationAdapter::scopeId(annotation, m_redbeamScopeStore->scopes())},
+                               {QStringLiteral("kind"), RedbeamAnnotationAdapter::kind(annotation)},
+                               {QStringLiteral("geometry"), RedbeamAnnotationAdapter::geometry(annotation)},
+                               {QStringLiteral("style"), RedbeamAnnotationAdapter::style(annotation)},
+                               {QStringLiteral("content"), RedbeamAnnotationAdapter::content(annotation)}};
+        }
+        const RedbeamCommandResult result = m_redbeamProjectSession->commands()->execute(command);
+        if (!result.ok) {
+            qWarning() << "REDBEAM could not synchronize markup:" << result.errorCode << result.errorMessage;
+        }
+    }
+
+    if (!allowDeletes && existingIds.isEmpty() && !legacySnapshot.isEmpty()) {
+        const QByteArray evidence = QJsonDocument(legacySnapshot).toJson(QJsonDocument::Compact);
+        m_redbeamProjectSession->recordLegacyImportReport(
+            m_redbeamProjectDocumentId,
+            QStringLiteral("embedded-v3-or-settings-markups"),
+            QString::fromLatin1(QCryptographicHash::hash(evidence, QCryptographicHash::Sha256).toHex()),
+            QStringLiteral("imported"),
+            {{QStringLiteral("summary"), QStringLiteral("Imported legacy markups because project.db had no markup state for this page.")},
+             {QStringLiteral("pageNumber"), pageNumber},
+             {QStringLiteral("legacyMarkupCount"), legacySnapshot.size()}});
+    }
+
+    if (allowDeletes) {
+        const QSet<QString> previouslyKnown = m_redbeamKnownMarkupIds.value(pageNumber);
+        for (const QString &id : previouslyKnown) {
+            if (!currentIds.contains(id)) {
+                const RedbeamCommandResult removed = m_redbeamProjectSession->commands()->execute(
+                    {RedbeamCommandType::DeleteMarkup,
+                     {{QStringLiteral("markupId"), id}},
+                     RedbeamCommandOrigin::Manual,
+                     QStringLiteral("viewer"),
+                     {}});
+                if (!removed.ok) {
+                    qWarning() << "REDBEAM could not soft-delete markup:" << removed.errorCode << removed.errorMessage;
+                }
+            }
+        }
+    }
+    m_redbeamKnownMarkupIds.insert(pageNumber, currentIds);
+}
+
+void Part::redbeamProjectMarkupsOntoPage(int pageNumber)
+{
+    if (m_redbeamProjectingMarkups || !m_redbeamProjectSession || !m_document || m_redbeamProjectDocumentId.isEmpty() || pageNumber < 0
+        || pageNumber >= static_cast<int>(m_document->pages())) {
+        return;
+    }
+    const QString pageIdValue = m_redbeamProjectSession->pageId(m_redbeamProjectDocumentId, pageNumber);
+    const Okular::Page *page = m_document->page(pageNumber);
+    if (pageIdValue.isEmpty() || !page) {
+        return;
+    }
+    const RedbeamQueryResult projection = m_redbeamProjectSession->queries()->execute(
+        {RedbeamQueryType::PageMarkupProjection, {{QStringLiteral("pageId"), pageIdValue}}});
+    if (!projection.ok) {
+        return;
+    }
+
+    QHash<QString, Okular::Annotation *> current;
+    for (Okular::Annotation *annotation : page->annotations()) {
+        if (RedbeamAnnotationAdapter::isManaged(annotation)) {
+            current.insert(RedbeamAnnotationAdapter::markupId(annotation, m_redbeamProjectSession->projectId()), annotation);
+        }
+    }
+
+    QScopedValueRollback<bool> projectingGuard(m_redbeamProjectingMarkups, true);
+    QSet<QString> activeIds;
+    for (const QJsonValue &value : projection.data.value(QStringLiteral("markups")).toArray()) {
+        const QJsonObject record = value.toObject();
+        const QString id = record.value(QStringLiteral("id")).toString();
+        activeIds.insert(id);
+        Okular::Annotation *existing = current.value(id, nullptr);
+        const bool differs = existing
+            && (RedbeamAnnotationAdapter::geometry(existing) != record.value(QStringLiteral("geometry")).toObject()
+                || RedbeamAnnotationAdapter::style(existing) != record.value(QStringLiteral("style")).toObject()
+                || RedbeamAnnotationAdapter::content(existing) != record.value(QStringLiteral("content")).toObject());
+        if (differs) {
+            m_document->removePageAnnotation(pageNumber, existing);
+            existing = nullptr;
+        }
+        if (!existing) {
+            if (Okular::Annotation *annotation = RedbeamAnnotationAdapter::fromProjectRecord(record)) {
+                m_document->addPageAnnotation(pageNumber, annotation);
+            }
+        }
+    }
+
+    for (auto iterator = current.begin(); iterator != current.end(); ++iterator) {
+        if (!activeIds.contains(iterator.key())) {
+            m_document->removePageAnnotation(pageNumber, iterator.value());
+        }
+    }
+    m_redbeamKnownMarkupIds.insert(pageNumber, activeIds);
+}
+
+void Part::redbeamProjectAllMarkups()
+{
+    if (!m_redbeamProjectSession || !m_document || m_redbeamProjectDocumentId.isEmpty()) {
+        return;
+    }
+    for (uint pageNumber = 0; pageNumber < m_document->pages(); ++pageNumber) {
+        redbeamSynchronizePageMarkups(static_cast<int>(pageNumber), false);
+        redbeamProjectMarkupsOntoPage(static_cast<int>(pageNumber));
+    }
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->refreshScopeViews();
+    }
+}
+
 bool Part::activateTabIfAlreadyOpenFile() const
 {
     return Okular::Settings::self()->switchToTabIfOpen();
@@ -1696,6 +2885,13 @@ bool Part::activateTabIfAlreadyOpenFile() const
 
 void Part::setModified(bool modified)
 {
+    if (m_redbeamProjectSession && m_redbeamWorkspaceMode != RedbeamWorkspaceMode::Classic) {
+        KParts::ReadWritePart::setModified(false);
+        if (m_redbeamAutosaveTimer) m_redbeamAutosaveTimer->stop();
+        if (m_save) m_save->setEnabled(false);
+        if (m_saveAs) m_saveAs->setEnabled(false);
+        return;
+    }
     KParts::ReadWritePart::setModified(modified);
 
     if (modified) {
@@ -1834,6 +3030,7 @@ void Part::setWindowTitleFromDocument()
 
 KConfigDialog *Part::slotGeneratorPreferences()
 {
+    if (openRedbeamSettingsRoute(QStringLiteral("advanced"), QStringLiteral("advanced.thinLines"))) return nullptr;
     // Create dialog
     KConfigDialog *dialog = new Okular::BackendConfigDialog(m_pageView, QStringLiteral("generator_prefs"), Okular::Settings::self());
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -1841,7 +3038,7 @@ KConfigDialog *Part::slotGeneratorPreferences()
     if (m_embedMode == ViewerWidgetMode) {
         dialog->setWindowTitle(i18n("Configure Viewer Backends"));
     } else {
-        dialog->setWindowTitle(i18n("Configure Backends"));
+        dialog->setWindowTitle(i18n("Viewer rendering settings"));
     }
 
     m_document->fillConfigDialog(dialog);
@@ -1866,6 +3063,10 @@ void Part::notifySetup(const QList<Okular::Page *> & /*pages*/, int setupFlags)
     }
 
     updateRedbeamScopeDocumentContext();
+    if (m_redbeamProjectSession && m_redbeamProjectDocumentId.isEmpty()) {
+        m_redbeamProjectDocumentId = m_redbeamProjectSession->documentIdForPath(realUrl().toLocalFile());
+    }
+    redbeamSynchronizeProjectPages();
     rebuildBookmarkMenu();
     updateAboutBackendAction();
     m_findBar->resetSearch();
@@ -1916,6 +3117,7 @@ void Part::slotRedbeamScalePresetSelected(int index)
                          .arg(feetPerPdfPoint, 0, 'g', 16)
                          .arg(Redbeam::scaleContextDiagnostic(scaleContext), documentPath));
     redbeamSetPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber, feetPerPdfPoint, QStringLiteral("scale-preset"));
+    redbeamPersistProjectCalibration(pageNumber, feetPerPdfPoint, QStringLiteral("scale-preset"));
     redbeamSetPageCalibrationPresetFeetPerDrawingInch(documentPath, pageNumber, feetPerDrawingInch);
     if (m_redbeamScopePanel) {
         m_redbeamScopePanel->setPageCalibrationFeetPerPdfPoint(pageNumber, feetPerPdfPoint, QStringLiteral("scale-preset"));
@@ -1943,7 +3145,8 @@ void Part::updateRedbeamScalePresetCombo()
 
     const int pageNumber = static_cast<int>(m_document->currentPage());
     const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
-    const double currentCalibration = redbeamPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber);
+    const double projectCalibration = redbeamProjectCalibrationForPage(pageNumber);
+    const double currentCalibration = projectCalibration > 0.0 ? projectCalibration : redbeamPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber);
     if (currentCalibration <= 0.0) {
         return;
     }
@@ -1994,19 +3197,22 @@ void Part::notifyViewportChanged(bool /*smoothMove*/)
 void Part::notifyCurrentPageChanged(int previous, int current)
 {
     Q_UNUSED(previous)
-    Q_UNUSED(current)
+    redbeamIndexAvailablePageText(current);
     updateRedbeamScalePresetCombo();
 }
 
 void Part::notifyPageChanged(int page, int flags)
 {
     if (flags & Okular::DocumentObserver::Annotations) {
-        updateRedbeamScalePresetCombo();
-        if (m_redbeamScopePanel) {
-            m_redbeamScopePanel->syncPageCalibrationFromRuntime(page, QStringLiteral("annotations"));
-            m_redbeamScopePanel->refreshScopeViews();
+        if (!m_redbeamProjectingMarkups) {
+            updateRedbeamScalePresetCombo();
+            if (m_redbeamScopePanel) {
+                m_redbeamScopePanel->syncPageCalibrationFromRuntime(page, QStringLiteral("annotations"));
+                m_redbeamScopePanel->refreshScopeViews();
+            }
+            redbeamSynchronizePageMarkups(page, true);
+            redbeamScheduleAutosave(QStringLiteral("annotations page=%1").arg(page));
         }
-        redbeamScheduleAutosave(QStringLiteral("annotations page=%1").arg(page));
     }
 
     if (!(flags & Okular::DocumentObserver::Bookmark)) {
@@ -2326,10 +3532,10 @@ bool Part::openFile()
     m_findNext->setEnabled(ok && canSearch);
     m_findPrev->setEnabled(ok && canSearch);
     if (m_save) {
-        m_save->setEnabled(ok && !(isstdin || mime.inherits(QStringLiteral("inode/directory"))));
+        m_save->setEnabled(m_redbeamWorkspaceMode == RedbeamWorkspaceMode::Classic && ok && !(isstdin || mime.inherits(QStringLiteral("inode/directory"))));
     }
     if (m_saveAs) {
-        m_saveAs->setEnabled(ok && !(isstdin || mime.inherits(QStringLiteral("inode/directory"))));
+        m_saveAs->setEnabled(m_redbeamWorkspaceMode == RedbeamWorkspaceMode::Classic && ok && !(isstdin || mime.inherits(QStringLiteral("inode/directory"))));
     }
     Q_EMIT enablePrintAction(ok && m_document->printingSupport() != Okular::Document::NoPrinting);
     m_printPreview->setEnabled(ok && m_document->printingSupport() != Okular::Document::NoPrinting);
@@ -2450,8 +3656,10 @@ bool Part::openFile()
     }
 
     // if the 'OpenTOC' flag is set, open the TOC
-    if (m_document->metaData(QStringLiteral("OpenTOC")).toBool() && m_tocEnabled && m_sidebar->currentItem() != m_toc) {
-        m_sidebar->setCurrentItem(m_toc);
+    if (m_document->metaData(QStringLiteral("OpenTOC")).toBool() && m_tocEnabled && m_redbeamOutlineContainer
+        && m_sidebar->currentItem() != m_redbeamOutlineContainer) {
+        if (m_redbeamOutlineTabs) m_redbeamOutlineTabs->setCurrentWidget(m_toc);
+        m_sidebar->setCurrentItem(m_redbeamOutlineContainer);
     }
     // if the 'StartFullScreen' flag is set and we're not in viewer widget mode, or the command line flag was
     // specified, start presentation
@@ -2783,6 +3991,23 @@ void Part::slotFileDirty(const QString &path)
     if (path == localFilePath()) {
         // Only start watching the file in case if it wasn't removed
         if (QFile::exists(localFilePath())) {
+            if (m_redbeamWorkspaceMode != RedbeamWorkspaceMode::Classic
+                && QFileInfo(localFilePath()).suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0
+                && RedbeamSettingsService::instance()->value(QStringLiteral("files.changedPdfReview")).toBool()) {
+                if (m_redbeamExternalChangeReviewPending) return;
+                m_redbeamExternalChangeReviewPending = true;
+                QTimer::singleShot(0, this, [this] {
+                    const int result = KMessageBox::questionTwoActions(
+                        widget(),
+                        i18n("The project PDF changed outside REDBEAM. Review the source change before replacing the open drawing."),
+                        i18n("Project PDF changed"),
+                        KGuiItem(i18n("Review and reload"), QStringLiteral("view-refresh")),
+                        KGuiItem(i18n("Keep current view"), QStringLiteral("dialog-cancel")));
+                    m_redbeamExternalChangeReviewPending = false;
+                    if (result == KMessageBox::PrimaryAction) m_dirtyHandler->start(0);
+                });
+                return;
+            }
             m_dirtyHandler->start(750);
         } else {
             m_fileWasRemoved = true;
@@ -3025,12 +4250,12 @@ void Part::enableTOC(bool enable)
         return;
     }
 
-    m_sidebar->addItem(m_toc, QIcon::fromTheme(QApplication::isLeftToRight() ? QStringLiteral("format-justify-left") : QStringLiteral("format-justify-right")), i18n("Contents"));
     m_tocEnabled = true;
 
     // If present, show the TOC when a document is opened
-    if (m_sidebar->currentItem() != m_toc) {
-        m_sidebar->setCurrentItem(m_toc);
+    if (m_redbeamOutlineTabs) m_redbeamOutlineTabs->setCurrentWidget(m_toc);
+    if (m_redbeamOutlineContainer && m_sidebar->currentItem() != m_redbeamOutlineContainer) {
+        m_sidebar->setCurrentItem(m_redbeamOutlineContainer);
     }
 }
 
@@ -3045,7 +4270,7 @@ void Part::enableLayers(bool enable)
         return;
     }
 
-    m_sidebar->addItem(m_layers, QIcon::fromTheme(QStringLiteral("format-list-unordered")), i18n("Layers"));
+    m_sidebar->addItem(m_layers, RedbeamIcons::icon(QStringLiteral("format-list-unordered")), i18n("Layers"));
 }
 
 void Part::enableSidebarSignaturesItem(bool enable)
@@ -3054,7 +4279,7 @@ void Part::enableSidebarSignaturesItem(bool enable)
         return;
     }
 
-    m_sidebar->addItem(m_signaturePanel, QIcon::fromTheme(QStringLiteral("application-pkcs7-signature")), i18n("Signatures"));
+    m_sidebar->addItem(m_signaturePanel, RedbeamIcons::icon(QStringLiteral("signature")), i18n("Signatures"));
 }
 
 void Part::slotShowCommandPalette()
@@ -3075,17 +4300,25 @@ void Part::slotShowCommandPalette()
 
         const QString label = commandPaletteLabel(action);
         const QString shortcut = commandPaletteShortcut(action);
+        const QString section = commandPaletteSection(action);
         entries.append({action,
                         label,
                         shortcut,
-                        QStringList{label, shortcut, action->toolTip(), action->whatsThis(), action->statusTip()}.join(QLatin1Char(' ')).toLower()});
+                        QStringList{label, shortcut, action->toolTip(), action->whatsThis(), action->statusTip(), section}.join(QLatin1Char(' ')).toLower(),
+                        section,
+                        commandPaletteIcon(action, section)});
     }
 
     std::sort(entries.begin(), entries.end(), [](const CommandPaletteEntry &lhs, const CommandPaletteEntry &rhs) {
+        const int lhsRank = commandPaletteSectionRank(lhs.section);
+        const int rhsRank = commandPaletteSectionRank(rhs.section);
+        if (lhsRank != rhsRank) {
+            return lhsRank < rhsRank;
+        }
         return QString::localeAwareCompare(lhs.label, rhs.label) < 0;
     });
 
-    QWidget *anchor = widget();
+    QWidget *anchor = widget() ? widget()->window() : nullptr;
     if (!anchor) {
         return;
     }
@@ -3429,6 +4662,9 @@ void Part::redbeamArmAutosaveAfterStartupGrace(const QString &reason)
 
 QString Part::redbeamAutosaveSuppressionReason() const
 {
+    if (m_redbeamProjectSession && m_redbeamWorkspaceMode != RedbeamWorkspaceMode::Classic) {
+        return QStringLiteral("project-sidecar-authority");
+    }
     if (m_redbeamAutosaveInProgress) {
         return QStringLiteral("in-progress");
     }
@@ -3493,6 +4729,9 @@ bool Part::redbeamCanAutosaveCurrentDocument(QString *reason) const
         return false;
     };
 
+    if (m_redbeamProjectSession && m_redbeamWorkspaceMode != RedbeamWorkspaceMode::Classic) {
+        return reject(QStringLiteral("project-sidecar-authority"));
+    }
     if (m_redbeamAutosaveInProgress) {
         return reject(QStringLiteral("in-progress"));
     }
@@ -3609,6 +4848,9 @@ void Part::redbeamRunAutosave()
 
 bool Part::saveFile()
 {
+    if (m_redbeamProjectSession && m_redbeamWorkspaceMode != RedbeamWorkspaceMode::Classic) {
+        return false;
+    }
     if (!isModified()) {
         return true;
     } else {
@@ -3618,6 +4860,9 @@ bool Part::saveFile()
 
 bool Part::slotSaveFileAs(bool showOkularArchiveAsDefaultFormat)
 {
+    if (m_redbeamProjectSession && m_redbeamWorkspaceMode != RedbeamWorkspaceMode::Classic) {
+        return false;
+    }
     if (m_embedMode == PrintPreviewMode) {
         return false;
     }
@@ -3676,6 +4921,9 @@ bool Part::slotSaveFileAs(bool showOkularArchiveAsDefaultFormat)
 
 bool Part::saveAs(const QUrl &saveUrl)
 {
+    if (m_redbeamProjectSession && m_redbeamWorkspaceMode != RedbeamWorkspaceMode::Classic) {
+        return false;
+    }
     // Save in the same format (.okular vs native) as the current file
     return saveAs(saveUrl, isDocumentArchive ? SaveAsOkularArchive : NoSaveAsFlags);
 }
@@ -4241,6 +5489,7 @@ void Part::checkNativeSaveDataLoss(bool *out_wontSaveForms, bool *out_wontSaveAn
 
 void Part::slotPreferences()
 {
+    if (openRedbeamSettingsRoute(QStringLiteral("general"))) return;
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -4262,6 +5511,7 @@ void Part::slotSetChangeColors(bool active)
 
 void Part::slotAccessibilityPreferences()
 {
+    if (openRedbeamSettingsRoute(QStringLiteral("accessibility"))) return;
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -4273,6 +5523,7 @@ void Part::slotAccessibilityPreferences()
 
 void Part::slotAnnotationPreferences()
 {
+    if (openRedbeamSettingsRoute(QStringLiteral("takeoff"), QStringLiteral("takeoff.favoritePresets"))) return;
     // Create dialog
     PreferencesDialog *dialog = new PreferencesDialog(m_pageView, Okular::Settings::self(), m_embedMode, m_document->editorCommandOverride());
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -4499,9 +5750,13 @@ void Part::slotShowEmbeddedFiles()
 
 void Part::slotShowPresentation()
 {
+#ifdef REDBEAM_FOCUSED_BUILD
+    return;
+#else
     if (!m_presentationWidget) {
         m_presentationWidget = new PresentationWidget(widget(), m_document, m_presentationDrawingActions, actionCollection());
     }
+#endif
 }
 
 void Part::slotHidePresentation()
@@ -5066,8 +6321,20 @@ void Part::rebuildBookmarkMenu(bool unplugActions)
 bool Part::canHandleCommandPaletteShortcut(QObject *receiver)
 {
     QWidget *partWidget = widget();
-    if (!partWidget || !partWidget->isVisible() || !m_commandPalette || !m_commandPalette->isEnabled()) {
+    if (!partWidget || !m_commandPalette || !m_commandPalette->isEnabled()) {
         return false;
+    }
+
+    // Only the current Part supplies commands. It may be hidden behind the
+    // project's empty state before a document is selected, which must not
+    // disable an application-level command surface.
+    for (QWidget *ancestor = partWidget->parentWidget(); ancestor; ancestor = ancestor->parentWidget()) {
+        if (auto *tabs = qobject_cast<QTabWidget *>(ancestor)) {
+            if (tabs->indexOf(partWidget) >= 0 && tabs->currentWidget() != partWidget) {
+                return false;
+            }
+            break;
+        }
     }
 
     QWidget *partWindow = partWidget->window();
@@ -5089,7 +6356,11 @@ bool Part::canHandleCommandPaletteShortcut(QObject *receiver)
 
     QWidget *focusWidget = QApplication::focusWidget();
     if (focusWidget) {
-        return isInCommandPalette(focusWidget) || isInThisPart(focusWidget);
+        // The command palette is an application command surface, not a PDF-
+        // canvas command. The active Part owns the action inventory, but the
+        // shortcut must still work while focus is in project files, chat,
+        // scopes, the title bar, or any other widget in the same window.
+        return focusWidget->window() == partWindow;
     }
 
     // After external AppActivate/SendKeys automation, Windows can deliver the

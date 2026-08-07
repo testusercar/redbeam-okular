@@ -1317,6 +1317,23 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
     // note: thread safety is set on 'false' for the GUI (this) thread
     std::unique_ptr<Poppler::Page> p = pdfdoc->page(page->number());
 
+    // Model renders must never learn estimator markup pixels. Poppler renders
+    // native PDF annotations below PagePainter, so excluding PagePainter's
+    // Annotations flag alone is insufficient. Temporarily hide the native
+    // objects under the existing generator mutex, then restore their exact
+    // flags before releasing the mutex. This never saves or mutates the PDF.
+    QList<QPair<Poppler::Annotation *, Poppler::Annotation::Flags>> hiddenModelAnnotations;
+    if (request->modelInput()) {
+        QHashIterator<Okular::Annotation *, Poppler::Annotation *> iterator(annotationsOnOpenHash);
+        while (iterator.hasNext()) {
+            iterator.next();
+            Poppler::Annotation *annotation = iterator.value();
+            if (!annotation) continue;
+            hiddenModelAnnotations.append(qMakePair(annotation, annotation->flags()));
+            annotation->setFlags(annotation->flags() | Poppler::Annotation::Hidden);
+        }
+    }
+
     // 2. Take data from outputdev and attach it to the Page
     QImage img;
     if (p) {
@@ -1353,6 +1370,8 @@ QImage PDFGenerator::image(Okular::PixmapRequest *request)
 
         resolveMediaLinkReferences(page);
     }
+
+    for (const auto &entry : std::as_const(hiddenModelAnnotations)) entry.first->setFlags(entry.second);
 
     // 3. UNLOCK [re-enables shared access]
     userMutex()->unlock();

@@ -55,15 +55,19 @@ QUrl urlFromArg(const QString &_arg, FileExistFunc exist_func, const QString &pa
 
 QString serializeOptions(const QCommandLineParser &args)
 {
+#ifdef REDBEAM_FOCUSED_BUILD
+    const bool startInPresentationVal = false;
+    const QString editorCmdVal;
+#else
     const bool startInPresentationVal = args.isSet(QStringLiteral("presentation"));
+    const QString editorCmdVal = args.value(QStringLiteral("editor-cmd"));
+#endif
     const bool showPrintDialogVal = args.isSet(QStringLiteral("print"));
     const bool showPrintDialogAndExitVal = args.isSet(QStringLiteral("print-and-exit"));
     const bool uniqueVal = args.isSet(QStringLiteral("unique")) && args.positionalArguments().count() <= 1;
     const bool noRaiseVal = args.isSet(QStringLiteral("noraise"));
     const QString pageVal = args.value(QStringLiteral("page"));
     const QString findVal = args.value(QStringLiteral("find"));
-    const QString editorCmdVal = args.value(QStringLiteral("editor-cmd"));
-
     return serializeOptions(startInPresentationVal, showPrintDialogVal, showPrintDialogAndExitVal, uniqueVal, noRaiseVal, pageVal, findVal, editorCmdVal);
 }
 

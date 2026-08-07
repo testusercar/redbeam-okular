@@ -14,6 +14,7 @@
 
 class QLocalServer;
 class QLocalSocket;
+class RedbeamTakeoffInferenceClient;
 
 namespace Okular
 {
@@ -40,10 +41,24 @@ private:
     void writeDiscoveryFile();
     void removeDiscoveryFile();
     QJsonObject hydrationBlocker(const QString &method) const;
+    QJsonObject projectTargetBlocker(const QJsonObject &params) const;
     QJsonObject scaleForPage(int pageIndex) const;
+    QJsonObject capabilities() const;
+    QJsonObject executeProjectCommand(const QJsonObject &params);
+    QJsonObject executeProjectQuery(const QJsonObject &params) const;
+    QJsonObject startTakeoffInference(const QJsonObject &params);
+    QJsonObject resumeTakeoffInference(const QJsonObject &params);
+    QJsonObject cancelTakeoffInference(const QJsonObject &params);
+    void continueTakeoffRender(const QString &jobId);
 
     QJsonObject state() const;
+    QJsonObject uiState() const;
+    QJsonObject listUiActions() const;
+    QJsonObject invokeUiAction(const QJsonObject &params);
+    QJsonObject sendUiShortcut(const QJsonObject &params);
+    QJsonObject prepareVisualTest(const QJsonObject &params);
     QJsonObject screenshotViewport() const;
+    QJsonObject screenshotWindow(const QJsonObject &params) const;
     QJsonObject searchText(const QJsonObject &params) const;
     QJsonObject goToPage(const QJsonObject &params);
     QJsonObject centerOnRect(const QJsonObject &params);
@@ -66,6 +81,9 @@ private:
     QString m_token;
     QString m_discoveryPath;
     QHash<QLocalSocket *, QByteArray> m_buffers;
+    RedbeamTakeoffInferenceClient *m_takeoffInferenceClient = nullptr;
+    QHash<QString, QJsonObject> m_takeoffJobContexts;
+    QHash<QString, QString> m_takeoffRequestJobs;
     mutable QString m_lastHydrationGateDiagnostic;
 };
 

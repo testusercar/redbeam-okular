@@ -3,6 +3,9 @@
 */
 
 #include "redbeamscopepanel.h"
+#include "../redbeam/redbeamsettingsservice.h"
+#include "redbeamicons.h"
+#include "../redbeam/redbeamprojectsession.h"
 
 #include "pageview.h"
 #include "pageviewannotator.h"
@@ -72,6 +75,25 @@
 
 namespace
 {
+QJsonArray redbeamScopeSnapshot(const QList<RedbeamScopeDefinition> &scopes)
+{
+    QJsonArray snapshot;
+    for (const RedbeamScopeDefinition &scope : scopes) {
+        snapshot.append(QJsonObject{{QStringLiteral("id"), scope.id},
+                                    {QStringLiteral("label"), scope.label},
+                                    {QStringLiteral("type"), scope.type},
+                                    {QStringLiteral("parameters"), scope.parameters}});
+    }
+    return snapshot;
+}
+
+QString redbeamScopeSnapshotFingerprint(const QList<RedbeamScopeDefinition> &scopes)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(redbeamScopeSnapshot(scopes)).toJson(QJsonDocument::Compact),
+                                                        QCryptographicHash::Sha256)
+                                   .toHex());
+}
+
 static void redbeamScopeLog(const QString &message)
 {
     static QFile logFile(QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/redbeam-scope.log"));
@@ -163,6 +185,8 @@ constexpr int RedbeamPatternDirectionScopeTool = 4;
 constexpr int RedbeamMarkupPolygonScopeTool = 5;
 constexpr int RedbeamTextHighlightScopeTool = 6;
 constexpr int RedbeamTextCalloutScopeTool = 7;
+constexpr int RedbeamLinearScopeTool = 8;
+constexpr int RedbeamCountScopeTool = 9;
 
 QString scopeSlug(const QString &value)
 {
@@ -2076,6 +2100,215 @@ static RedbeamQuantitySummary redbeamQuantitySummaryForLayouts(const QList<Redbe
     return summary;
 }
 
+static QJsonObject redbeamPointSnapshot(const QPointF &point)
+{
+    return {{QStringLiteral("x"), point.x()}, {QStringLiteral("y"), point.y()}};
+}
+
+static QJsonObject redbeamLineSnapshot(const QLineF &line)
+{
+    return {{QStringLiteral("start"), redbeamPointSnapshot(line.p1())},
+            {QStringLiteral("end"), redbeamPointSnapshot(line.p2())}};
+}
+
+static QJsonObject redbeamPathSnapshot(const QPainterPath &path)
+{
+    QJsonArray elements;
+    for (int index = 0; index < path.elementCount(); ++index) {
+        const QPainterPath::Element element = path.elementAt(index);
+        elements.append(QJsonObject{{QStringLiteral("type"), static_cast<int>(element.type)},
+                                    {QStringLiteral("x"), element.x},
+                                    {QStringLiteral("y"), element.y}});
+    }
+    const QRectF bounds = path.boundingRect();
+    return {{QStringLiteral("elements"), elements},
+            {QStringLiteral("bounds"),
+             QJsonObject{{QStringLiteral("x"), bounds.x()},
+                         {QStringLiteral("y"), bounds.y()},
+                         {QStringLiteral("width"), bounds.width()},
+                         {QStringLiteral("height"), bounds.height()}}}};
+}
+
+static void redbeamAppendQuantity(QJsonArray &items, const QString &key, const QString &label, double quantity, const QString &unit)
+{
+    items.append(QJsonObject{{QStringLiteral("key"), key},
+                             {QStringLiteral("label"), label},
+                             {QStringLiteral("quantity"), quantity},
+                             {QStringLiteral("unit"), unit}});
+}
+
+static QJsonObject redbeamCalculationCommandPayload(const RedbeamScopeDefinition &scope,
+                                                    const RedbeamScopeLayoutResult &calculation,
+                                                    const QString &documentPath,
+                                                    const QStringList &warnings,
+                                                    bool accepted)
+{
+    QJsonObject specifications = scope.parameters;
+    specifications.insert(QStringLiteral("label"), scope.label);
+    specifications.insert(QStringLiteral("scopeType"), scope.type);
+
+    QJsonArray calibrationPages;
+    QJsonArray sourcePages;
+    QJsonArray geometryPages;
+    QJsonArray layoutComponents;
+    int componentCount = 0;
+    for (const RedbeamComputedLayout &layout : calculation.layouts) {
+        calibrationPages.append(QJsonObject{{QStringLiteral("pageNumber"), layout.page},
+                                            {QStringLiteral("feetPerPdfPoint"), layout.feetPerPdfPoint}});
+        sourcePages.append(layout.page);
+        geometryPages.append(QJsonObject{{QStringLiteral("pageNumber"), layout.page},
+                                         {QStringLiteral("scopeArea"), redbeamPathSnapshot(layout.rawScopeAreaPath)},
+                                         {QStringLiteral("pageWidthPdfPoints"), layout.pageWidth},
+                                         {QStringLiteral("pageHeightPdfPoints"), layout.pageHeight}});
+
+        int ordinal = 0;
+        for (const RedbeamPanelCell &cell : layout.panelCells) {
+            layoutComponents.append(QJsonObject{{QStringLiteral("pageNumber"), layout.page},
+                                                {QStringLiteral("ordinal"), ordinal++},
+                                                {QStringLiteral("componentKind"), QStringLiteral("panel")},
+                                                {QStringLiteral("geometry"), redbeamPathSnapshot(cell.clippedPath)},
+                                                {QStringLiteral("stockKind"), cell.stockKind},
+                                                {QStringLiteral("stockFraction"), cell.stockFraction},
+                                                {QStringLiteral("coverageFraction"), cell.coverageFraction}});
+            ++componentCount;
+        }
+        for (const RedbeamBafflePiece &piece : layout.pieces) {
+            layoutComponents.append(QJsonObject{{QStringLiteral("pageNumber"), layout.page},
+                                                {QStringLiteral("ordinal"), ordinal++},
+                                                {QStringLiteral("componentKind"), QStringLiteral("primary")},
+                                                {QStringLiteral("geometry"), redbeamLineSnapshot(piece.insideSegment)},
+                                                {QStringLiteral("stockGeometry"), redbeamLineSnapshot(piece.fullSegment)},
+                                                {QStringLiteral("stockFraction"), piece.stockFraction},
+                                                {QStringLiteral("family"), static_cast<int>(piece.family)}});
+            ++componentCount;
+        }
+        for (const RedbeamBafflePiece &rail : layout.railPieces) {
+            layoutComponents.append(QJsonObject{{QStringLiteral("pageNumber"), layout.page},
+                                                {QStringLiteral("ordinal"), ordinal++},
+                                                {QStringLiteral("componentKind"), QStringLiteral("suspension_rail")},
+                                                {QStringLiteral("geometry"), redbeamLineSnapshot(rail.insideSegment)},
+                                                {QStringLiteral("stockGeometry"), redbeamLineSnapshot(rail.fullSegment)},
+                                                {QStringLiteral("stockFraction"), rail.stockFraction}});
+            ++componentCount;
+        }
+    }
+
+    const RedbeamQuantitySummary summary = redbeamQuantitySummaryForLayouts(calculation.layouts);
+    const QString productType = calculation.layouts.isEmpty() ? scope.type : calculation.layouts.constFirst().productType;
+    QJsonArray quantities;
+    redbeamAppendQuantity(quantities, QStringLiteral("net_area"), QStringLiteral("Net area"), summary.totalSquareFeet, QStringLiteral("sf"));
+    if (summary.netLinearFeet > 0.0) {
+        redbeamAppendQuantity(quantities, QStringLiteral("net_linear"), QStringLiteral("Net linear length"), summary.netLinearFeet, QStringLiteral("lf"));
+    }
+    if (productType == QStringLiteral("Panels")) {
+        redbeamAppendQuantity(quantities, QStringLiteral("primary_stock"), QStringLiteral("Panels"), summary.panelCount, QStringLiteral("ea"));
+    } else if (productType == QStringLiteral("Planks")) {
+        redbeamAppendQuantity(quantities, QStringLiteral("primary_stock"), QStringLiteral("Planks"), summary.plankCount, QStringLiteral("ea"));
+    } else {
+        redbeamAppendQuantity(quantities, QStringLiteral("primary_stock"), QStringLiteral("Baffle stock"), summary.fullLengthEquivalentBaffles, QStringLiteral("ea"));
+    }
+    if (summary.perimeterTrimPieces > 0) {
+        redbeamAppendQuantity(quantities, QStringLiteral("perimeter_trim"), QStringLiteral("Perimeter trim"), summary.perimeterTrimPieces, QStringLiteral("ea"));
+    }
+    if (summary.uniqueConnectorCount > 0) {
+        redbeamAppendQuantity(quantities, QStringLiteral("connectors"), QStringLiteral("Connectors"), summary.uniqueConnectorCount, QStringLiteral("ea"));
+    }
+    if (summary.endCapCount > 0) {
+        redbeamAppendQuantity(quantities, QStringLiteral("end_caps"), QStringLiteral("End caps"), summary.endCapCount, QStringLiteral("ea"));
+    }
+    if (summary.joinerCount > 0) {
+        redbeamAppendQuantity(quantities, QStringLiteral("joiners"), QStringLiteral("Joiners"), summary.joinerCount, QStringLiteral("ea"));
+    }
+    if (summary.suspensionRailCount > 0) {
+        redbeamAppendQuantity(quantities, QStringLiteral("suspension_rails"), QStringLiteral("Suspension rails"), summary.suspensionRailCount, QStringLiteral("ea"));
+    }
+
+    QJsonArray warningValues;
+    for (const QString &warning : warnings) {
+        warningValues.append(warning);
+    }
+    QJsonObject formulas{{QStringLiteral("area"), QStringLiteral("pdf_area * feet_per_pdf_point^2")},
+                         {QStringLiteral("linear"), QStringLiteral("pdf_length * feet_per_pdf_point")},
+                         {QStringLiteral("stock"), QStringLiteral("deterministic product-specific cut optimization")}};
+    QJsonObject resultSummary{{QStringLiteral("productType"), productType},
+                              {QStringLiteral("pageCount"), calculation.layouts.size()},
+                              {QStringLiteral("componentCount"), componentCount},
+                              {QStringLiteral("netSquareFeet"), summary.totalSquareFeet},
+                              {QStringLiteral("netLinearFeet"), summary.netLinearFeet}};
+
+    return {{QStringLiteral("scopeId"), scope.id},
+            {QStringLiteral("engineVersion"), QStringLiteral("okular-redbeam-layout-1")},
+            {QStringLiteral("accepted"), accepted},
+            {QStringLiteral("specificationsSnapshot"), specifications},
+            {QStringLiteral("calibrationSnapshot"), QJsonObject{{QStringLiteral("pages"), calibrationPages}}},
+            {QStringLiteral("sourceSnapshot"), QJsonObject{{QStringLiteral("documentPath"), documentPath}, {QStringLiteral("pages"), sourcePages}}},
+            {QStringLiteral("geometrySnapshot"), QJsonObject{{QStringLiteral("pages"), geometryPages}}},
+            {QStringLiteral("warnings"), warningValues},
+            {QStringLiteral("formulas"), formulas},
+            {QStringLiteral("resultSummary"), resultSummary},
+            {QStringLiteral("quantities"), quantities},
+            {QStringLiteral("layoutComponents"), layoutComponents}};
+}
+
+static RedbeamCommandResult redbeamRecordCalculation(RedbeamScopeStore *store, QJsonObject payload)
+{
+    RedbeamProjectSession *session = store ? store->projectSession() : nullptr;
+    if (!session) {
+        RedbeamCommandResult skipped;
+        skipped.ok = true;
+        skipped.data.insert(QStringLiteral("skipped"), true);
+        return skipped;
+    }
+
+    QString error;
+    const QString documentId = session->documentIdForPath(store->documentPath(), &error);
+    if (documentId.isEmpty()) {
+        RedbeamCommandResult failed;
+        failed.errorCode = QStringLiteral("RB_DOCUMENT_NOT_FOUND");
+        failed.errorMessage = error;
+        return failed;
+    }
+
+    QJsonObject sourceSnapshot = payload.value(QStringLiteral("sourceSnapshot")).toObject();
+    sourceSnapshot.insert(QStringLiteral("documentId"), documentId);
+    payload.insert(QStringLiteral("sourceSnapshot"), sourceSnapshot);
+
+    QJsonArray enrichedComponents;
+    for (const QJsonValue &value : payload.value(QStringLiteral("layoutComponents")).toArray()) {
+        QJsonObject component = value.toObject();
+        const int pageNumber = component.value(QStringLiteral("pageNumber")).toInt(-1);
+        const QString pageId = session->pageId(documentId, pageNumber, &error);
+        if (pageId.isEmpty()) {
+            RedbeamCommandResult failed;
+            failed.errorCode = QStringLiteral("RB_PAGE_NOT_FOUND");
+            failed.errorMessage = error;
+            return failed;
+        }
+        component.insert(QStringLiteral("documentId"), documentId);
+        component.insert(QStringLiteral("pageId"), pageId);
+        enrichedComponents.append(component);
+    }
+    payload.insert(QStringLiteral("layoutComponents"), enrichedComponents);
+
+    RedbeamCommand command;
+    command.type = RedbeamCommandType::RunScopeCalculation;
+    command.payload = payload;
+    command.origin = RedbeamCommandOrigin::Manual;
+    command.actorId = QStringLiteral("viewer");
+    RedbeamCommandResult result = session->commands()->execute(command);
+    if (!result.ok || !payload.value(QStringLiteral("accepted")).toBool(false)) {
+        return result;
+    }
+
+    const RedbeamCommandResult frozen = session->commands()->execute(
+        {RedbeamCommandType::FreezeLayout,
+         {{QStringLiteral("calculationId"), result.data.value(QStringLiteral("entityId")).toString()}},
+         RedbeamCommandOrigin::Manual,
+         QStringLiteral("viewer"),
+         {}});
+    return frozen.ok ? result : frozen;
+}
+
 static QString redbeamPanelQuantityDetail(const RedbeamQuantitySummary &summary)
 {
     QStringList parts;
@@ -2997,7 +3230,7 @@ static bool redbeamComputeLayoutForScope(Okular::Document *document, const QStri
     layout->railLengthFeet = railLengthFeet;
     layout->railSpacingFeet = railSpacingFeet;
     layout->showOverflowPreview = scope.parameters.value(QStringLiteral("showOverflowPreview")).toString() == QStringLiteral("true");
-    layout->dimPageContent = scope.parameters.value(QStringLiteral("dimPageContent")).toString() == QStringLiteral("true");
+    layout->dimPageContent = RedbeamSettingsService::instance()->value(QStringLiteral("appearance.dimPageContent")).toBool();
     layout->showJoiners = scope.parameters.value(QStringLiteral("showJoiners")).toString() != QStringLiteral("false") && productType != QStringLiteral("Panels") && productType != QStringLiteral("Planks");
     layout->showEndCaps = scope.parameters.value(QStringLiteral("showEndCaps")).toString() != QStringLiteral("false") && productType != QStringLiteral("Panels") && productType != QStringLiteral("Planks");
     layout->showConnectors = scope.parameters.value(QStringLiteral("showConnectors")).toString() != QStringLiteral("false") && productType != QStringLiteral("Panels") && productType != QStringLiteral("Planks");
@@ -3511,7 +3744,6 @@ static QJsonObject redbeamDefaultScopeParametersForType(const QString &type)
     params[QStringLiteral("scopeColor")] = QStringLiteral("#2d9cdb");
     params[QStringLiteral("layoutPreviewActive")] = QStringLiteral("false");
     params[QStringLiteral("showOverflowPreview")] = QStringLiteral("false");
-    params[QStringLiteral("dimPageContent")] = QStringLiteral("false");
     params[QStringLiteral("yieldGranularity")] = QStringLiteral("full");
     params[QStringLiteral("alignSeams")] = QStringLiteral("false");
 
@@ -3602,6 +3834,12 @@ QString annotationKind(const Okular::Annotation *annotation)
     if (uniqueName.startsWith(QStringLiteral("redbeam-markup-callout"))) {
         return QStringLiteral("Text Callout");
     }
+    if (uniqueName.startsWith(QStringLiteral("redbeam-markup-linear"))) {
+        return QStringLiteral("Linear");
+    }
+    if (uniqueName.startsWith(QStringLiteral("redbeam-markup-count"))) {
+        return QStringLiteral("Count");
+    }
     if (uniqueName.startsWith(QStringLiteral("redbeam-layout-preview-baffle"))) {
         return QStringLiteral("Baffle Preview");
     }
@@ -3673,6 +3911,14 @@ void redbeamApplyScopeStyleToAnnotation(Okular::Annotation *annotation, const Re
         stroke = base;
         fill = base;
         opacity = 0.18;
+    } else if (uniqueName.startsWith(QStringLiteral("redbeam-markup-linear"))) {
+        stroke = base;
+        fill = base;
+        opacity = 0.95;
+    } else if (uniqueName.startsWith(QStringLiteral("redbeam-markup-count"))) {
+        stroke = base;
+        fill = base;
+        opacity = 0.95;
     } else if (uniqueName.startsWith(QStringLiteral("redbeam-layout-joint"))) {
         stroke = redbeamJoinerColor(scope);
         fill = stroke;
@@ -4156,6 +4402,38 @@ QString RedbeamScopeStore::documentPath() const
     return m_documentPath;
 }
 
+RedbeamProjectSession *RedbeamScopeStore::projectSession() const
+{
+    return m_projectSession;
+}
+
+void RedbeamScopeStore::attachProjectSession(RedbeamProjectSession *session)
+{
+    if (m_projectSession == session) {
+        return;
+    }
+    if (m_projectSession) {
+        disconnect(m_projectSession, nullptr, this, nullptr);
+    }
+    m_projectSession = session;
+    if (m_projectSession) {
+        connect(m_projectSession, &RedbeamProjectSession::projectChanged, this, [this](const QString &entityType, const QString &) {
+            if ((entityType == QLatin1String("scope") || entityType == QLatin1String("change_set")) && !m_loadingProject) {
+                loadProjectScopes();
+                Q_EMIT scopesChanged();
+            }
+        });
+        connect(m_projectSession, &RedbeamProjectSession::activeEstimateChanged, this, [this] {
+            if (!m_loadingProject) {
+                loadProjectScopes();
+                Q_EMIT scopesChanged();
+            }
+        });
+    }
+    load();
+    Q_EMIT scopesChanged();
+}
+
 void RedbeamScopeStore::setDocumentPath(const QString &documentPath)
 {
     if (m_documentPath == documentPath) {
@@ -4174,14 +4452,49 @@ RedbeamScopeDefinition RedbeamScopeStore::addScope(const QString &label, const Q
     scope.type = redbeamCanonicalProductType(type);
     scope.parameters = defaultParametersForType(scope.type);
     scope.parameters[QStringLiteral("scopeColor")] = redbeamDistinctScopeColor(m_scopes).name(QColor::HexRgb);
-    m_scopes.append(scope);
-    save();
+    if (m_projectSession) {
+        const RedbeamCommandResult created = m_projectSession->commands()->execute(
+            {RedbeamCommandType::CreateScope,
+             {{QStringLiteral("id"), scope.id},
+               {QStringLiteral("estimateId"), m_projectSession->activeEstimateId()},
+               {QStringLiteral("label"), scope.label},
+              {QStringLiteral("scopeType"), projectScopeType(scope.type)},
+              {QStringLiteral("color"), scope.parameters.value(QStringLiteral("scopeColor")).toString()},
+              {QStringLiteral("specifications"), scope.parameters}},
+             RedbeamCommandOrigin::Manual,
+             QStringLiteral("scope-panel"),
+             {}});
+        if (!created.ok) {
+            return {};
+        }
+        loadProjectScopes();
+    } else {
+        m_scopes.append(scope);
+        save();
+    }
     Q_EMIT scopesChanged();
     return scope;
 }
 
 bool RedbeamScopeStore::updateScope(const RedbeamScopeDefinition &scope)
 {
+    if (m_projectSession) {
+        const RedbeamCommandResult updated = m_projectSession->commands()->execute(
+            {RedbeamCommandType::UpdateScopeSpecifications,
+             {{QStringLiteral("scopeId"), scope.id},
+              {QStringLiteral("label"), scope.label},
+              {QStringLiteral("scopeType"), projectScopeType(scope.type)},
+              {QStringLiteral("color"), scope.parameters.value(QStringLiteral("scopeColor")).toString()},
+              {QStringLiteral("specifications"), scope.parameters}},
+             RedbeamCommandOrigin::Manual,
+             QStringLiteral("scope-panel"),
+             {}});
+        if (updated.ok) {
+            loadProjectScopes();
+            Q_EMIT scopesChanged();
+        }
+        return updated.ok;
+    }
     for (RedbeamScopeDefinition &current : m_scopes) {
         if (current.id == scope.id) {
             current = scope;
@@ -4195,6 +4508,19 @@ bool RedbeamScopeStore::updateScope(const RedbeamScopeDefinition &scope)
 
 bool RedbeamScopeStore::removeScope(const QString &scopeId)
 {
+    if (m_projectSession) {
+        const RedbeamCommandResult archived = m_projectSession->commands()->execute(
+            {RedbeamCommandType::ArchiveScope,
+             {{QStringLiteral("scopeId"), scopeId}, {QStringLiteral("archived"), true}},
+             RedbeamCommandOrigin::Manual,
+             QStringLiteral("scope-panel"),
+             {}});
+        if (archived.ok) {
+            loadProjectScopes();
+            Q_EMIT scopesChanged();
+        }
+        return archived.ok;
+    }
     for (qsizetype i = 0; i < m_scopes.size(); ++i) {
         if (m_scopes.at(i).id == scopeId) {
             m_scopes.removeAt(i);
@@ -4218,6 +4544,58 @@ RedbeamScopeDefinition RedbeamScopeStore::scopeById(const QString &scopeId) cons
 
 void RedbeamScopeStore::setScopes(const QList<RedbeamScopeDefinition> &scopes)
 {
+    if (m_projectSession) {
+        if (!m_scopes.isEmpty() && !scopes.isEmpty()) {
+            const bool equivalent = redbeamScopeSnapshot(m_scopes) == redbeamScopeSnapshot(scopes);
+            m_projectSession->recordLegacyImportReport(
+                m_projectSession->documentIdForPath(m_documentPath),
+                QStringLiteral("embedded-v3-scopes"),
+                redbeamScopeSnapshotFingerprint(scopes),
+                equivalent ? QStringLiteral("ignored") : QStringLiteral("conflict"),
+                {{QStringLiteral("summary"),
+                  equivalent ? QStringLiteral("Embedded v3 scopes match project.db and were ignored by precedence.")
+                             : QStringLiteral("Embedded v3 scopes differ from project.db. Project scopes were kept and the embedded source was staged for review.")},
+                 {QStringLiteral("projectScopeCount"), m_scopes.size()},
+                 {QStringLiteral("legacyScopeCount"), scopes.size()}});
+            Q_EMIT scopesChanged();
+            return;
+        }
+        for (const RedbeamScopeDefinition &scope : scopes) {
+            bool exists = false;
+            for (const RedbeamScopeDefinition &current : std::as_const(m_scopes)) {
+                if (current.id == scope.id || (current.label.compare(scope.label, Qt::CaseInsensitive) == 0
+                                               && projectScopeType(current.type) == projectScopeType(scope.type)
+                                               && current.parameters == scope.parameters)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                m_projectSession->commands()->execute(
+                    {RedbeamCommandType::CreateScope,
+                     {{QStringLiteral("id"), scope.id},
+                      {QStringLiteral("label"), scope.label},
+                      {QStringLiteral("scopeType"), projectScopeType(scope.type)},
+                      {QStringLiteral("color"), scope.parameters.value(QStringLiteral("scopeColor")).toString()},
+                      {QStringLiteral("specifications"), scope.parameters}},
+                     RedbeamCommandOrigin::Import,
+                     QStringLiteral("legacy-payload"),
+                     {}});
+            }
+        }
+        loadProjectScopes();
+        if (!scopes.isEmpty()) {
+            m_projectSession->recordLegacyImportReport(
+                m_projectSession->documentIdForPath(m_documentPath),
+                QStringLiteral("embedded-v3-scopes"),
+                redbeamScopeSnapshotFingerprint(scopes),
+                QStringLiteral("imported"),
+                {{QStringLiteral("summary"), QStringLiteral("Imported embedded v3 scopes because project.db had no project scope state.")},
+                 {QStringLiteral("legacyScopeCount"), scopes.size()}});
+        }
+        Q_EMIT scopesChanged();
+        return;
+    }
     m_scopes = scopes;
     save();
     Q_EMIT scopesChanged();
@@ -4225,7 +4603,62 @@ void RedbeamScopeStore::setScopes(const QList<RedbeamScopeDefinition> &scopes)
 
 void RedbeamScopeStore::load()
 {
-    m_scopes.clear();
+    if (m_projectSession) {
+        loadProjectScopes();
+        return;
+    }
+    m_scopes = loadLegacyScopes();
+}
+
+void RedbeamScopeStore::importLegacySettingsScopesAfterEmbedded()
+{
+    if (!m_projectSession) return;
+    loadProjectScopes();
+    const QList<RedbeamScopeDefinition> legacyScopes = loadLegacyScopes();
+    if (legacyScopes.isEmpty()) return;
+    if (!m_scopes.isEmpty()) {
+        const bool equivalent = redbeamScopeSnapshot(m_scopes) == redbeamScopeSnapshot(legacyScopes);
+        m_projectSession->recordLegacyImportReport(
+            m_projectSession->documentIdForPath(m_documentPath),
+            QStringLiteral("qsettings-scopes"),
+            redbeamScopeSnapshotFingerprint(legacyScopes),
+            equivalent ? QStringLiteral("ignored") : QStringLiteral("conflict"),
+            {{QStringLiteral("summary"),
+              equivalent ? QStringLiteral("QSettings scopes match project.db and were ignored by precedence.")
+                         : QStringLiteral("QSettings scopes differ from higher-precedence project or embedded data. Higher-precedence scopes were kept.")},
+             {QStringLiteral("projectScopeCount"), m_scopes.size()},
+             {QStringLiteral("legacyScopeCount"), legacyScopes.size()}});
+        return;
+    }
+    bool imported = false;
+    for (const RedbeamScopeDefinition &legacy : legacyScopes) {
+        const RedbeamCommandResult result = m_projectSession->commands()->execute(
+            {RedbeamCommandType::CreateScope,
+             {{QStringLiteral("id"), legacy.id},
+              {QStringLiteral("label"), legacy.label},
+              {QStringLiteral("scopeType"), projectScopeType(legacy.type)},
+              {QStringLiteral("color"), legacy.parameters.value(QStringLiteral("scopeColor")).toString()},
+              {QStringLiteral("specifications"), legacy.parameters}},
+             RedbeamCommandOrigin::Import,
+             QStringLiteral("legacy-settings"),
+             {}});
+        imported = imported || result.ok;
+    }
+    if (imported) {
+        loadProjectScopes();
+        m_projectSession->recordLegacyImportReport(
+            m_projectSession->documentIdForPath(m_documentPath),
+            QStringLiteral("qsettings-scopes"),
+            redbeamScopeSnapshotFingerprint(legacyScopes),
+            QStringLiteral("imported"),
+            {{QStringLiteral("summary"), QStringLiteral("Imported QSettings scopes because project.db and the embedded v3 payload had no scope state.")},
+             {QStringLiteral("legacyScopeCount"), legacyScopes.size()}});
+    }
+}
+
+QList<RedbeamScopeDefinition> RedbeamScopeStore::loadLegacyScopes() const
+{
+    QList<RedbeamScopeDefinition> scopes;
     QSettings settings;
     QByteArray raw = settings.value(settingsKey()).toByteArray();
     if (raw.isEmpty()) {
@@ -4264,15 +4697,67 @@ void RedbeamScopeStore::load()
         }
         if (!scope.id.isEmpty() && !scope.label.isEmpty() && !scope.type.isEmpty()) {
             if (scope.parameters.value(QStringLiteral("scopeColor")).toString().trimmed().isEmpty()) {
-                scope.parameters[QStringLiteral("scopeColor")] = redbeamDistinctScopeColor(m_scopes).name(QColor::HexRgb);
+                scope.parameters[QStringLiteral("scopeColor")] = redbeamDistinctScopeColor(scopes).name(QColor::HexRgb);
             }
-            m_scopes.append(scope);
+            scopes.append(scope);
         }
     }
+    return scopes;
+}
+
+void RedbeamScopeStore::loadProjectScopes()
+{
+    if (!m_projectSession || m_loadingProject) {
+        return;
+    }
+    m_loadingProject = true;
+    const RedbeamQueryResult result = m_projectSession->queries()->execute({RedbeamQueryType::Scopes, {}});
+    if (result.ok) {
+        QList<RedbeamScopeDefinition> scopes;
+        const QJsonArray array = result.data.value(QStringLiteral("scopes")).toArray();
+        for (const QJsonValue &value : array) {
+            const QJsonObject object = value.toObject();
+            RedbeamScopeDefinition scope;
+            scope.id = object.value(QStringLiteral("id")).toString();
+            scope.label = object.value(QStringLiteral("label")).toString();
+            const QString type = object.value(QStringLiteral("scopeType")).toString();
+            if (type == QLatin1String("baffle_cassette")) scope.type = QStringLiteral("Baffle Cassette");
+            else if (type == QLatin1String("panels")) scope.type = QStringLiteral("Panels");
+            else if (type == QLatin1String("planks")) scope.type = QStringLiteral("Planks");
+            else if (type == QLatin1String("custom_assembly")) scope.type = QStringLiteral("Custom Assembly");
+            else scope.type = QStringLiteral("Baffle");
+            scope.parameters = defaultParametersForType(scope.type);
+            const QJsonObject specifications = object.value(QStringLiteral("specifications")).toObject();
+            for (auto iterator = specifications.begin(); iterator != specifications.end(); ++iterator) {
+                scope.parameters.insert(iterator.key(), iterator.value());
+            }
+            if (scope.parameters.value(QStringLiteral("scopeColor")).toString().isEmpty()) {
+                scope.parameters.insert(QStringLiteral("scopeColor"), object.value(QStringLiteral("color")).toString(QStringLiteral("#4C8DFF")));
+            }
+            scopes.append(scope);
+        }
+        m_scopes = scopes;
+    }
+    m_loadingProject = false;
+}
+
+QString RedbeamScopeStore::projectScopeType(const QString &type)
+{
+    const QString normalized = type.trimmed().toLower();
+    if (normalized == QLatin1String("baffle cassette") || normalized == QLatin1String("baffle_cassette")) return QStringLiteral("baffle_cassette");
+    if (normalized == QLatin1String("panel") || normalized == QLatin1String("panels")) return QStringLiteral("panels");
+    if (normalized == QLatin1String("plank") || normalized == QLatin1String("planks")) return QStringLiteral("planks");
+    if (normalized == QLatin1String("custom") || normalized == QLatin1String("custom assembly") || normalized == QLatin1String("custom_assembly")) {
+        return QStringLiteral("custom_assembly");
+    }
+    return QStringLiteral("baffle");
 }
 
 void RedbeamScopeStore::save() const
 {
+    if (m_projectSession) {
+        return;
+    }
     QJsonArray array;
     for (const RedbeamScopeDefinition &scope : m_scopes) {
         QJsonObject object;
@@ -4317,7 +4802,8 @@ RedbeamScopePanel::RedbeamScopePanel(RedbeamScopeStore *store, Okular::Document 
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(6);
 
-    auto *headerLayout = new QVBoxLayout();
+    m_headerWidget = new QWidget(this);
+    auto *headerLayout = new QVBoxLayout(m_headerWidget);
     headerLayout->setContentsMargins(0, 0, 0, 0);
     headerLayout->setSpacing(4);
 
@@ -4329,18 +4815,19 @@ RedbeamScopePanel::RedbeamScopePanel(RedbeamScopeStore *store, Okular::Document 
     titleRow->addWidget(title);
     titleRow->addStretch();
     if (!m_detachedView) {
-        auto *popOutButton = new QToolButton(this);
-        popOutButton->setText(i18n("Pop Out"));
-        popOutButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        popOutButton->setIcon(QIcon::fromTheme(QStringLiteral("window-new"), QIcon::fromTheme(QStringLiteral("document-open"))));
-        popOutButton->setAutoRaise(true);
-        popOutButton->setToolTip(i18n("Open the active scope configuration and quantities in a detached window."));
-        connect(popOutButton, &QToolButton::clicked, this, &RedbeamScopePanel::popOut);
-        titleRow->addWidget(popOutButton);
+        m_popOutButton = new QToolButton(this);
+        m_popOutButton->setText(i18n("Pop Out"));
+        m_popOutButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_popOutButton->setIcon(RedbeamIcons::icon(QStringLiteral("window-new")));
+        m_popOutButton->setAutoRaise(true);
+        m_popOutButton->setProperty("redbeamButton", true);
+        m_popOutButton->setToolTip(i18n("Open the active scope configuration and quantities in a detached window."));
+        connect(m_popOutButton, &QToolButton::clicked, this, &RedbeamScopePanel::popOut);
+        titleRow->addWidget(m_popOutButton);
     }
     headerLayout->addLayout(titleRow);
 
-    auto *activeHeader = new QWidget(this);
+    auto *activeHeader = new QWidget(m_headerWidget);
     activeHeader->setObjectName(QStringLiteral("redbeamActiveScopeHeader"));
     activeHeader->setStyleSheet(QStringLiteral("QWidget#redbeamActiveScopeHeader { border: 1px solid palette(mid); border-radius: 6px; padding: 4px; }"));
     auto *activeHeaderLayout = new QHBoxLayout(activeHeader);
@@ -4364,7 +4851,7 @@ RedbeamScopePanel::RedbeamScopePanel(RedbeamScopeStore *store, Okular::Document 
     activeTextLayout->addWidget(m_activeScopeMetaLabel);
     activeHeaderLayout->addLayout(activeTextLayout, 1);
     headerLayout->addWidget(activeHeader);
-    layout->addLayout(headerLayout);
+    layout->addWidget(m_headerWidget);
 
     m_scopeStack = new QStackedWidget(this);
     m_scopeStack->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
@@ -4396,6 +4883,25 @@ void RedbeamScopePanel::beginDocumentContextHydration(const QString &documentPat
                         .arg(generation)
                         .arg(m_documentContextRestoreCompletedGeneration)
                         .arg(reason, documentPath));
+}
+
+void RedbeamScopePanel::setWorkspacePresentation(bool enabled)
+{
+    if (m_workspacePresentation == enabled) {
+        return;
+    }
+    m_workspacePresentation = enabled;
+    if (auto *rootLayout = qobject_cast<QVBoxLayout *>(layout())) {
+        rootLayout->setContentsMargins(enabled ? 0 : 6, enabled ? 0 : 6, enabled ? 0 : 6, enabled ? 0 : 6);
+        rootLayout->setSpacing(enabled ? 0 : 6);
+    }
+    if (m_headerWidget) {
+        m_headerWidget->setVisible(!enabled);
+    }
+    if (m_popOutButton) {
+        m_popOutButton->setVisible(!enabled);
+    }
+    rebuildToolBox();
 }
 
 void RedbeamScopePanel::setDocumentPath(const QString &documentPath)
@@ -5367,6 +5873,35 @@ void RedbeamScopePanel::deleteScope()
     rebuildToolBox();
 }
 
+void RedbeamScopePanel::activateWorkspaceTool(const QString &scopeId, const QString &toolId)
+{
+    const QString normalized = toolId.trimmed().toLower();
+    int tool = 0;
+    if (normalized == QLatin1String("area")) {
+        tool = RedbeamAreaScopeTool;
+    } else if (normalized == QLatin1String("cutout")) {
+        tool = RedbeamCutoutScopeTool;
+    } else if (normalized == QLatin1String("origin")) {
+        tool = RedbeamPatternOriginScopeTool;
+    } else if (normalized == QLatin1String("direction")) {
+        tool = RedbeamPatternDirectionScopeTool;
+    } else if (normalized == QLatin1String("markup")) {
+        tool = RedbeamMarkupPolygonScopeTool;
+    } else if (normalized == QLatin1String("highlight")) {
+        tool = RedbeamTextHighlightScopeTool;
+    } else if (normalized == QLatin1String("callout")) {
+        tool = RedbeamTextCalloutScopeTool;
+    } else if (normalized == QLatin1String("linear")) {
+        tool = RedbeamLinearScopeTool;
+    } else if (normalized == QLatin1String("count")) {
+        tool = RedbeamCountScopeTool;
+    }
+    if (tool > 0) {
+        setActiveScopeId(scopeId);
+        activateScopeTool(scopeId, tool);
+    }
+}
+
 void RedbeamScopePanel::popOut()
 {
     if (m_detachedWindow) {
@@ -5620,6 +6155,20 @@ void RedbeamScopePanel::bakeLayout()
         return;
     }
     const QList<RedbeamComputedLayout> &layouts = calculation.layouts;
+
+    const QStringList calculationWarnings = redbeamLayoutDiagnosticWarnings(m_document, scopeId, documentPath);
+    const RedbeamCommandResult recordedCalculation = redbeamRecordCalculation(
+        m_store,
+        redbeamCalculationCommandPayload(scope, calculation, documentPath, calculationWarnings, true));
+    if (!recordedCalculation.ok) {
+        const QString reason = i18n("The accepted calculation could not be saved to the project: %1", recordedCalculation.errorMessage);
+        redbeamScopeLog(QStringLiteral("bake-layout-abort scopeId=%1 code=%2 reason=%3")
+                            .arg(scopeId, recordedCalculation.errorCode, recordedCalculation.errorMessage));
+        if (m_pageView) {
+            m_pageView->displayMessage(i18n("Layout was not baked."), reason, PageViewMessage::Error, 7500);
+        }
+        return;
+    }
 
     const QString scopeSlugValue = scopeSlug(scopeId);
     int bakedCount = 0;
@@ -5914,6 +6463,17 @@ bool RedbeamScopePanel::runLayoutForScope(const QString &scopeId, bool activateP
         redbeamScopeLog(QStringLiteral("run-layout-warning scopeId=%1 warnings=%2").arg(scopeId, warnings.join(QStringLiteral(" | "))));
     }
 
+    const RedbeamCommandResult recordedCalculation = redbeamRecordCalculation(
+        m_store,
+        redbeamCalculationCommandPayload(scope, calculation, documentPath, warnings, false));
+    if (!recordedCalculation.ok) {
+        redbeamScopeLog(QStringLiteral("run-layout-persistence-warning scopeId=%1 code=%2 reason=%3")
+                            .arg(scopeId, recordedCalculation.errorCode, recordedCalculation.errorMessage));
+        if (m_pageView && activatePreview) {
+            m_pageView->displayMessage(i18n("Layout preview is not yet recorded."), recordedCalculation.errorMessage, PageViewMessage::Warning, 6500);
+        }
+    }
+
     if (m_pageView && activatePreview) {
         m_pageView->displayMessage(i18n("Live layout shown."), i18n("Rendered %1 page(s) with %2 layout items as a live Redbeam layer. It will regenerate from the embedded project payload when reopened.", layouts.size(), redbeamLayoutPieceCount(layouts)), PageViewMessage::Info, 5000);
     }
@@ -6127,14 +6687,44 @@ void RedbeamScopePanel::rerunActiveLayoutPreviews()
 QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
 {
     auto *page = new QWidget(m_scopeStack);
-    auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(4, 4, 4, 4);
-    layout->setSpacing(2);
+    page->setObjectName(QStringLiteral("redbeamScopePage"));
+    auto *pageLayout = new QHBoxLayout(page);
+    pageLayout->setContentsMargins(0, 0, 0, 0);
+    pageLayout->setSpacing(m_workspacePresentation ? 8 : 0);
+
+    auto *specificationPage = new QWidget(page);
+    specificationPage->setObjectName(QStringLiteral("redbeamScopeSpecificationPanel"));
+    auto *layout = new QVBoxLayout(specificationPage);
+    layout->setContentsMargins(m_workspacePresentation ? 10 : 4, m_workspacePresentation ? 8 : 4, m_workspacePresentation ? 8 : 4, 4);
+    layout->setSpacing(3);
+
+    QVBoxLayout *bomLayout = nullptr;
+    if (m_workspacePresentation) {
+        auto *specificationScroll = new QScrollArea(page);
+        specificationScroll->setObjectName(QStringLiteral("redbeamScopeSpecificationScroll"));
+        specificationScroll->setWidgetResizable(true);
+        specificationScroll->setFrameShape(QFrame::NoFrame);
+        specificationScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        specificationScroll->setWidget(specificationPage);
+        pageLayout->addWidget(specificationScroll, 3);
+
+        auto *bomPage = new QWidget(page);
+        bomPage->setObjectName(QStringLiteral("redbeamScopeBom"));
+        bomLayout = new QVBoxLayout(bomPage);
+        bomLayout->setContentsMargins(10, 4, 6, 4);
+        bomLayout->setSpacing(4);
+        pageLayout->addWidget(bomPage, 2);
+    } else {
+        pageLayout->addWidget(specificationPage);
+    }
 
     auto *form = new QFormLayout();
     form->setContentsMargins(0, 0, 0, 0);
-    form->setHorizontalSpacing(4);
-    form->setVerticalSpacing(2);
+    form->setHorizontalSpacing(8);
+    form->setVerticalSpacing(3);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    form->setFormAlignment(Qt::AlignTop);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     auto *labelEdit = new QLineEdit(scope.label, page);
     labelEdit->setProperty("scopeId", scope.id);
     connect(labelEdit, &QLineEdit::editingFinished, this, &RedbeamScopePanel::scopeLabelEdited);
@@ -6157,7 +6747,7 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
     const QColor scopeColor = redbeamScopePrimaryColor(scope);
     scopeColorButton->setText(scopeColor.name(QColor::HexRgb).toUpper());
     scopeColorButton->setFocusPolicy(Qt::NoFocus);
-    scopeColorButton->setStyleSheet(QStringLiteral("text-align:left; padding:1px 4px; background:%1; color:%2; border:1px solid palette(mid);").arg(scopeColor.name(), scopeColor.lightnessF() < 0.45 ? QStringLiteral("white") : QStringLiteral("black")));
+    scopeColorButton->setStyleSheet(QStringLiteral("text-align:left; padding:0 8px; min-height:30px; border-radius:6px; font-weight:600; background:%1; color:%2; border:1px solid palette(mid);").arg(scopeColor.name(), scopeColor.lightnessF() < 0.45 ? QStringLiteral("white") : QStringLiteral("black")));
     scopeColorButton->setProperty("scopeId", scope.id);
     connect(scopeColorButton, &QPushButton::clicked, this, &RedbeamScopePanel::chooseScopeColor);
     form->addRow(i18n("Color"), scopeColorButton);
@@ -6195,7 +6785,6 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
         unitLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
         unitLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         unitLabel->setToolTip(i18n("Interpreted unit: %1", redbeamUnitDisplayText(unitValue)));
-        unitLabel->setStyleSheet(QStringLiteral("font-size: 10px; font-weight: 600; padding-left: 3px;"));
         fieldLayout->addWidget(unitLabel, 0, Qt::AlignVCenter);
 
         form->addRow(title, fieldWidget);
@@ -6269,7 +6858,6 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
                                      : i18n("Show outside-boundary overage for partial pieces using a translucent version of the same color."),
                         0,
                         0);
-    addVisibilityToggle(i18n("Dim PDF"), QStringLiteral("dimPageContent"), scope.parameters.value(QStringLiteral("dimPageContent")).toString() == QStringLiteral("true"), i18n("Fade the underlying sheet content to 50% so computed layout previews are easier to read."), 0, 1);
     if (!isPanelScope && !isPlankScope) {
         addVisibilityToggle(i18n("Joiners"), QStringLiteral("showJoiners"), scope.parameters.value(QStringLiteral("showJoiners")).toString() != QStringLiteral("false"), i18n("Show or hide joiner markers in the live layout preview."), 1, 0);
         addVisibilityToggle(i18n("Caps"), QStringLiteral("showEndCaps"), scope.parameters.value(QStringLiteral("showEndCaps")).toString() != QStringLiteral("false"), i18n("Show or hide end-cap markers in the live layout preview."), 1, 1);
@@ -6315,26 +6903,26 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
 
     layout->addLayout(form);
 
-    const QString compactToolStyle = QStringLiteral("QToolButton { padding: 1px 4px; } QPushButton { padding: 1px 4px; }");
     auto *crudRow = new QHBoxLayout();
     auto *duplicateButton = new QToolButton(page);
     duplicateButton->setText(i18n("Duplicate"));
     duplicateButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    duplicateButton->setIcon(QIcon::fromTheme(QStringLiteral("edit-copy"), QIcon::fromTheme(QStringLiteral("document-duplicate"))));
+    duplicateButton->setIcon(RedbeamIcons::icon(QStringLiteral("edit-copy")));
     duplicateButton->setToolTip(i18n("Duplicate this scope configuration."));
     duplicateButton->setAutoRaise(true);
+    duplicateButton->setProperty("redbeamButton", true);
     duplicateButton->setProperty("scopeId", scope.id);
-    duplicateButton->setStyleSheet(compactToolStyle);
     connect(duplicateButton, &QToolButton::clicked, this, &RedbeamScopePanel::duplicateScope);
     crudRow->addWidget(duplicateButton);
     auto *deleteButton = new QToolButton(page);
     deleteButton->setText(i18n("Delete"));
     deleteButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    deleteButton->setIcon(QIcon::fromTheme(QStringLiteral("edit-delete"), QIcon::fromTheme(QStringLiteral("user-trash"))));
+    deleteButton->setIcon(RedbeamIcons::icon(QStringLiteral("edit-delete")));
     deleteButton->setToolTip(i18n("Remove this scope from the scope store. Existing annotations are left in place."));
     deleteButton->setAutoRaise(true);
+    deleteButton->setProperty("redbeamButton", true);
+    deleteButton->setProperty("redbeamDanger", true);
     deleteButton->setProperty("scopeId", scope.id);
-    deleteButton->setStyleSheet(compactToolStyle + QStringLiteral(" QToolButton { color:#b00020; }"));
     connect(deleteButton, &QToolButton::clicked, this, &RedbeamScopePanel::deleteScope);
     crudRow->addWidget(deleteButton);
     crudRow->addStretch();
@@ -6365,91 +6953,119 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
     auto *bakeButton = new QToolButton(page);
     bakeButton->setText(i18n("Bake Layout"));
     bakeButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    bakeButton->setIcon(QIcon::fromTheme(QStringLiteral("dialog-ok-apply"), QIcon::fromTheme(QStringLiteral("object-locked"))));
+    bakeButton->setIcon(RedbeamIcons::icon(QStringLiteral("dialog-ok-apply")));
     bakeButton->setProperty("scopeId", scope.id);
+    bakeButton->setProperty("redbeamButton", true);
     bakeButton->setFocusPolicy(Qt::NoFocus);
     bakeButton->setEnabled(layoutReady);
-    bakeButton->setStyleSheet(compactToolStyle);
     bakeButton->setToolTip(layoutReady ? i18n("Freeze the current automatic layout so cutout edits stop auto-regenerating it.") : initialStatusText);
     connect(bakeButton, &QToolButton::clicked, this, &RedbeamScopePanel::bakeLayout);
     actionRow->addWidget(bakeButton);
     auto *exportButton = new QToolButton(page);
     exportButton->setText(i18n("Export"));
     exportButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    exportButton->setIcon(QIcon::fromTheme(QStringLiteral("document-export")));
+    exportButton->setIcon(RedbeamIcons::icon(QStringLiteral("document-export")));
+    exportButton->setProperty("redbeamButton", true);
     exportButton->setFocusPolicy(Qt::NoFocus);
-    exportButton->setStyleSheet(compactToolStyle);
     exportButton->setToolTip(i18n("Create a Redbeam takeoff export report PDF and TSV sidecar for all scopes."));
     connect(exportButton, &QToolButton::clicked, this, &RedbeamScopePanel::exportTakeoffPackage);
     actionRow->addWidget(exportButton);
     actionRow->addStretch();
     layout->addLayout(actionRow);
 
+    QVBoxLayout *quantityColumn = bomLayout ? bomLayout : layout;
     auto *bomHeaderRow = new QHBoxLayout();
     auto *bomLabel = new QLabel(i18n("BOM"), page);
+    QFont bomFont = bomLabel->font();
+    bomFont.setBold(true);
+    bomLabel->setFont(bomFont);
     bomHeaderRow->addWidget(bomLabel);
     bomHeaderRow->addStretch();
-    auto *copyBomButton = new QPushButton(i18n("Copy"), page);
+    auto *copyBomButton = new QToolButton(page);
+    copyBomButton->setText(i18n("Copy"));
+    copyBomButton->setIcon(RedbeamIcons::icon(QStringLiteral("edit-copy")));
+    copyBomButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    copyBomButton->setProperty("redbeamButton", true);
     copyBomButton->setFocusPolicy(Qt::NoFocus);
-    copyBomButton->setStyleSheet(compactToolStyle);
     connect(copyBomButton, &QPushButton::clicked, this, [this, scope]() {
         if (QClipboard *cb = QApplication::clipboard()) {
             cb->setText(quantityClipboardText(scope));
         }
     });
     bomHeaderRow->addWidget(copyBomButton);
-    layout->addLayout(bomHeaderRow);
+    quantityColumn->addLayout(bomHeaderRow);
 
     auto *quantityTable = new QTableWidget(page);
+    quantityTable->setObjectName(QStringLiteral("redbeamScopeQuantityTable"));
     quantityTable->setColumnCount(2);
     quantityTable->setHorizontalHeaderLabels({i18n("Item"), i18n("Qty")});
     quantityTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     quantityTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     quantityTable->verticalHeader()->setVisible(false);
-    quantityTable->verticalHeader()->setDefaultSectionSize(20);
+    quantityTable->verticalHeader()->setDefaultSectionSize(m_workspacePresentation ? 18 : 20);
     quantityTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     quantityTable->setSelectionMode(QAbstractItemView::NoSelection);
     quantityTable->setFocusPolicy(Qt::NoFocus);
-    quantityTable->setMinimumHeight(150);
-    quantityTable->setMaximumHeight(230);
+    quantityTable->setVerticalScrollBarPolicy(m_workspacePresentation ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
+    quantityTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    quantityTable->setMinimumHeight(120);
+    quantityTable->setMaximumHeight(m_workspacePresentation ? QWIDGETSIZE_MAX : 230);
     refreshQuantityTable(scope, quantityTable);
-    layout->addWidget(quantityTable);
+    if (m_workspacePresentation) {
+        const int headerHeight = qMax(22, quantityTable->horizontalHeader()->sizeHint().height());
+        const int bodyHeight = quantityTable->rowCount() * quantityTable->verticalHeader()->defaultSectionSize();
+        const int fullTableHeight = headerHeight + bodyHeight + quantityTable->frameWidth() * 2 + 2;
+        quantityTable->setFixedHeight(fullTableHeight);
+    }
+    quantityColumn->addWidget(quantityTable);
+    if (bomLayout) {
+        bomLayout->addStretch();
+    }
 
-    auto *markupToggle = new QToolButton(page);
-    markupToggle->setText(i18n("Show Scope Markups"));
-    markupToggle->setCheckable(true);
-    markupToggle->setChecked(false);
-    markupToggle->setArrowType(Qt::RightArrow);
-    markupToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    markupToggle->setProperty("scopeId", scope.id);
-    markupToggle->setFocusPolicy(Qt::NoFocus);
-    connect(markupToggle, &QToolButton::toggled, this, &RedbeamScopePanel::toggleMarkupSection);
-    layout->addWidget(markupToggle);
+    QToolButton *markupToggle = nullptr;
+    QWidget *markupSection = nullptr;
+    QTableWidget *table = nullptr;
+    if (!m_workspacePresentation) {
+        markupToggle = new QToolButton(page);
+        markupToggle->setText(i18n("Show Scope Markups"));
+        markupToggle->setCheckable(true);
+        markupToggle->setChecked(false);
+        markupToggle->setArrowType(Qt::RightArrow);
+        markupToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        markupToggle->setProperty("scopeId", scope.id);
+        markupToggle->setFocusPolicy(Qt::NoFocus);
+        connect(markupToggle, &QToolButton::toggled, this, &RedbeamScopePanel::toggleMarkupSection);
+        layout->addWidget(markupToggle);
 
-    auto *markupSection = new QWidget(page);
-    auto *markupSectionLayout = new QVBoxLayout(markupSection);
-    markupSectionLayout->setContentsMargins(0, 0, 0, 0);
-    markupSectionLayout->setSpacing(2);
-    auto *table = new QTableWidget(markupSection);
-    table->setColumnCount(4);
-    table->setHorizontalHeaderLabels({i18n("Page"), i18n("Kind"), i18n("Contents"), i18n("Annotation ID")});
-    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
-    table->verticalHeader()->setVisible(false);
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    refreshMarkupTable(scope, table);
-    markupSectionLayout->addWidget(table);
-    markupSection->setVisible(false);
-    layout->addWidget(markupSection);
+        markupSection = new QWidget(page);
+        auto *markupSectionLayout = new QVBoxLayout(markupSection);
+        markupSectionLayout->setContentsMargins(0, 0, 0, 0);
+        markupSectionLayout->setSpacing(2);
+        table = new QTableWidget(markupSection);
+        table->setColumnCount(4);
+        table->setHorizontalHeaderLabels({i18n("Page"), i18n("Kind"), i18n("Contents"), i18n("Annotation ID")});
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+        table->verticalHeader()->setVisible(false);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        refreshMarkupTable(scope, table);
+        markupSectionLayout->addWidget(table);
+        markupSection->setVisible(false);
+        layout->addWidget(markupSection);
+    }
 
-    auto *scrollArea = new QScrollArea(m_scopeStack);
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setWidget(page);
+    QWidget *presentedPage = page;
+    if (!m_workspacePresentation) {
+        auto *scrollArea = new QScrollArea(m_scopeStack);
+        scrollArea->setWidgetResizable(true);
+        scrollArea->setWidget(page);
+        presentedPage = scrollArea;
+    }
 
     ScopeWidgets widgets;
     widgets.id = scope.id;
-    widgets.page = scrollArea;
+    widgets.page = presentedPage;
     widgets.labelEdit = labelEdit;
     widgets.yieldSlider = yieldSlider;
     widgets.patternStatusLabel = patternStatusLabel;
@@ -6460,7 +7076,7 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
     widgets.markupSection = markupSection;
     widgets.markupTable = table;
     m_scopeWidgets.append(widgets);
-    return scrollArea;
+    return presentedPage;
 }
 
 QWidget *RedbeamScopePanel::buildEmptyScopePage() const
@@ -6670,22 +7286,47 @@ void RedbeamScopePanel::refreshQuantityTable(const RedbeamScopeDefinition &scope
         }
     };
 
+    const auto finalizeTable = [this, table]() {
+        if (!m_workspacePresentation) {
+            return;
+        }
+        constexpr int rowHeight = 17;
+        table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+        table->verticalHeader()->setDefaultSectionSize(rowHeight);
+        for (int index = 0; index < table->rowCount(); ++index) {
+            table->setRowHeight(index, rowHeight);
+        }
+        const int headerHeight = qMax(22, table->horizontalHeader()->sizeHint().height());
+        table->setFixedHeight(headerHeight + table->rowCount() * rowHeight + 4);
+    };
+
     if (!m_document) {
         addRow(i18n("Pages Ready"), QStringLiteral("—"));
         addUnavailableRows();
+        finalizeTable();
         return;
     }
 
     const RedbeamScopeLayoutResult calculation = redbeamComputeLayoutsForScope(m_document, scope.id, scope, m_store ? m_store->documentPath() : QString());
     addRow(i18n("Pages Ready"), redbeamLayoutCoverageText(m_document, calculation, false));
     if (!calculation.isComplete()) {
+        int blockedPages = 0;
+        QString firstBlocker;
         for (int pageIndex : calculation.areaPages) {
             const QString blocker = calculation.pageBlockers.value(pageIndex);
             if (!blocker.isEmpty()) {
-                addRow(i18n("Page %1", redbeamPageDisplayLabel(m_document, pageIndex)), blocker);
+                ++blockedPages;
+                if (firstBlocker.isEmpty()) {
+                    firstBlocker = i18n("Page %1: %2", redbeamPageDisplayLabel(m_document, pageIndex), blocker);
+                }
             }
         }
+        if (blockedPages > 0) {
+            addRow(i18n("Blocked pages"), QString::number(blockedPages));
+            addRow(i18n("First issue"), firstBlocker);
+        }
         addUnavailableRows();
+        finalizeTable();
         return;
     }
 
@@ -6728,6 +7369,7 @@ void RedbeamScopePanel::refreshQuantityTable(const RedbeamScopeDefinition &scope
         addRow(i18n("End Caps"), QString::number(redbeamRoundUpQuantity(summary.endCapCount)));
         addRow(i18n("Joiners"), QString::number(redbeamRoundUpQuantity(summary.joinerCount)));
     }
+    finalizeTable();
 }
 
 QString RedbeamScopePanel::quantityClipboardText(const RedbeamScopeDefinition &scope) const
@@ -7226,8 +7868,29 @@ void RedbeamScopePanel::exportTakeoffPackage()
 
     const QString baseName = QFileInfo(m_store->documentPath()).completeBaseName();
     const QString defaultName = (baseName.isEmpty() ? QStringLiteral("redbeam-takeoff-export") : baseName + QStringLiteral("-redbeam-takeoff-export")) + QStringLiteral(".pdf");
+    QString artifactId;
+    if (RedbeamProjectSession *session = m_store->projectSession()) {
+        const RedbeamCommandResult artifact = session->commands()->execute(
+            {RedbeamCommandType::GenerateArtifact,
+             {{QStringLiteral("title"), defaultName},
+              {QStringLiteral("artifactType"), QStringLiteral("quantity_report")},
+              {QStringLiteral("initialState"), QStringLiteral("accepted_pending_save")},
+              {QStringLiteral("metadata"),
+               QJsonObject{{QStringLiteral("sourceDocumentPath"), m_store->documentPath()},
+                           {QStringLiteral("formats"), QJsonArray{QStringLiteral("pdf"), QStringLiteral("tsv")}}}}},
+             RedbeamCommandOrigin::Manual,
+             QStringLiteral("viewer"),
+             {}});
+        if (!artifact.ok) {
+            QMessageBox::warning(this, i18n("Redbeam Takeoff Export"), i18n("The output could not be registered in the project: %1", artifact.errorMessage));
+            return;
+        }
+        artifactId = artifact.data.value(QStringLiteral("entityId")).toString();
+    }
     const QString selectedPath = QFileDialog::getSaveFileName(this, i18nc("@title:window", "Export Redbeam Takeoff"), QDir::home().filePath(defaultName), i18n("PDF files (*.pdf)"));
     if (selectedPath.isEmpty()) {
+        // The accepted artifact intentionally remains pending so cancellation is
+        // never confused with a successful export.
         return;
     }
 
@@ -7241,6 +7904,30 @@ void RedbeamScopePanel::exportTakeoffPackage()
     if (!result.ok) {
         QMessageBox::warning(this, i18n("Redbeam Takeoff Export"), i18n("Could not export Redbeam takeoff package: %1", result.errorMessage));
         return;
+    }
+
+    if (!artifactId.isEmpty()) {
+        QFile output(result.pdfPath);
+        QString fingerprint;
+        if (output.open(QIODevice::ReadOnly)) {
+            fingerprint = QString::fromLatin1(QCryptographicHash::hash(output.readAll(), QCryptographicHash::Sha256).toHex());
+        }
+        if (RedbeamProjectSession *session = m_store->projectSession()) {
+            const RedbeamCommandResult exported = session->commands()->execute(
+                {RedbeamCommandType::ExportArtifact,
+                 {{QStringLiteral("artifactId"), artifactId},
+                  {QStringLiteral("destinationPath"), result.pdfPath},
+                  {QStringLiteral("contentFingerprint"), fingerprint},
+                  {QStringLiteral("confirmedWritten"), true}},
+                 RedbeamCommandOrigin::Manual,
+                 QStringLiteral("viewer"),
+                 {}});
+            if (!exported.ok) {
+                QMessageBox::warning(this,
+                                     i18n("Redbeam Takeoff Export"),
+                                     i18n("The files were written, but the project export record needs attention: %1", exported.errorMessage));
+            }
+        }
     }
 
     if (m_pageView) {
@@ -7606,6 +8293,8 @@ void RedbeamScopePanel::restoreManagedAnnotations()
             }
         }
         m_store->setScopes(scopes);
+    } else {
+        m_store->importLegacySettingsScopesAfterEmbedded();
     }
 
     QString calibrationField;
@@ -7795,6 +8484,12 @@ void RedbeamScopePanel::activateScopeTool(const QString &scopeId, int tool)
     case RedbeamTextCalloutScopeTool:
         annotatorTool = PageViewAnnotator::RedbeamScopeTool::TextCallout;
         break;
+    case RedbeamLinearScopeTool:
+        annotatorTool = PageViewAnnotator::RedbeamScopeTool::Linear;
+        break;
+    case RedbeamCountScopeTool:
+        annotatorTool = PageViewAnnotator::RedbeamScopeTool::Count;
+        break;
     case RedbeamAreaScopeTool:
     default:
         annotatorTool = PageViewAnnotator::RedbeamScopeTool::AreaShape;
@@ -7822,6 +8517,10 @@ void RedbeamScopePanel::activateScopeTool(const QString &scopeId, int tool)
                 detail = i18n("Drag across text to highlight it with this scope's color.");
             } else if (tool == RedbeamTextCalloutScopeTool) {
                 detail = i18n("Drag a text callout box for this scope. It will not affect quantities.");
+            } else if (tool == RedbeamLinearScopeTool) {
+                detail = i18n("Draw a calibrated linear takeoff for this scope.");
+            } else if (tool == RedbeamCountScopeTool) {
+                detail = i18n("Click once for each counted item in this scope.");
             }
             m_pageView->displayMessage(i18n("Redbeam tool active."), detail, PageViewMessage::Info, 2500);
         }

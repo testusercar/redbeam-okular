@@ -6,8 +6,8 @@
 .DESCRIPTION
     This script packages an already-built, qmerged CraftRoot runtime. It does
     not build Okular and does not download dependencies. The input CraftRoot is
-    expected to contain bin\okular.exe plus the runtime DLLs, plugins, QML,
-    translations, icons, and configuration files installed by KDE Craft.
+    expected to contain bin\okular.exe plus the focused desktop runtime DLLs,
+    plugins, translations, icons, and configuration files installed by KDE Craft.
 #>
 [CmdletBinding()]
 param(
@@ -45,6 +45,11 @@ function Resolve-FullPath {
 $repoRoot = Resolve-FullPath (Join-Path $PSScriptRoot '..\..')
 $craftRootPath = Resolve-FullPath $CraftRoot
 $outDirPath = Resolve-FullPath $OutDir
+$gitStatus = @(& git -C $repoRoot status --porcelain)
+if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the REDBEAM source checkout.' }
+if ($gitStatus.Count) { throw 'Release packaging requires a clean committed checkout so the corresponding-source archive matches the binaries.' }
+$sourceCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $sourceCommit) { throw 'Could not identify the REDBEAM source commit.' }
 
 if (-not $Version) {
     $gitVersion = $null
@@ -113,14 +118,15 @@ if (Test-Path -LiteralPath $stageRoot) {
 }
 New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 
-# Runtime-oriented top-level entries used by KDE/Qt applications on Windows.
-# Deliberately omit build/download/cache/source/development roots.
+# Audited runtime-root allowlist for the focused Windows desktop product.
+# QML/mobile trees and every build/download/cache/source/development root are
+# deliberately absent; files outside these roots cannot enter the stage.
 $runtimeEntries = @(
     'bin',
     'lib',
     'libexec',
+    'licenses',
     'plugins',
-    'qml',
     'resources',
     'share',
     'ssl',
@@ -132,6 +138,19 @@ foreach ($entry in $runtimeEntries) {
     if (Test-Path -LiteralPath $source) {
         Copy-Item -LiteralPath $source -Destination (Join-Path $stageRoot $entry) -Recurse -Force
     }
+}
+
+# Keep inherited dependency notices in the location used by the in-app About
+# page. Enumerate each source item so root files cannot be skipped by a
+# wildcard copy.
+$craftLicenses = Join-Path $stageRoot 'licenses'
+if (Test-Path -LiteralPath $craftLicenses -PathType Container) {
+    $runtimeLicenses = Join-Path $stageRoot 'share\licenses'
+    New-Item -ItemType Directory -Force -Path $runtimeLicenses | Out-Null
+    foreach ($licenseItem in Get-ChildItem -LiteralPath $craftLicenses -Force) {
+        Copy-Item -LiteralPath $licenseItem.FullName -Destination (Join-Path $runtimeLicenses $licenseItem.Name) -Recurse -Force
+    }
+    Remove-Item -LiteralPath $craftLicenses -Recurse -Force
 }
 
 # Keep useful root-level runtime config files if Craft produced them.
@@ -243,6 +262,54 @@ foreach ($relativeDevArtifact in @(
     }
 }
 
+# REDBEAM's viewer boundary is deliberately narrow. A shared Craft root is
+# acceptable as packaging input only when its installed Okular generator set
+# matches the focused build exactly; do not silently ship or delete unexpected
+# engines because that would hide a build/configuration regression.
+$generatorRoot = Join-Path $stageRoot 'plugins\okular_generators'
+$approvedGeneratorDlls = @(
+    'okulargenerator_kimgio.dll',
+    'okulargenerator_poppler.dll',
+    'okulargenerator_tiff.dll'
+)
+if (-not (Test-Path -LiteralPath $generatorRoot -PathType Container)) {
+    throw "The focused Okular generator directory is missing: $generatorRoot"
+}
+$generatorDlls = @(Get-ChildItem -LiteralPath $generatorRoot -File -Force -Filter 'okularGenerator_*.dll')
+$unexpectedGenerators = @($generatorDlls | Where-Object { $approvedGeneratorDlls -notcontains $_.Name.ToLowerInvariant() })
+if ($unexpectedGenerators.Count) {
+    throw "Unsupported generators reached the package stage: $($unexpectedGenerators.Name -join ', ')"
+}
+$missingGenerators = @($approvedGeneratorDlls | Where-Object {
+    -not (Test-Path -LiteralPath (Join-Path $generatorRoot $_) -PathType Leaf)
+})
+if ($missingGenerators.Count) {
+    throw "The focused generator set is incomplete: $($missingGenerators -join ', ')"
+}
+
+$craftAutoremoveFiles = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force -Filter '*.craft_autoremove')
+if ($craftAutoremoveFiles.Count) {
+    throw "Stale Craft autoremove files reached the package stage: $($craftAutoremoveFiles.FullName -join ', ')"
+}
+$mobileAssets = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force | Where-Object {
+    $_.FullName -match '[\\/]mobile[\\/]' -or $_.Name -match '^org\.kde\.mobile\.okular'
+})
+if ($mobileAssets.Count) {
+    throw "Mobile assets reached the desktop package stage: $($mobileAssets.FullName -join ', ')"
+}
+$forbiddenFeatureArtifacts = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force | Where-Object {
+    $_.Name -match '^(Qt6Qml|Qt6Quick|Qt6TextToSpeech|KF6Purpose|phonon4qt6).*\.dll$' -or
+    $_.FullName -match '[\\/](qml|phonon4qt6_backend|texttospeech)[\\/]'
+})
+if ($forbiddenFeatureArtifacts.Count) {
+    throw "Disabled feature runtime artifacts reached the package stage: $($forbiddenFeatureArtifacts.FullName -join ', ')"
+}
+$unexpectedRuntimeTools = @(Get-ChildItem -LiteralPath (Join-Path $stageRoot 'bin') -File -Force -Filter '*.exe' |
+    Where-Object { $runtimeExeAllowlist -notcontains $_.Name.ToLowerInvariant() })
+if ($unexpectedRuntimeTools.Count) {
+    throw "Development or unapproved executable tools reached the package stage: $($unexpectedRuntimeTools.Name -join ', ')"
+}
+
 $stagedOkularExe = Join-Path $stageRoot 'bin\okular.exe'
 if (-not (Test-Path -LiteralPath $stagedOkularExe -PathType Leaf)) {
     throw 'Packaging removed bin\okular.exe unexpectedly.'
@@ -252,26 +319,63 @@ $launcherCmd = @'
 @echo off
 setlocal
 set "ROOT=%~dp0"
-set "QT_PLUGIN_PATH=%ROOT%plugins"
-set "QML2_IMPORT_PATH=%ROOT%qml"
-set "QT_TRANSLATIONS_PATH=%ROOT%translations"
-start "" "%ROOT%bin\okular.exe" %*
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT%redbeam-okular.ps1" %*
+exit /b %ERRORLEVEL%
 '@
 Set-Content -LiteralPath (Join-Path $stageRoot 'redbeam-okular.cmd') -Value $launcherCmd -Encoding ASCII
 
 $launcherPs1 = @'
 # SPDX-License-Identifier: GPL-2.0-or-later
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Exe = Join-Path $Root 'bin\okular.exe'
-if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
-    throw "Could not find $Exe"
+$LocalData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [System.IO.Path]::GetTempPath() }
+$LogDirectory = Join-Path $LocalData 'REDBEAM\logs'
+$BootstrapLog = Join-Path $LogDirectory 'bootstrap.log'
+New-Item -ItemType Directory -Force -Path $LogDirectory | Out-Null
+if ((Test-Path -LiteralPath $BootstrapLog -PathType Leaf) -and
+    (Get-Item -LiteralPath $BootstrapLog).Length -ge 2MB) {
+    Remove-Item -LiteralPath "$BootstrapLog.1" -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $BootstrapLog -Destination "$BootstrapLog.1"
 }
-$env:QT_PLUGIN_PATH = Join-Path $Root 'plugins'
-$env:QML2_IMPORT_PATH = Join-Path $Root 'qml'
-$env:QT_TRANSLATIONS_PATH = Join-Path $Root 'translations'
-& $Exe @args
-exit $LASTEXITCODE
+function Write-LaunchLog {
+    param([string]$Level, [string]$Message)
+    Add-Content -LiteralPath $BootstrapLog -Value "$([DateTime]::UtcNow.ToString('o')) [$Level] $Message" -Encoding UTF8
+}
+try {
+    Write-LaunchLog 'INFO' '--- REDBEAM packaged bootstrap start ---'
+    Write-LaunchLog 'INFO' "Executable=$Exe"
+    $RequiredFiles = @(
+        'bin\okular.exe',
+        'bin\redbeamproject.dll',
+        'bin\bz2.dll',
+        'bin\b2-1.dll',
+        'bin\brotlicommon.dll',
+        'bin\Qt6Core.dll',
+        'bin\KF6Parts.dll',
+        'plugins\kf6\parts\okularpart.dll'
+    )
+    foreach ($RelativePath in $RequiredFiles) {
+        $Candidate = Join-Path $Root $RelativePath
+        if (-not (Test-Path -LiteralPath $Candidate -PathType Leaf)) {
+            Write-LaunchLog 'ERROR' "Missing dependency=$Candidate"
+            throw "Required runtime file is missing: $Candidate"
+        }
+        Write-LaunchLog 'INFO' "Resolved dependency=$Candidate"
+    }
+    $env:QT_PLUGIN_PATH = Join-Path $Root 'plugins'
+    $env:QT_TRANSLATIONS_PATH = Join-Path $Root 'translations'
+    Write-LaunchLog 'INFO' "Arguments=$($args -join ' ')"
+    & $Exe @args
+    $ExitCode = $LASTEXITCODE
+    Write-LaunchLog 'INFO' "Process exited. exitCode=$ExitCode"
+    exit $ExitCode
+} catch {
+    Write-LaunchLog 'ERROR' $_.Exception.Message
+    Write-Error "REDBEAM launch failed. See $BootstrapLog`n$($_.Exception.Message)"
+    exit 1
+}
 '@
 Set-Content -LiteralPath (Join-Path $stageRoot 'redbeam-okular.ps1') -Value $launcherPs1 -Encoding UTF8
 
@@ -279,7 +383,6 @@ $qtConf = @'
 [Paths]
 Prefix=..
 Plugins=plugins
-Qml2Imports=qml
 Translations=translations
 '@
 Set-Content -LiteralPath (Join-Path $stageRoot 'bin\qt.conf') -Value $qtConf -Encoding ASCII
@@ -289,6 +392,7 @@ $mcpPackageNote = if ($McpServerRoot) {
 } else {
     ''
 }
+$visualCppArchitecture = if ($Architecture -eq 'arm64') { 'ARM64' } else { 'x64' }
 $packageReadme = @"
 # Redbeam Okular Portable Package
 
@@ -302,13 +406,15 @@ This archive contains a portable Windows build of the Redbeam Okular fork.
 
 Extract the ZIP to a writable folder and run redbeam-okular.cmd.
 The launcher starts bin\\okular.exe with any command-line arguments you pass.
+Startup diagnostics are written to %LOCALAPPDATA%\\REDBEAM\\logs before the
+application starts, including failures that occur before Qt can initialize.
 
 ## Notes
 
 - This package is portable and does not include project/client data.
 - Keep the extracted directory together; Qt/KDE DLLs, plugins, translations, and icons are loaded by relative path.
 $mcpPackageNote
-- The Microsoft Visual C++ 2015-2022 ARM64 runtime is required.
+- The Microsoft Visual C++ 2015-2022 $visualCppArchitecture runtime is required.
 - Redbeam Okular is a KDE Okular fork and preserves the upstream GPL/KDE licensing context.
 - If you redistribute this package, include corresponding source availability and license notices as required by the applicable licenses.
 "@
@@ -385,7 +491,9 @@ $buildIdentity = [ordered]@{
     version = $Version
     architecture = $Architecture
     okularPartSha256 = (Get-FileHash -LiteralPath (Join-Path $stageRoot 'plugins\kf6\parts\okularpart.dll') -Algorithm SHA256).Hash
+    sourceCommit = $sourceCommit
     packagedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    approvedGenerators = @('kimgio (PNG/JPEG)', 'poppler (PDF)', 'tiff (TIFF)')
 }
 $buildIdentity |
     ConvertTo-Json |
@@ -406,6 +514,33 @@ $privatePathMatches = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Fo
 if ($privatePathMatches.Count) {
     throw "Private user paths reached the package stage: $($privatePathMatches.Path -join ', ')"
 }
+
+$componentSizes = @()
+foreach ($component in Get-ChildItem -LiteralPath $stageRoot -Force) {
+    $componentFiles = if ($component.PSIsContainer) {
+        @(Get-ChildItem -LiteralPath $component.FullName -File -Recurse -Force)
+    } else {
+        @($component)
+    }
+    $componentSizes += [ordered]@{
+        component = $component.Name
+        files = $componentFiles.Count
+        bytes = [long](($componentFiles | Measure-Object -Property Length -Sum).Sum)
+    }
+}
+$allStagedFiles = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force)
+$baselinePortableBytes = 400802720
+$sizeReport = [ordered]@{
+    baselinePortableBytes = $baselinePortableBytes
+    baselineNote = 'Pre-consolidation portable archive observed before the focused generator/package allowlist.'
+    stagedFiles = $allStagedFiles.Count
+    stagedBytes = [long](($allStagedFiles | Measure-Object -Property Length -Sum).Sum)
+    approvedGenerators = @('okularGenerator_kimgio.dll', 'okularGenerator_poppler.dll', 'okularGenerator_tiff.dll')
+    components = $componentSizes
+}
+$sizeReport |
+    ConvertTo-Json -Depth 5 |
+    Set-Content -LiteralPath (Join-Path $stageRoot 'PACKAGE-SIZE-REPORT.json') -Encoding UTF8
 
 $runtimeManifestPath = Join-Path $stageRoot 'RUNTIME-FILE-MANIFEST.csv'
 Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force |
@@ -437,6 +572,33 @@ try {
 $hash = Get-FileHash -LiteralPath $zipPath -Algorithm SHA256
 "$($hash.Hash)  $(Split-Path -Leaf $zipPath)" | Set-Content -LiteralPath $checksumPath -Encoding ASCII
 
+$sourceArchivePath = Join-Path $outDirPath "$packageName-source.zip"
+$sourceChecksumPath = "$sourceArchivePath.sha256"
+if (Test-Path -LiteralPath $sourceArchivePath) { Remove-Item -LiteralPath $sourceArchivePath -Force }
+& git -C $repoRoot archive --format=zip --output=$sourceArchivePath HEAD
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $sourceArchivePath -PathType Leaf)) {
+    throw 'Could not create the corresponding REDBEAM source archive from the release commit.'
+}
+$sourceHash = Get-FileHash -LiteralPath $sourceArchivePath -Algorithm SHA256
+"$($sourceHash.Hash)  $(Split-Path -Leaf $sourceArchivePath)" | Set-Content -LiteralPath $sourceChecksumPath -Encoding ASCII
+
+$archiveBytes = (Get-Item -LiteralPath $zipPath).Length
+if ($archiveBytes -ge $baselinePortableBytes) {
+    throw "The focused package is not smaller than the 400,802,720-byte baseline. Produced $archiveBytes bytes."
+}
+$publishedSizeReport = [ordered]@{
+    baselinePortableBytes = $baselinePortableBytes
+    focusedPortableBytes = $archiveBytes
+    reductionBytes = $baselinePortableBytes - $archiveBytes
+    reductionPercent = [Math]::Round((($baselinePortableBytes - $archiveBytes) / $baselinePortableBytes) * 100, 2)
+    stagedFiles = $sizeReport.stagedFiles
+    stagedBytes = $sizeReport.stagedBytes
+    approvedGenerators = $sizeReport.approvedGenerators
+    components = $sizeReport.components
+}
+$publishedSizeReportPath = "$zipPath.size-report.json"
+$publishedSizeReport | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $publishedSizeReportPath -Encoding UTF8
+
 Remove-Item -LiteralPath $stageRoot -Recurse -Force
 if ((Test-Path -LiteralPath $stageParent) -and -not (Get-ChildItem -LiteralPath $stageParent -Force)) {
     Remove-Item -LiteralPath $stageParent -Force
@@ -444,3 +606,6 @@ if ((Test-Path -LiteralPath $stageParent) -and -not (Get-ChildItem -LiteralPath 
 
 Write-Host "Created $zipPath"
 Write-Host "Created $checksumPath"
+Write-Host "Created $publishedSizeReportPath"
+Write-Host "Created $sourceArchivePath"
+Write-Host "Created $sourceChecksumPath"

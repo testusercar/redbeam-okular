@@ -230,8 +230,8 @@ static QVector<RedbeamScopeMarker> redbeamScopeMarkersForPage(DelegatePrivate *d
     return markers;
 }
 
-static constexpr int RedbeamContentsDotDiameter = 14;
-static constexpr int RedbeamContentsDotOverlap = 5;
+static constexpr int RedbeamContentsDotDiameter = 8;
+static constexpr int RedbeamContentsDotGap = 3;
 
 static QVector<QRectF> redbeamScopeDotRects(const QRect &rect, Qt::LayoutDirection direction, int count)
 {
@@ -239,7 +239,7 @@ static QVector<QRectF> redbeamScopeDotRects(const QRect &rect, Qt::LayoutDirecti
     if (count <= 0) {
         return rects;
     }
-    const int dotStep = RedbeamContentsDotDiameter - RedbeamContentsDotOverlap;
+    const int dotStep = RedbeamContentsDotDiameter + RedbeamContentsDotGap;
     const int totalWidth = RedbeamContentsDotDiameter + (count - 1) * dotStep;
     int x = direction == Qt::RightToLeft ? rect.left() + 3 + totalWidth - RedbeamContentsDotDiameter : rect.right() - totalWidth - 3;
     const int y = rect.top() + (rect.height() - RedbeamContentsDotDiameter) / 2;
@@ -307,8 +307,15 @@ void PageItemDelegate::drawDisplay(QPainter *painter, const QStyleOptionViewItem
 {
     if (redbeamContentsSingleLineMode(this)) {
         QVector<RedbeamScopeMarker> markers = redbeamScopeMarkersForPage(d, d->index);
-        QRect textRect = rect;
+        // Contents already provides the authoritative entry title. Some PDFs
+        // put the full sheet title in the page-label field, which previously
+        // rendered as a dim duplicate beside every entry. Reserve the trailing
+        // metadata column for the compact numeric PDF page instead.
+        const QString page = d->index.data(TOCModel::PageRole).toString();
         const QFontMetrics metrics(option.font);
+        const int pageWidth = metrics.horizontalAdvance(page) + 8;
+        const int markerWidth = markers.isEmpty() ? 0 : RedbeamContentsDotDiameter + (markers.size() - 1) * (RedbeamContentsDotDiameter + RedbeamContentsDotGap) + 8;
+        QRect textRect = rect.adjusted(0, 0, -(pageWidth + markerWidth), 0);
         const QString elided = metrics.elidedText(text.simplified(), Qt::ElideRight, qMax(0, textRect.width()));
 
         painter->save();
@@ -316,7 +323,8 @@ void PageItemDelegate::drawDisplay(QPainter *painter, const QStyleOptionViewItem
         painter->setPen(option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Text));
         painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine, elided);
 
-        const QVector<QRectF> dotRects = redbeamScopeDotRects(rect, option.direction, markers.size());
+        QRect markerRect = rect.adjusted(0, 0, -pageWidth, 0);
+        const QVector<QRectF> dotRects = redbeamScopeDotRects(markerRect, option.direction, markers.size());
         const QColor outlineColor = option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Base);
         const QFont normalFont = painter->font();
         for (int i = 0; i < markers.size() && i < dotRects.size(); ++i) {
@@ -339,6 +347,8 @@ void PageItemDelegate::drawDisplay(QPainter *painter, const QStyleOptionViewItem
                 painter->setFont(normalFont);
             }
         }
+        painter->setPen(option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::PlaceholderText));
+        painter->drawText(QRect(rect.right() - pageWidth, rect.top(), pageWidth, rect.height()), Qt::AlignRight | Qt::AlignVCenter, page);
         painter->restore();
         return;
     }

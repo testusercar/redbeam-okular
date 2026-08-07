@@ -28,7 +28,11 @@ void GeneratorsTest::testLoadsCorrectly()
     // We can't simply hardcore the list of generators since some might not be built
     // depending on which dependencies were found by CMake
     QStringList generatorLibs;
-    QDirIterator it(QStringLiteral(GENERATORS_BUILD_DIR), QDir::Files | QDir::Executable, QDirIterator::Subdirectories);
+    QDir::Filters generatorFilters = QDir::Files;
+#ifndef Q_OS_WIN
+    generatorFilters |= QDir::Executable;
+#endif
+    QDirIterator it(QStringLiteral(GENERATORS_BUILD_DIR), generatorFilters, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
         if (QLibrary::isLibrary(it.fileName())) {
@@ -62,6 +66,13 @@ void GeneratorsTest::testLoadsCorrectly()
     }
     qDebug() << "Successfully loaded" << successful << "generators";
     QCOMPARE(failures, 0);
+#if REDBEAM_FOCUSED_BUILD
+    QCOMPARE(successful, 3);
+    const QString generatorNames = generatorLibs.join(QLatin1Char('\n')).toLower();
+    QVERIFY(generatorNames.contains(QLatin1String("kimgio")));
+    QVERIFY(generatorNames.contains(QLatin1String("poppler")));
+    QVERIFY(generatorNames.contains(QLatin1String("tiff")));
+#endif
 }
 
 QTEST_MAIN(GeneratorsTest)

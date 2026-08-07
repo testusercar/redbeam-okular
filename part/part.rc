@@ -3,8 +3,6 @@
 <gui name="okular_part" version="58">
 <MenuBar>
   <Menu name="file"><text>&amp;File</text>
-    <Action name="get_new_stuff" group="file_open"/>
-    <Action name="import_ps" group="file_open"/>
     <Action name="file_save" group="file_save"/>
     <Action name="file_save_as" group="file_save"/>
     <Action name="file_reload" group="file_save"/>
@@ -15,7 +13,6 @@
     <Action name="embedded_files" group="file_print"/>
     <Action name="file_export_as" group="file_print"/>
     <Action name="file_redbeam_takeoff_export" group="file_print"/>
-    <Action name="file_share" group="file_print"/>
   </Menu>
   <Menu name="edit"><text>&amp;Edit</text>
     <Action name="edit_undo"/>
@@ -33,8 +30,6 @@
     <Action name="edit_find_prev"/>
   </Menu>
   <Menu name="view"><text>&amp;View</text>
-    <Action name="presentation"/>
-    <Separator/>
     <Action name="view_zoom_out"/>
     <Action name="view_zoom_in"/>
     <Action name="view_actual_size"/>
@@ -83,24 +78,12 @@
     <Separator/>
     <Action name="mouse_toggle_annotate"/>
     <Separator/>
-    <Action name="add_digital_signature"/>
-    <Separator/>
-    <Action name="speak_document"/>
-    <Action name="speak_from_current_page"/>
-    <Action name="speak_current_page"/>
-    <Action name="speak_stop_all"/>
-    <Action name="speak_pause_resume"/>
   </Menu>
   <Menu name="settings"><text>&amp;Settings</text>
-    <Action name="colorscheme_menu" group="show_merge"/>
     <Action name="show_leftpanel" group="show_merge"/>
     <Action name="show_bottombar" group="show_merge"/>
-    <Action name="options_configure_generators" group="configure_merge"/>
-    <Action name="options_configure" group="configure_merge"/>
   </Menu>
-  <Menu name="help"><text>&amp;Help</text>
-    <Action name="help_about_backend" group="about_merge"/>
-  </Menu>
+  <Menu name="help"><text>&amp;Help</text></Menu>
 </MenuBar>
 <ToolBar name="mainToolBar"><text>Main Toolbar</text>
   <Action name="show_leftpanel"/>
@@ -135,13 +118,6 @@
   <Action name="annotation_freehand_line"/>
   <Action name="annotation_geometrical_shape"/>
   <Action name="annotation_stamp"/>
-  <Separator/>
-  <Action name="annotation_settings_width"/>
-  <Action name="annotation_settings_color"/>
-  <Action name="annotation_settings_inner_color"/>
-  <Action name="annotation_settings_opacity"/>
-  <Action name="annotation_settings_font"/>
-  <Action name="annotation_settings_advanced"/>
   <Separator/>
   <Action name="annotation_bookmark"/>
   <Action name="annotation_settings_pin"/>
