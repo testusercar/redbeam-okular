@@ -8,6 +8,7 @@
 #define REDBEAMVIEWERINTERFACE_H
 
 #include <QtPlugin>
+#include <QJsonObject>
 #include <QString>
 #include <QVariant>
 
@@ -51,6 +52,8 @@ public:
     virtual QString createRedbeamScope(const QString &label, const QString &scopeType) = 0;
     virtual bool openRedbeamScopeEditor(const QString &scopeId) = 0;
     virtual void activateRedbeamTool(const QString &scopeId, const QString &toolId) = 0;
+    virtual QJsonObject redbeamScopeCalculationStatus(const QString &scopeId) const = 0;
+    virtual double redbeamCalibratedFeetPerPdfPoint(int pageIndex) const = 0;
     virtual double redbeamZoomPercent() const = 0;
     virtual void applyRedbeamApplicationSetting(const QString &settingId, const QVariant &value) = 0;
 };

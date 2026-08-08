@@ -29,6 +29,10 @@ public:
     explicit RedbeamAutomationBridge(Okular::Part *part);
     ~RedbeamAutomationBridge() override;
 
+    /// Re-advertise this bridge in the shared discovery file, e.g. when the
+    /// owning part becomes the active document.
+    void refreshDiscovery();
+
 private Q_SLOTS:
     void handleNewConnection();
     void handleReadyRead();

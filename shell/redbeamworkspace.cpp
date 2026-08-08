@@ -23,6 +23,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QAbstractButton>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QColor>
@@ -247,7 +248,6 @@ public:
         m_takeOff->setStyleSheet(QStringLiteral(
             "QToolButton { color:#050505; background:%1; border:0; border-radius:5px; padding:4px 7px; font-weight:600; }")
                                      .arg(scopeColor.name(QColor::HexRgb)));
-        m_takeOff->setVisible(false);
         layout->addWidget(m_takeOff);
         connect(m_takeOff, &QToolButton::clicked, this, [takeOff = std::move(takeOff)] {
             if (takeOff) takeOff();
@@ -257,20 +257,9 @@ public:
     void setKeyboardCurrent(bool current)
     {
         setProperty("keyboardCurrent", current);
-        m_takeOff->setVisible(current || underMouse() || hasFocus());
         style()->unpolish(this);
         style()->polish(this);
         update();
-    }
-
-protected:
-    bool event(QEvent *event) override
-    {
-        if (event->type() == QEvent::Enter) m_takeOff->setVisible(true);
-        else if (event->type() == QEvent::Leave && !m_takeOff->hasFocus()) m_takeOff->setVisible(false);
-        else if (event->type() == QEvent::FocusIn) m_takeOff->setVisible(true);
-        else if (event->type() == QEvent::FocusOut && !underMouse() && !m_takeOff->hasFocus()) m_takeOff->setVisible(false);
-        return QFrame::event(event);
     }
 
     void keyPressEvent(QKeyEvent *event) override
@@ -559,8 +548,16 @@ void addKeyValueListItem(QListWidget *list,
 void fitDetailList(QListWidget *list, int maximumHeight)
 {
     if (!list) return;
-    const int rows = qMax(1, list->count());
-    list->setFixedHeight(qMin(maximumHeight, rows * 32 + 1));
+    int contentHeight = 2 * list->frameWidth();
+    if (list->count() == 0) {
+        contentHeight += 32;
+    }
+    for (int row = 0; row < list->count(); ++row) {
+        contentHeight += list->sizeHintForRow(row);
+    }
+    list->setFixedHeight(qMin(maximumHeight, contentHeight + 1));
+    // Long takeoffs routinely exceed the capped height; keep the overflow reachable.
+    list->setVerticalScrollBarPolicy(contentHeight + 1 > maximumHeight ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
 }
 
 void prepareNamedInputDialog(QInputDialog *dialog, QWidget *parent, const QString &dialogName)
@@ -798,6 +795,9 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
         if (!m_syncingDocumentTabs && m_sourceDocumentTabs && m_sourceDocumentTabs->tabBar()) {
             // QTabBar emits after its own move. The moved tab is now at `to`;
             // the adjacent tab on the travel side occupied the destination.
+            // Guard the source mutation so its currentChanged echo cannot
+            // re-enter and fight the drag in progress.
+            m_syncingDocumentTabs = true;
             const int sourceFrom = m_documentTabs->tabData(to).toInt();
             const int adjacentIndex = from < to ? to - 1 : to + 1;
             const int sourceTo = adjacentIndex >= 0 && adjacentIndex < m_documentTabs->count()
@@ -806,6 +806,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
             if (sourceFrom >= 0 && sourceTo >= 0) {
                 m_sourceDocumentTabs->tabBar()->moveTab(sourceFrom, sourceTo);
             }
+            m_syncingDocumentTabs = false;
         }
     });
     m_documentTabsAction = addWidget(m_documentTabs);
@@ -835,7 +836,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_pageField->setFixedWidth(48);
     connect(m_pageField, &QSpinBox::editingFinished, this, &RedbeamWorkspaceTopBar::goToEnteredPage);
     m_pageFieldAction = addWidget(m_pageField);
-    m_pageCountLabel = new QLabel(QStringLiteral("/ 0"), this);
+    m_pageCountLabel = new QLabel(i18n("/ %1", 0), this);
     m_pageCountLabel->setProperty("secondary", true);
     m_pageCountAction = addWidget(m_pageCountLabel);
 
@@ -869,7 +870,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_backgroundAction = addWidget(m_backgroundButton);
     m_backgroundAction->setVisible(false);
 
-    m_unscopedButton = RedbeamDesign::textButton(i18n("Unscoped 0"), this);
+    m_unscopedButton = RedbeamDesign::textButton(i18n("Unscoped %1", 0), this);
     m_unscopedButton->setIcon(RedbeamIcons::icon(QStringLiteral("flag")));
     m_unscopedButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_unscopedButton->setToolTip(i18n("Show markups that are not assigned to a scope"));
@@ -960,8 +961,16 @@ void RedbeamWorkspaceTopBar::setDocumentTabs(QTabWidget *tabs)
             if (!m_documentTabs || m_syncingDocumentTabs) {
                 return;
             }
+            // Display tabs skip untitled source tabs, so the source index must
+            // be mapped through tabData — using it directly selects the wrong
+            // display tab whenever the two orders diverge.
             m_syncingDocumentTabs = true;
-            m_documentTabs->setCurrentIndex(index);
+            for (int display = 0; display < m_documentTabs->count(); ++display) {
+                if (m_documentTabs->tabData(display).toInt() == index) {
+                    m_documentTabs->setCurrentIndex(display);
+                    break;
+                }
+            }
             m_syncingDocumentTabs = false;
         });
     }
@@ -1088,14 +1097,17 @@ void RedbeamWorkspaceTopBar::refreshState()
     } else if (ocrRecommended) {
         m_backgroundButton->setText(i18n("OCR suggested"));
         m_backgroundButton->setIcon(RedbeamIcons::icon(QStringLiteral("document-preview")));
-        m_backgroundButton->setToolTip(i18n("%1 project pages have no usable native PDF text. OCR is planned after the internal pilot.", ocrCandidatePages));
+        m_backgroundButton->setToolTip(i18n("%1 project pages have no usable native PDF text, so text search may miss them.", ocrCandidatePages));
     }
     m_scaleLabel->setText(feetPerPdfPoint > 0.0 ? i18n("Scale %1 ft/pt", QString::number(feetPerPdfPoint, 'g', 5)) : i18n("Scale unset"));
-    m_backgroundButton->setVisible(false);
+    // Long-running indexing/OCR jobs need a visible progress affordance;
+    // the remaining title-strip extras stay retired.
+    const bool showBackgroundStatus = !backgroundJob.isEmpty();
+    m_backgroundButton->setVisible(showBackgroundStatus);
+    m_backgroundAction->setVisible(showBackgroundStatus);
     m_unscopedButton->setVisible(false);
     m_contextButton->setVisible(false);
     m_rightWorkspaceButton->setVisible(false);
-    m_backgroundAction->setVisible(false);
     m_unscopedAction->setVisible(false);
     m_contextAction->setVisible(false);
     m_rightWorkspaceAction->setVisible(false);
@@ -1179,19 +1191,17 @@ bool RedbeamWorkspaceTopBar::eventFilter(QObject *watched, QEvent *event)
 void RedbeamWorkspaceTopBar::updateDocumentTabHover(const QPoint &position)
 {
     if (!m_documentTabs) return;
+    // Visibility only — resizing the action container here would shift the
+    // tabs under the cursor and make hover targets oscillate.
     const int hovered = m_documentTabs->tabAt(position);
     for (int index = 0; index < m_documentTabs->count(); ++index) {
         QWidget *actions = m_documentTabs->tabButton(index, QTabBar::RightSide);
         if (!actions) continue;
-        const bool isHovered = index == hovered;
+        const bool showPopOut = index == hovered || index == m_documentTabs->currentIndex();
         if (QToolButton *popOut = actions->findChild<QToolButton *>(QStringLiteral("redbeamDocumentTabPopOut"))) {
-            popOut->setVisible(isHovered);
+            popOut->setVisible(showPopOut);
         }
-        actions->setFixedSize(isHovered ? QSize(52, 44) : QSize(28, 44));
-        actions->updateGeometry();
     }
-    m_documentTabs->updateGeometry();
-    m_documentTabs->update();
 }
 
 void RedbeamWorkspaceTopBar::refreshWindowControls()
@@ -1218,6 +1228,12 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
         return;
     }
     m_sourceDocumentTabs->tabBar()->hide();
+    // Never restructure the tab bar while the user is pressing or dragging on
+    // it — the periodic refresh would yank tabs out from under the cursor.
+    // The next refresh tick reconciles once the interaction ends.
+    if (m_documentTabs->underMouse() && (QApplication::mouseButtons() & Qt::LeftButton)) {
+        return;
+    }
     struct VisibleTab {
         int sourceIndex;
         QString text;
@@ -1231,17 +1247,7 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
         }
     }
 
-    bool needsRebuild = m_documentTabs->count() != visibleTabs.count();
-    if (!needsRebuild) {
-        for (int index = 0; index < visibleTabs.count(); ++index) {
-            if (m_documentTabs->tabText(index) != visibleTabs.at(index).text
-                || m_documentTabs->tabToolTip(index) != visibleTabs.at(index).toolTip
-                || m_documentTabs->tabData(index).toInt() != visibleTabs.at(index).sourceIndex) {
-                needsRebuild = true;
-                break;
-            }
-        }
-    }
+    const bool needsRebuild = m_documentTabs->count() != visibleTabs.count();
     m_syncingDocumentTabs = true;
     if (needsRebuild) {
         while (m_documentTabs->count() > 0) {
@@ -1253,24 +1259,55 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
             m_documentTabs->setTabData(inserted, tab.sourceIndex);
             auto *tabActions = new QWidget(m_documentTabs);
             tabActions->setObjectName(QStringLiteral("redbeamDocumentTabActions"));
+            // Constant width: the pop-out button reserves its slot even while
+            // hidden, so hovering never resizes the tab underneath the cursor.
+            tabActions->setFixedSize(52, 44);
             auto *tabActionLayout = new QHBoxLayout(tabActions);
             tabActionLayout->setContentsMargins(0, 0, 4, 0);
             tabActionLayout->setSpacing(0);
+            // Buttons resolve their tab at click time; captured indices go
+            // stale as soon as tabs are reordered or documents close.
+            const auto sourceIndexForActions = [this](QWidget *actions) {
+                for (int index = 0; index < m_documentTabs->count(); ++index) {
+                    if (m_documentTabs->tabButton(index, QTabBar::RightSide) == actions) {
+                        return m_documentTabs->tabData(index).toInt();
+                    }
+                }
+                return -1;
+            };
             auto *popOutButton = RedbeamDesign::iconButton(QStringLiteral("window-new"), i18n("Open in a project-linked context window"), tabActions);
             popOutButton->setObjectName(QStringLiteral("redbeamDocumentTabPopOut"));
             popOutButton->setFixedSize(24, 24);
             popOutButton->setIconSize(QSize(14, 14));
+            QSizePolicy popOutPolicy = popOutButton->sizePolicy();
+            popOutPolicy.setRetainSizeWhenHidden(true);
+            popOutButton->setSizePolicy(popOutPolicy);
             popOutButton->setVisible(false);
-            connect(popOutButton, &QToolButton::clicked, this, [this, tab]() { Q_EMIT documentContextRequested(tab.sourceIndex); });
+            connect(popOutButton, &QToolButton::clicked, this, [this, tabActions, sourceIndexForActions]() {
+                const int sourceIndex = sourceIndexForActions(tabActions);
+                if (sourceIndex >= 0) Q_EMIT documentContextRequested(sourceIndex);
+            });
             tabActionLayout->addWidget(popOutButton);
             auto *closeButton = RedbeamDesign::iconButton(QStringLiteral("x"), i18n("Close document"), tabActions);
             closeButton->setObjectName(QStringLiteral("redbeamDocumentTabClose"));
             closeButton->setIcon(RedbeamIcons::icon(QStringLiteral("x"), RedbeamIcons::Role::Muted));
             closeButton->setIconSize(QSize(14, 14));
             closeButton->setFixedSize(24, 24);
-            connect(closeButton, &QToolButton::clicked, this, [this, tab]() { Q_EMIT documentCloseRequested(tab.sourceIndex); });
+            connect(closeButton, &QToolButton::clicked, this, [this, tabActions, sourceIndexForActions]() {
+                const int sourceIndex = sourceIndexForActions(tabActions);
+                if (sourceIndex >= 0) Q_EMIT documentCloseRequested(sourceIndex);
+            });
             tabActionLayout->addWidget(closeButton);
             m_documentTabs->setTabButton(inserted, QTabBar::RightSide, tabActions);
+        }
+    } else {
+        // Same tab count: update text and mapping in place so the tab buttons
+        // (and any hover state on them) survive title changes untouched.
+        for (int index = 0; index < visibleTabs.count(); ++index) {
+            const VisibleTab &tab = visibleTabs.at(index);
+            if (m_documentTabs->tabText(index) != tab.text) m_documentTabs->setTabText(index, tab.text);
+            if (m_documentTabs->tabToolTip(index) != tab.toolTip) m_documentTabs->setTabToolTip(index, tab.toolTip);
+            if (m_documentTabs->tabData(index).toInt() != tab.sourceIndex) m_documentTabs->setTabData(index, tab.sourceIndex);
         }
     }
     int displayIndex = -1;
@@ -1280,26 +1317,43 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
             break;
         }
     }
-    m_documentTabs->setCurrentIndex(displayIndex);
+    if (displayIndex < 0 && m_documentTabs->count() > 0) {
+        // The source landed on a hidden placeholder tab (typically after a
+        // close). Route it to the nearest visible document so the canvas never
+        // shows an orphaned empty state behind a selected-looking tab.
+        displayIndex = qBound(0, m_documentTabs->currentIndex(), m_documentTabs->count() - 1);
+        const int fallbackSource = m_documentTabs->tabData(displayIndex).toInt();
+        if (fallbackSource >= 0 && fallbackSource < m_sourceDocumentTabs->count()) {
+            m_sourceDocumentTabs->setCurrentIndex(fallbackSource);
+        }
+    }
+    if (displayIndex >= 0 && m_documentTabs->currentIndex() != displayIndex) {
+        m_documentTabs->setCurrentIndex(displayIndex);
+    }
     m_syncingDocumentTabs = false;
     m_documentTabs->setVisible(!visibleTabs.isEmpty());
-    QTimer::singleShot(0, m_documentTabs, [this] {
-        if (!m_documentTabs) return;
-        int tabWidth = 0;
-        for (int index = 0; index < m_documentTabs->count(); ++index) tabWidth += m_documentTabs->tabRect(index).width();
-        const bool overflow = tabWidth > m_documentTabs->width();
-        for (QToolButton *button : m_documentTabs->findChildren<QToolButton *>(QString(), Qt::FindDirectChildrenOnly)) {
-            if (button->objectName().startsWith(QLatin1String("redbeamDocumentTabClose"))
-                || button->objectName().startsWith(QLatin1String("redbeamDocumentTabPopOut"))) continue;
-            button->setFixedSize(32, 44);
-            button->setAutoRaise(true);
-            const bool left = button->objectName().contains(QLatin1String("Left"), Qt::CaseInsensitive)
-                || button->x() < m_documentTabs->width() / 2;
-            button->setIcon(RedbeamIcons::icon(left ? QStringLiteral("arrow-left") : QStringLiteral("arrow-right"), RedbeamIcons::Role::Default));
-            button->setIconSize(QSize(16, 16));
-            button->setVisible(overflow);
-        }
-    });
+    updateDocumentTabHover(m_documentTabs->mapFromGlobal(QCursor::pos()));
+    const int overflowProbeWidth = m_documentTabs->width();
+    if (needsRebuild || overflowProbeWidth != m_lastDocumentTabsWidth) {
+        m_lastDocumentTabsWidth = overflowProbeWidth;
+        QTimer::singleShot(0, m_documentTabs, [this] {
+            if (!m_documentTabs) return;
+            int tabWidth = 0;
+            for (int index = 0; index < m_documentTabs->count(); ++index) tabWidth += m_documentTabs->tabRect(index).width();
+            const bool overflow = tabWidth > m_documentTabs->width();
+            for (QToolButton *button : m_documentTabs->findChildren<QToolButton *>(QString(), Qt::FindDirectChildrenOnly)) {
+                if (button->objectName().startsWith(QLatin1String("redbeamDocumentTabClose"))
+                    || button->objectName().startsWith(QLatin1String("redbeamDocumentTabPopOut"))) continue;
+                button->setFixedSize(32, 44);
+                button->setAutoRaise(true);
+                const bool left = button->objectName().contains(QLatin1String("Left"), Qt::CaseInsensitive)
+                    || button->x() < m_documentTabs->width() / 2;
+                button->setIcon(RedbeamIcons::icon(left ? QStringLiteral("arrow-left") : QStringLiteral("arrow-right"), RedbeamIcons::Role::Default));
+                button->setIconSize(QSize(16, 16));
+                button->setVisible(overflow);
+            }
+        });
+    }
 }
 
 void RedbeamWorkspaceTopBar::goToEnteredPage()
@@ -1423,24 +1477,32 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_scopeActions = new QWidget(m_floatingControls);
     m_scopeActions->setObjectName(QStringLiteral("redbeamScopeActions"));
+    m_scopeActions->setFixedHeight(40);
+    addFloatingShadow(m_scopeActions, 14, 2);
     auto *scopeActions = new QHBoxLayout(m_scopeActions);
-    scopeActions->setContentsMargins(0, 0, 0, 0);
+    scopeActions->setContentsMargins(3, 3, 3, 3);
     scopeActions->setSpacing(2);
 
     m_addScopeButton = RedbeamDesign::iconButton(QStringLiteral("list-add"), i18n("Add scope"), m_scopeActions);
+    m_addScopeButton->setObjectName(QStringLiteral("redbeamAddScopeButton"));
+    m_addScopeButton->setFixedSize(34, 34);
     connect(m_addScopeButton, &QToolButton::clicked, this, &RedbeamScopeDock::createScope);
     scopeActions->addWidget(m_addScopeButton);
 
     m_popOutButton = RedbeamDesign::iconButton(QStringLiteral("window-new"), i18n("Open scope workspace in a separate window"), m_scopeActions);
     connect(m_popOutButton, &QToolButton::clicked, this, &RedbeamScopeDock::popOutRequested);
     scopeActions->addWidget(m_popOutButton);
+    m_popOutButton->hide();
 
     m_stateButton = RedbeamDesign::iconButton(QStringLiteral("arrow-up-double"), i18n("Expand scope workspace"), m_scopeActions);
     connect(m_stateButton, &QToolButton::clicked, this, [this] {
         setState(m_state == State::Workbench ? State::Collapsed : State::Workbench);
     });
     scopeActions->addWidget(m_stateButton);
-    m_scopeActions->hide();
+    m_stateButton->hide();
+    // Sits directly after the scope selector rail so creating a scope lives
+    // next to switching one.
+    floating->insertWidget(1, m_scopeActions);
 
     m_documentControls = new QWidget(m_floatingControls);
     m_documentControls->setObjectName(QStringLiteral("redbeamDocumentControlRail"));
@@ -1473,7 +1535,7 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
         if (m_part) QMetaObject::invokeMethod(m_part, "goToPage", Q_ARG(uint, static_cast<uint>(m_pageField->value())));
     });
     documentControls->addWidget(m_pageField);
-    m_pageCountLabel = new QLabel(QStringLiteral("of 0"), m_documentControls);
+    m_pageCountLabel = new QLabel(i18n("of %1", 0), m_documentControls);
     m_pageCountLabel->setObjectName(QStringLiteral("redbeamBottomPageCount"));
     m_pageCountLabel->setProperty("secondary", true);
     documentControls->addWidget(m_pageCountLabel);
@@ -1667,6 +1729,22 @@ void RedbeamScopeDock::setActiveScopeId(const QString &scopeId)
     activateScope(scopeId);
 }
 
+void RedbeamScopeDock::startTakeoff(const QString &scopeId)
+{
+    if (scopeId.isEmpty()) {
+        return;
+    }
+    activateScope(scopeId);
+    setState(State::Shelf);
+    // Arm the area tool so the click has an immediate, visible effect: the
+    // cursor is ready to draw the scope's first measurement.
+    for (QToolButton *button : std::as_const(m_toolButtons)) {
+        button->setChecked(button->property("toolId").toString() == QLatin1String("area"));
+    }
+    activateTool(QStringLiteral("area"));
+    updateToolColors();
+}
+
 void RedbeamScopeDock::setWorkbenchAllowed(bool allowed)
 {
     m_workbenchAllowed = allowed;
@@ -1684,6 +1762,30 @@ void RedbeamScopeDock::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     rebuildVisibleChips();
+}
+
+void RedbeamScopeDock::applyResponsiveLayout()
+{
+    if (!m_floatingControls || !m_scopeRow) {
+        return;
+    }
+    // Narrow windows cannot hold every rail; restore them all, then drop the
+    // lowest-priority rails until the floating controls fit the row instead of
+    // letting fixed-size controls overlap and clip.
+    const QList<QWidget *> optionalRails = {m_markupShelf, m_panShelf, m_zoomControls, m_scopeActions};
+    for (QWidget *rail : optionalRails) {
+        if (rail) rail->setVisible(true);
+    }
+    const int available = m_scopeRow->width() - 8;
+    if (available <= 0) {
+        return;
+    }
+    for (QWidget *rail : optionalRails) {
+        if (m_floatingControls->sizeHint().width() <= available) {
+            break;
+        }
+        if (rail) rail->setVisible(false);
+    }
 }
 
 void RedbeamScopeDock::refreshScopes()
@@ -1756,10 +1858,12 @@ QToolButton *RedbeamScopeDock::scopeChip(const QJsonObject &scope, bool activeTo
     chip->setMaximumWidth(activeToolHost ? 184 : 120);
     chip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     const QString id = scope.value(QStringLiteral("id")).toString();
+    const QString label = scope.value(QStringLiteral("label")).toString();
     if (activeToolHost) {
-        chip->setToolTip(i18n("Switch active scope"));
+        chip->setToolTip(i18n("%1 — switch active scope", label));
         connect(chip, &QToolButton::clicked, this, &RedbeamScopeDock::openOverflowMenu);
     } else {
+        chip->setToolTip(label);
         connect(chip, &QToolButton::clicked, this, [this, id] { activateScope(id); });
     }
     return chip;
@@ -1785,6 +1889,7 @@ void RedbeamScopeDock::rebuildVisibleChips()
         }
         m_overflowButton->setVisible(false);
         updateToolColors();
+        applyResponsiveLayout();
         return;
     }
 
@@ -1808,6 +1913,7 @@ void RedbeamScopeDock::rebuildVisibleChips()
     for (QToolButton *button : std::as_const(m_toolButtons)) button->setEnabled(!activeScope.isEmpty());
     m_overflowButton->setVisible(false);
     updateToolColors();
+    applyResponsiveLayout();
 }
 
 void RedbeamScopeDock::activateScope(const QString &scopeId)
@@ -1920,16 +2026,24 @@ void RedbeamScopeDock::refreshDocumentControls()
     m_pageCountLabel->setText(i18n("of %1", pages));
 
     double feetPerPdfPoint = 0.0;
-    if (hasDocument && m_session) {
+    if (hasDocument) {
         if (auto *viewer = qobject_cast<RedbeamViewerInterface *>(m_part.data())) {
-            const RedbeamQueryResult navigation = m_session->queries()->execute(
-                {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), viewer->redbeamDocumentId()}}});
-            for (const QJsonValue &value : navigation.data.value(QStringLiteral("pages")).toArray()) {
-                const QJsonObject page = value.toObject();
-                if (page.value(QStringLiteral("pageNumber")).toInt(-1) == static_cast<int>(currentPage) - 1) {
-                    feetPerPdfPoint = page.value(QStringLiteral("feetPerPdfPoint")).toDouble();
-                    break;
+            if (m_session) {
+                const RedbeamQueryResult navigation = m_session->queries()->execute(
+                    {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), viewer->redbeamDocumentId()}}});
+                for (const QJsonValue &value : navigation.data.value(QStringLiteral("pages")).toArray()) {
+                    const QJsonObject page = value.toObject();
+                    if (page.value(QStringLiteral("pageNumber")).toInt(-1) == static_cast<int>(currentPage) - 1) {
+                        feetPerPdfPoint = page.value(QStringLiteral("feetPerPdfPoint")).toDouble();
+                        break;
+                    }
                 }
+            }
+            // The project store only has calibration for indexed documents;
+            // fall back to the viewer's runtime calibration so a calibrated
+            // page never reads "Scale unset".
+            if (feetPerPdfPoint <= 0.0) {
+                feetPerPdfPoint = viewer->redbeamCalibratedFeetPerPdfPoint(static_cast<int>(currentPage) - 1);
             }
             m_zoomLabel->setText(QStringLiteral("%1%").arg(qRound(viewer->redbeamZoomPercent())));
         }
@@ -2279,11 +2393,11 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     m_scopeCreateType->addItem(RedbeamIcons::icon(QStringLiteral("layers")), i18n("Panels"), QStringLiteral("panels"));
     m_scopeCreateType->addItem(RedbeamIcons::icon(QStringLiteral("layers")), i18n("Planks"), QStringLiteral("planks"));
     m_scopeCreateType->addItem(RedbeamIcons::icon(QStringLiteral("layers")), i18n("Custom Assembly"), QStringLiteral("custom_assembly"));
-    m_scopeCreateType->setCurrentIndex(2);
+    m_scopeCreateType->setCurrentIndex(0);
     scopeAttributesRow->addWidget(m_scopeCreateType, 2);
     m_scopeCreateColor = new QComboBox(m_scopeCreateEditor);
     m_scopeCreateColor->setObjectName(QStringLiteral("redbeamScopeCreateColor"));
-    m_scopeCreateColor->setAccessibleName(i18n("Scope identity colour"));
+    m_scopeCreateColor->setAccessibleName(i18n("Scope color"));
     const QList<QPair<QString, QString>> createScopeColors = {
         {i18n("Amber"), QStringLiteral("#F4B740")},
         {i18n("Teal"), QStringLiteral("#48C7B7")},
@@ -2295,7 +2409,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     for (const auto &entry : createScopeColors) m_scopeCreateColor->addItem(scopeColorIcon(entry.second), entry.first, entry.second);
     scopeAttributesRow->addWidget(m_scopeCreateColor, 1);
     scopeCreateLayout->addLayout(scopeAttributesRow);
-    auto *scopeCreateHelp = new QLabel(i18n("Name, type, and identity colour are created together — no modal step."), m_scopeCreateEditor);
+    auto *scopeCreateHelp = new QLabel(i18n("Name, type, and color identify this scope everywhere in the project."), m_scopeCreateEditor);
     scopeCreateHelp->setObjectName(QStringLiteral("redbeamScopeCreateHelp"));
     scopeCreateHelp->setWordWrap(true);
     scopeCreateLayout->addWidget(scopeCreateHelp);
@@ -2987,6 +3101,46 @@ void RedbeamRightWorkspace::refreshEstimateScope()
             }
         }
     }
+    if (!quantitiesAdded) {
+        // No persisted calculation record exists yet. Fall back to the live
+        // calculation the viewer maintains so the estimator sees totals — or
+        // the exact blocker preventing them — without an extra step.
+        if (auto *viewer = m_part ? qobject_cast<RedbeamViewerInterface *>(m_part.data()) : nullptr) {
+            const QJsonObject liveStatus = viewer->redbeamScopeCalculationStatus(m_openEstimateScopeId);
+            if (liveStatus.value(QStringLiteral("complete")).toBool()) {
+                const QJsonObject liveQuantities = liveStatus.value(QStringLiteral("quantities")).toObject();
+                const QString productType = liveQuantities.value(QStringLiteral("productType")).toString();
+                const double totalSquareFeet = liveQuantities.value(QStringLiteral("totalSquareFeet")).toDouble();
+                if (totalSquareFeet > 0.0) {
+                    addKeyValueListItem(m_scopeQuantityList, i18n("Total area"), i18n("%1 SF", quantityText(totalSquareFeet)));
+                    quantitiesAdded = true;
+                }
+                const auto addCountRow = [this, &quantitiesAdded](const QString &label, double count) {
+                    if (count <= 0.0) return;
+                    addKeyValueListItem(m_scopeQuantityList, label, quantityText(count));
+                    quantitiesAdded = true;
+                };
+                addCountRow(i18n("Panels"), liveQuantities.value(QStringLiteral("panelCount")).toDouble());
+                addCountRow(i18n("Planks"), liveQuantities.value(QStringLiteral("plankCount")).toDouble());
+                addCountRow(i18n("Baffles"), liveQuantities.value(QStringLiteral("baffleStockCount")).toDouble());
+                addCountRow(i18n("Perimeter trim pieces"), liveQuantities.value(QStringLiteral("trimPieces")).toDouble());
+                addCountRow(i18n("Connectors"), liveQuantities.value(QStringLiteral("connectors")).toDouble());
+                addCountRow(i18n("End caps"), liveQuantities.value(QStringLiteral("endCaps")).toDouble());
+                addCountRow(i18n("Joiners"), liveQuantities.value(QStringLiteral("joiners")).toDouble());
+                Q_UNUSED(productType)
+            } else if (liveStatus.value(QStringLiteral("available")).toBool()
+                       && liveStatus.value(QStringLiteral("hasMarkedPages")).toBool()) {
+                const QString blockerMessage = liveStatus.value(QStringLiteral("message")).toString();
+                if (!blockerMessage.isEmpty()) {
+                    addInactiveListItem(m_scopeQuantityList, blockerMessage);
+                    if (QListWidgetItem *blockerItem = m_scopeQuantityList->item(m_scopeQuantityList->count() - 1)) {
+                        blockerItem->setToolTip(blockerMessage);
+                    }
+                    quantitiesAdded = true;
+                }
+            }
+        }
+    }
     if (!quantitiesAdded) addInactiveListItem(m_scopeQuantityList, i18n("No quantities have been calculated"));
     fitDetailList(m_scopeQuantityList, 720);
 
@@ -3129,10 +3283,10 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
     typeCombo->setMinimumWidth(150);
     typeCombo->setMaximumWidth(220);
     typeCombo->addItem(i18n("Baffle"), QStringLiteral("baffle"));
-    typeCombo->addItem(i18n("Baffle cassette"), QStringLiteral("baffle_cassette"));
+    typeCombo->addItem(i18n("Baffle Cassette"), QStringLiteral("baffle_cassette"));
     typeCombo->addItem(i18n("Panels"), QStringLiteral("panels"));
     typeCombo->addItem(i18n("Planks"), QStringLiteral("planks"));
-    typeCombo->addItem(i18n("Custom assembly"), QStringLiteral("custom_assembly"));
+    typeCombo->addItem(i18n("Custom Assembly"), QStringLiteral("custom_assembly"));
     typeCombo->setCurrentIndex(qMax(0, typeCombo->findData(scopeType)));
     connect(typeCombo, &QComboBox::currentIndexChanged, this, [this, typeCombo](int) {
         const QString nextType = typeCombo->currentData().toString();
@@ -3147,15 +3301,19 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
     auto *colorCombo = new QComboBox(m_scopeDefinitionEditor);
     colorCombo->setObjectName(QStringLiteral("redbeamScopeColorDropdown"));
     colorCombo->setProperty("scopeDefinitionControl", true);
-    colorCombo->setAccessibleName(i18n("Scope colour"));
+    colorCombo->setAccessibleName(i18n("Scope color"));
     colorCombo->setMinimumWidth(150);
     colorCombo->setMaximumWidth(220);
+    // Keep this palette identical to the inline-create palette so a scope's
+    // named swatch survives the round trip into the definition editor.
     const QList<QPair<QString, QString>> colors = {
-        {i18n("Amber"), QStringLiteral("#F0AB42")},
-        {i18n("Blue"), QStringLiteral("#4C8DFF")},
+        {i18n("Amber"), QStringLiteral("#F4B740")},
+        {i18n("Teal"), QStringLiteral("#48C7B7")},
+        {i18n("Purple"), QStringLiteral("#C57AF3")},
+        {i18n("Blue"), QStringLiteral("#69A7FF")},
+        {i18n("Green"), QStringLiteral("#63C174")},
+        {i18n("Coral"), QStringLiteral("#FF7A6B")},
         {i18n("Cyan"), QStringLiteral("#2D9CDB")},
-        {i18n("Green"), QStringLiteral("#3FB950")},
-        {i18n("Violet"), QStringLiteral("#A371F7")},
         {i18n("Red"), QStringLiteral("#FF4D55")},
     };
     for (const auto &entry : colors) colorCombo->addItem(scopeColorIcon(entry.second), entry.first, entry.second.toLower());
@@ -3175,7 +3333,7 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         next.insert(QStringLiteral("specifications"), nextSpecifications);
         commitScopeDefinition(next);
     });
-    addRow(i18n("Scope colour"), colorCombo, QStringLiteral("redbeamScopeColorRow"));
+    addRow(i18n("Scope color"), colorCombo, QStringLiteral("redbeamScopeColorRow"));
 
     auto addMeasurement = [this, &addRow, &specifications](const QString &labelText,
                                                            const QString &valueKey,
@@ -3298,7 +3456,7 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
 
     if (scopeType == QLatin1String("panels")) {
         addMeasurement(i18n("Panel width"), QStringLiteral("panelWidth"), QStringLiteral("panelWidthUnit"));
-        addMeasurement(i18n("Panel height"), QStringLiteral("panelLength"), QStringLiteral("panelLengthUnit"));
+        addMeasurement(i18n("Panel length"), QStringLiteral("panelLength"), QStringLiteral("panelLengthUnit"));
         addMeasurement(i18n("Perimeter trim"), QStringLiteral("perimeterTrimLength"), QStringLiteral("perimeterTrimLengthUnit"));
 
         auto *control = new QWidget(m_scopeDefinitionEditor);
@@ -3329,7 +3487,7 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
     } else if (scopeType == QLatin1String("planks")) {
         addMeasurement(i18n("Plank width"), QStringLiteral("plankWidth"), QStringLiteral("plankWidthUnit"));
         addMeasurement(i18n("Reveal spacing"), QStringLiteral("revealSpacing"), QStringLiteral("revealSpacingUnit"), true);
-        addMeasurement(i18n("Spacing on centre"), QStringLiteral("spacing"), QStringLiteral("spacingUnit"));
+        addMeasurement(i18n("Spacing on center"), QStringLiteral("spacing"), QStringLiteral("spacingUnit"));
         addMeasurement(i18n("Stock length"), QStringLiteral("stockLength"), QStringLiteral("stockLengthUnit"));
         addMeasurement(i18n("Rail stock"), QStringLiteral("railLength"), QStringLiteral("railLengthUnit"));
         addMeasurement(i18n("Minimum rail spacing"), QStringLiteral("minRailSpacing"), QStringLiteral("minRailSpacingUnit"));
@@ -3338,7 +3496,7 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
     } else {
         addFixedInchMeasurement(i18n("Profile width"), QStringLiteral("profileWidthInches"));
         addFixedInchMeasurement(i18n("Profile height"), QStringLiteral("profileHeightInches"));
-        addMeasurement(i18n("Spacing on centre"), QStringLiteral("spacing"), QStringLiteral("spacingUnit"));
+        addMeasurement(i18n("Spacing on center"), QStringLiteral("spacing"), QStringLiteral("spacingUnit"));
         addMeasurement(i18n("Stock length"), QStringLiteral("stockLength"), QStringLiteral("stockLengthUnit"));
         addMeasurement(scopeType == QLatin1String("baffle_cassette") ? i18n("Backing maximum spacing") : i18n("Connector maximum spacing"),
                        QStringLiteral("maxConnectorSpacing"),

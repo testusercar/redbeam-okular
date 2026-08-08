@@ -9,6 +9,7 @@
 
 #include <qaction.h>
 #include <qapplication.h>
+#include <qcursor.h>
 #include <qevent.h>
 #include <qfont.h>
 #include <qfontmetrics.h>
@@ -34,27 +35,77 @@
 
 namespace
 {
-class UprightNavigationRailStyle final : public QProxyStyle
+// The application stylesheet routes QTabBar painting through QStyleSheetStyle,
+// which ignores any widget-level QStyle proxy, rotates West tab labels -90
+// degrees, and start-aligns them (the bottom of the tab once rotated).
+// Painting the rail directly keeps the icons upright and centered regardless
+// of the active style configuration.
+class NavigationRailTabBar final : public QTabBar
 {
 public:
-    using QProxyStyle::QProxyStyle;
-
-    void drawControl(ControlElement element,
-                     const QStyleOption *option,
-                     QPainter *painter,
-                     const QWidget *widget = nullptr) const override
+    explicit NavigationRailTabBar(QWidget *parent = nullptr)
+        : QTabBar(parent)
     {
-        if (element == CE_TabBarTabLabel) {
-            if (const auto *tab = qstyleoption_cast<const QStyleOptionTab *>(option)) {
-                QStyleOptionTab upright(*tab);
-                upright.shape = QTabBar::RoundedNorth;
-                upright.iconSize = QSize(18, 18);
-                upright.text.clear();
-                QProxyStyle::drawControl(element, &upright, painter, widget);
-                return;
+        setAttribute(Qt::WA_Hover, true);
+        setMouseTracking(true);
+    }
+
+protected:
+    QSize tabSizeHint(int index) const override
+    {
+        Q_UNUSED(index)
+        return QSize(44, 44);
+    }
+
+    QSize minimumTabSizeHint(int index) const override
+    {
+        return tabSizeHint(index);
+    }
+
+    void paintEvent(QPaintEvent *event) override
+    {
+        Q_UNUSED(event)
+        QPainter painter(this);
+        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        painter.fillRect(rect(), dark ? QColor(QStringLiteral("#050505")) : QColor(QStringLiteral("#FBFBFA")));
+        painter.fillRect(QRect(width() - 1, 0, 1, height()), dark ? QColor(QStringLiteral("#2A2A2A")) : QColor(QStringLiteral("#D0D0CC")));
+        const int hovered = underMouse() ? tabAt(mapFromGlobal(QCursor::pos())) : -1;
+        for (int index = 0; index < count(); ++index) {
+            const QRect tab = tabRect(index);
+            if (index == currentIndex()) {
+                painter.fillRect(tab, dark ? QColor(QStringLiteral("#202020")) : QColor(QStringLiteral("#DEDEDA")));
+            } else if (index == hovered) {
+                painter.fillRect(tab, dark ? QColor(QStringLiteral("#181818")) : QColor(QStringLiteral("#E8E8E5")));
             }
+            QRect iconRect(0, 0, 18, 18);
+            iconRect.moveCenter(tab.center());
+            tabIcon(index).paint(&painter, iconRect, Qt::AlignCenter, isTabEnabled(index) ? QIcon::Normal : QIcon::Disabled);
         }
-        QProxyStyle::drawControl(element, option, painter, widget);
+    }
+
+    bool event(QEvent *e) override
+    {
+        const bool handled = QTabBar::event(e);
+        switch (e->type()) {
+        case QEvent::HoverEnter:
+        case QEvent::HoverMove:
+        case QEvent::HoverLeave:
+            update();
+            break;
+        default:
+            break;
+        }
+        return handled;
+    }
+};
+
+class NavigationRailTabWidget final : public QTabWidget
+{
+public:
+    explicit NavigationRailTabWidget(QWidget *parent = nullptr)
+        : QTabWidget(parent)
+    {
+        setTabBar(new NavigationRailTabBar(this));
     }
 };
 }
@@ -98,15 +149,12 @@ Sidebar::Sidebar(QWidget *parent)
     d->vlay->setContentsMargins(0, 0, 0, 0);
     d->vlay->setSpacing(0);
 
-    d->viewChooserTabs = new QTabWidget(d->sideContainer);
+    d->viewChooserTabs = new NavigationRailTabWidget(d->sideContainer);
     d->viewChooserTabs->setObjectName(QStringLiteral("redbeamNavigationTabs"));
     d->viewChooserTabs->setDocumentMode(true);
     d->viewChooserTabs->setTabPosition(QTabWidget::West);
-    d->viewChooserTabs->setIconSize(QSize(17, 17));
+    d->viewChooserTabs->setIconSize(QSize(18, 18));
     d->viewChooserTabs->tabBar()->setObjectName(QStringLiteral("redbeamNavigationRail"));
-    auto *railStyle = new UprightNavigationRailStyle;
-    railStyle->setParent(d->viewChooserTabs->tabBar());
-    d->viewChooserTabs->tabBar()->setStyle(railStyle);
     d->viewChooserTabs->tabBar()->setExpanding(false);
     d->viewChooserTabs->tabBar()->setUsesScrollButtons(false);
     d->viewChooserTabs->tabBar()->setFocusPolicy(Qt::TabFocus);

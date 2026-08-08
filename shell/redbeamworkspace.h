@@ -106,6 +106,7 @@ private:
     QWidget *m_titleDragArea = nullptr;
     bool m_syncingDocumentTabs = false;
     bool m_settingsMode = false;
+    int m_lastDocumentTabsWidth = -1;
     QLabel *m_documentLabel = nullptr;
     QAction *m_documentLabelAction = nullptr;
     QSpinBox *m_pageField = nullptr;
@@ -151,6 +152,7 @@ public:
     State state() const;
     QString activeScopeId() const;
     void setActiveScopeId(const QString &scopeId);
+    void startTakeoff(const QString &scopeId);
     void setWorkbenchAllowed(bool allowed);
     int preferredHeight(int windowHeight) const;
 
@@ -169,6 +171,7 @@ private Q_SLOTS:
 
 private:
     void rebuildVisibleChips();
+    void applyResponsiveLayout();
     void refreshScopeWorkspace();
     void refreshDocumentControls();
     void updateToolColors();

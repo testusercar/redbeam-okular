@@ -2442,6 +2442,19 @@ void Part::activateRedbeamTool(const QString &scopeId, const QString &toolId)
     }
 }
 
+QJsonObject Part::redbeamScopeCalculationStatus(const QString &scopeId) const
+{
+    return m_redbeamScopePanel ? m_redbeamScopePanel->scopeCalculationStatus(scopeId) : QJsonObject();
+}
+
+double Part::redbeamCalibratedFeetPerPdfPoint(int pageIndex) const
+{
+    if (!m_document || pageIndex < 0) {
+        return 0.0;
+    }
+    return redbeamPageCalibrationFeetPerPdfPoint(m_document, localFilePath(), pageIndex);
+}
+
 QString Part::createRedbeamScope(const QString &label, const QString &scopeType)
 {
     if (!m_redbeamScopeStore || label.trimmed().isEmpty()) return {};
@@ -3946,6 +3959,9 @@ void Part::guiActivateEvent(KParts::GUIActivateEvent *event)
     if (event->activated()) {
         m_pageView->setupActionsPostGUIActivated();
         rebuildBookmarkMenu();
+        if (m_redbeamAutomationBridge) {
+            m_redbeamAutomationBridge->refreshDiscovery();
+        }
     }
 }
 

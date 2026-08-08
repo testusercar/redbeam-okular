@@ -243,7 +243,7 @@ WelcomeScreen::WelcomeScreen(QWidget *parent)
     searchRow->addWidget(open);
     content->addLayout(searchRow);
 
-    auto sectionHeader = [this, content](const QString &title, QLabel **countLabel) {
+    auto sectionHeader = [this, content](const QString &title, QLabel **countLabel) -> QLabel * {
         auto *row = new QHBoxLayout;
         row->setContentsMargins(0, 1, 0, 0);
         auto *label = new QLabel(title.toUpper(), m_content);
@@ -256,14 +256,15 @@ WelcomeScreen::WelcomeScreen(QWidget *parent)
         (*countLabel)->setFixedHeight(20);
         row->addWidget(*countLabel);
         content->addLayout(row);
+        return label;
     };
 
-    sectionHeader(i18n("Pinned"), &m_pinnedCount);
+    m_pinnedTitle = sectionHeader(i18n("Pinned"), &m_pinnedCount);
     m_pinnedList = new QListWidget(m_content);
     m_pinnedList->setObjectName(QStringLiteral("redbeamLaunchPinnedList"));
     m_pinnedList->setFrameShape(QFrame::NoFrame);
     m_pinnedList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_pinnedList->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_pinnedList->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_pinnedList->setSelectionMode(QAbstractItemView::NoSelection);
     m_pinnedList->setContextMenuPolicy(Qt::CustomContextMenu);
     content->addWidget(m_pinnedList);
@@ -473,8 +474,13 @@ void WelcomeScreen::rebuildProjectLists()
     populateList(m_pinnedList, pinned, true);
     populateList(m_recentList, recent, false);
     m_pinnedList->setVisible(!pinned.isEmpty());
+    if (m_pinnedTitle) m_pinnedTitle->setVisible(!pinned.isEmpty());
+    m_pinnedCount->setVisible(!pinned.isEmpty());
     m_pinnedCount->setText(i18np("%1 project", "%1 projects", pinned.size()));
-    m_recentCount->setText(i18n("%1-project limit / newest first", m_maxRecentItems));
+    m_recentCount->setText(i18np("%1 project", "%1 projects", recent.size()));
+    m_recentCount->setToolTip(i18n("Up to %1 recent projects are kept, newest first.", m_maxRecentItems));
+    m_emptyLabel->setText(needle.isEmpty() ? i18n("No recent projects yet. Open a project folder to get started.")
+                                           : i18n("No projects match your search."));
     m_emptyLabel->setVisible(pinned.isEmpty() && recent.isEmpty());
     m_viewAllButton->setVisible(m_entries.size() > 4);
 }

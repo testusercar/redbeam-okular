@@ -179,6 +179,8 @@ public:
     QString createRedbeamScope(const QString &label, const QString &scopeType) override;
     bool openRedbeamScopeEditor(const QString &scopeId) override;
     void activateRedbeamTool(const QString &scopeId, const QString &toolId) override;
+    QJsonObject redbeamScopeCalculationStatus(const QString &scopeId) const override;
+    double redbeamCalibratedFeetPerPdfPoint(int pageIndex) const override;
     double redbeamZoomPercent() const override;
     void applyRedbeamApplicationSetting(const QString &settingId, const QVariant &value) override;
     Q_INVOKABLE bool activateTabIfAlreadyOpenFile() const;

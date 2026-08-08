@@ -1831,6 +1831,7 @@ void Shell::setupRedbeamWorkspace()
         m_sidebar->setObjectName(QStringLiteral("redbeamLeftDock"));
         m_sidebar->setAllowedAreas(Qt::LeftDockWidgetArea);
         m_sidebar->setLocked(true);
+        if (m_lockSidebarAction) m_lockSidebarAction->setChecked(true);
         m_projectNavigation = new RedbeamProjectNavigation(m_sidebar);
         connect(m_projectNavigation, &RedbeamProjectNavigation::documentOpenRequested, this, &Shell::openProjectDocument);
         connect(m_projectNavigation, &RedbeamProjectNavigation::refreshRequested, this, &Shell::refreshProjectCatalog);
@@ -1856,8 +1857,12 @@ void Shell::setupRedbeamWorkspace()
         });
         connect(m_redbeamRightWorkspace, &RedbeamRightWorkspace::takeOffRequested, this, [this](const QString &scopeId) {
             if (!m_redbeamScopeDock || scopeId.isEmpty()) return;
-            m_redbeamScopeDock->setActiveScopeId(scopeId);
-            m_redbeamScopeDock->setState(RedbeamScopeDock::State::Shelf);
+            m_redbeamScopeDock->startTakeoff(scopeId);
+            if (m_tabWidget && m_tabWidget->currentIndex() >= 0) {
+                if (QWidget *viewerWidget = m_tabs.at(m_tabWidget->currentIndex()).part->widget()) {
+                    viewerWidget->setFocus();
+                }
+            }
         });
         connect(m_redbeamRightWorkspace, &RedbeamRightWorkspace::showChangeOnCanvasRequested, this, [this](const QString &changeSetId) {
             if (!m_projectSession) return;

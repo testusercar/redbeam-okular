@@ -1074,6 +1074,13 @@ void RedbeamAutomationBridge::sendResponse(QLocalSocket *socket, const QJsonValu
     socket->flush();
 }
 
+void RedbeamAutomationBridge::refreshDiscovery()
+{
+    if (m_server && m_server->isListening()) {
+        writeDiscoveryFile();
+    }
+}
+
 void RedbeamAutomationBridge::writeDiscoveryFile()
 {
     QJsonObject discovery;
@@ -1096,6 +1103,17 @@ void RedbeamAutomationBridge::writeDiscoveryFile()
 
 void RedbeamAutomationBridge::removeDiscoveryFile()
 {
+    // Multiple parts share one discovery path. Only remove the file if it
+    // still advertises this bridge — a dying part must not disconnect the
+    // bridge of a document that remains open.
+    QFile file(m_discoveryPath);
+    if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QJsonObject discovery = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        if (discovery.value(QStringLiteral("serverName")).toString() != m_serverName) {
+            return;
+        }
+    }
     QFile::remove(m_discoveryPath);
 }
 

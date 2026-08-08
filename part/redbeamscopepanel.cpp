@@ -3245,7 +3245,11 @@ static bool redbeamComputeLayoutForScope(Okular::Document *document, const QStri
 static QString redbeamPageDisplayLabel(Okular::Document *document, int pageIndex)
 {
     const Okular::Page *page = document ? document->page(pageIndex) : nullptr;
-    const QString label = page ? page->label().trimmed() : QString();
+    QString label = page ? page->label() : QString();
+    // Some PDF producers pad page labels with NUL/control characters, which
+    // would otherwise leak into every UI string this label is embedded in.
+    label.removeIf([](QChar character) { return character.category() == QChar::Other_Control; });
+    label = label.trimmed();
     return label.isEmpty() ? QString::number(pageIndex + 1) : label;
 }
 
@@ -5787,7 +5791,7 @@ void RedbeamScopePanel::duplicateScope()
     if (duplicateLabel.isEmpty()) {
         duplicateLabel = i18n("Scope");
     }
-    duplicateLabel += i18n(" Copy");
+    duplicateLabel = i18n("%1 Copy", duplicateLabel);
 
     RedbeamScopeDefinition duplicate = m_store->addScope(duplicateLabel, source.type);
     duplicate.type = source.type;
@@ -6735,8 +6739,17 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
     typeCombo->addItem(i18n("Baffle Cassette"), QStringLiteral("Baffle Cassette"));
     typeCombo->addItem(i18n("Panels"), QStringLiteral("Panels"));
     typeCombo->addItem(i18n("Planks"), QStringLiteral("Planks"));
-    const QString currentProductType = redbeamCanonicalProductType(scope.type);
-    typeCombo->setCurrentIndex(qMax(0, typeCombo->findData(currentProductType)));
+    typeCombo->addItem(i18n("Custom Assembly"), QStringLiteral("Custom Assembly"));
+    const QString normalizedRawType = scope.type.trimmed().toLower();
+    const bool isCustomAssembly = normalizedRawType == QLatin1String("custom assembly") || normalizedRawType == QLatin1String("custom_assembly");
+    const QString currentProductType = isCustomAssembly ? QStringLiteral("Custom Assembly") : redbeamCanonicalProductType(scope.type);
+    int currentTypeIndex = typeCombo->findData(currentProductType);
+    if (currentTypeIndex < 0) {
+        // Preserve unknown/legacy types instead of silently showing the first entry.
+        typeCombo->addItem(currentProductType, currentProductType);
+        currentTypeIndex = typeCombo->count() - 1;
+    }
+    typeCombo->setCurrentIndex(currentTypeIndex);
     typeCombo->setFocusPolicy(Qt::StrongFocus);
     typeCombo->setProperty("scopeId", scope.id);
     typeCombo->setProperty("parameterName", QStringLiteral("__scopeType"));
@@ -7090,7 +7103,7 @@ QWidget *RedbeamScopePanel::buildEmptyScopePage() const
     title->setStyleSheet(QStringLiteral("font-weight: 600;"));
     layout->addWidget(title);
 
-    auto *body = new QLabel(i18n("Use the bottom scope picker to select a scope. Scope creation and switching now live in the floating scope controls."), page);
+    auto *body = new QLabel(i18n("Use the scope picker in the bottom toolbar to select a scope, or add one with the + button next to it."), page);
     body->setWordWrap(true);
     body->setStyleSheet(QStringLiteral("color: palette(mid);"));
     layout->addWidget(body);
@@ -7177,7 +7190,7 @@ void RedbeamScopePanel::refreshScopeWidgetSummaries()
         }
         if (widgets.layoutButton) {
             widgets.layoutButton->setEnabled(false);
-            widgets.layoutButton->setToolTip(i18n("Layouts now preview automatically when scope requirements are complete."));
+            widgets.layoutButton->setToolTip(i18n("Layouts preview automatically when scope requirements are complete."));
         }
         if (widgets.bakeButton) {
             widgets.bakeButton->setEnabled(layoutReady);

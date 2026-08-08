@@ -1344,11 +1344,13 @@ QString applicationStyleSheet()
         QLabel#redbeamScopeFixedUnit { color:#B8B8B8; background:#111111; border-color:#3A3A3A; }
         QWidget#redbeamScopeSelectorRail, QWidget#redbeamPanRail,
         QWidget#redbeamToolShelf, QWidget#redbeamMarkupToolShelf,
+        QWidget#redbeamScopeActions,
         QWidget#redbeamDocumentControlRail, QWidget#redbeamScaleControlRail,
         QWidget#redbeamZoomControlRail {
             background:#111111; border:1px solid #3A3A3A; border-radius:8px;
         }
-        QWidget#redbeamScaleControlRail QToolButton { background:transparent; border:0; }
+        QWidget#redbeamScaleControlRail QToolButton { background:transparent; border:0; border-radius:7px; }
+        QWidget#redbeamScaleControlRail QToolButton:hover { background:#181818; }
         QFrame#redbeamRailDivider { background:#3A3A3A; border:0; }
         QLabel#redbeamBottomPageCount, QLabel#redbeamBottomZoom,
         QToolButton#redbeamBottomScale { color:#B8B8B8; }
@@ -1422,8 +1424,10 @@ QString applicationStyleSheet()
         QToolButton#okularMenuSectionTitle { color:#6A6A66; background:transparent; border:0; min-height:24px; padding:0 7px; text-align:left; }
         QWidget#redbeamScopeSelectorRail, QWidget#redbeamPanRail,
         QWidget#redbeamToolShelf, QWidget#redbeamMarkupToolShelf,
+        QWidget#redbeamScopeActions,
         QWidget#redbeamDocumentControlRail, QWidget#redbeamScaleControlRail,
         QWidget#redbeamZoomControlRail { background:#FFFFFF; border:1px solid #D0D0CC; border-radius:8px; }
+        QWidget#redbeamScaleControlRail QToolButton:hover { background:#E8E8E5; }
         QFrame#redbeamEstimateScopeIdentity { background:#FFFFFF; border:1px solid #D0D0CC; border-radius:0; }
         QFrame#redbeamEstimateCreateEditor, QFrame#redbeamScopeCreateEditor { background:#F0F0EE; border-color:#D0D0CC; }
         QLineEdit#redbeamEstimateCreateName, QLineEdit#redbeamScopeCreateName,

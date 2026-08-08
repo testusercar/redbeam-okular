@@ -60,6 +60,7 @@ private:
     QLineEdit *m_search = nullptr;
     QListWidget *m_pinnedList = nullptr;
     QListWidget *m_recentList = nullptr;
+    QLabel *m_pinnedTitle = nullptr;
     QLabel *m_pinnedCount = nullptr;
     QLabel *m_recentCount = nullptr;
     QLabel *m_emptyLabel = nullptr;

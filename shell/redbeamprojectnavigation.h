@@ -9,6 +9,7 @@
 
 #include "redbeamproject.h"
 
+#include <QElapsedTimer>
 #include <QUrl>
 #include <QWidget>
 
@@ -50,6 +51,8 @@ private:
     QString expansionSettingsKey() const;
 
     QString m_rootPath;
+    QString m_lastOpenedPath;
+    QElapsedTimer m_lastOpenElapsed;
     int m_documentCount = 0;
     bool m_filterActive = false;
     QLabel *m_projectNameLabel = nullptr;

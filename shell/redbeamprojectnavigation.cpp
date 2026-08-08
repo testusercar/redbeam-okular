@@ -276,7 +276,7 @@ void RedbeamProjectNavigation::setIndexing(bool indexing, const QString &message
     if (!message.isEmpty()) {
         m_statusLabel->setText(message);
     } else if (indexing) {
-        m_statusLabel->setText(i18n("Indexing project files..."));
+        m_statusLabel->setText(i18n("Indexing project files…"));
     } else {
         m_statusLabel->setText(i18np("%1 indexed document", "%1 indexed documents", m_documentCount));
     }
@@ -294,9 +294,15 @@ void RedbeamProjectNavigation::applyFilter(const QString &text)
     m_proxyModel->setFilterRegularExpression(QRegularExpression(escaped, QRegularExpression::CaseInsensitiveOption));
     if (m_filterActive) {
         m_tree->expandAll();
+        if (m_proxyModel->rowCount(m_tree->rootIndex()) == 0) {
+            m_statusLabel->setText(i18n("No files match \"%1\"", text.trimmed()));
+        } else {
+            m_statusLabel->setText(i18np("%1 indexed document", "%1 indexed documents", m_documentCount));
+        }
     } else {
         m_tree->collapseAll();
         restoreExpandedState();
+        m_statusLabel->setText(i18np("%1 indexed document", "%1 indexed documents", m_documentCount));
     }
 }
 
@@ -312,6 +318,12 @@ void RedbeamProjectNavigation::openIndex(const QModelIndex &index)
     }
     const QString path = m_fileSystemModel->filePath(sourceIndex);
     if (QFileInfo(path).suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 && QFileInfo::exists(path)) {
+        // A double-click delivers both clicked and activated; open once.
+        if (path == m_lastOpenedPath && m_lastOpenElapsed.isValid() && m_lastOpenElapsed.elapsed() < 400) {
+            return;
+        }
+        m_lastOpenedPath = path;
+        m_lastOpenElapsed.restart();
         Q_EMIT documentOpenRequested(QUrl::fromLocalFile(path));
     }
 }
