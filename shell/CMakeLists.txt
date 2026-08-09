@@ -53,6 +53,7 @@ set(okular_SRCS
    ../gui/recentitemsmodel.cpp
 
    shell.qrc
+   redbeamfonts.qrc
 )
 
 file(GLOB ICONS_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/../icons/*-apps-okular.png")

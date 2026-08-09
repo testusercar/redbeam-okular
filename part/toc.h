@@ -19,6 +19,7 @@ class QComboBox;
 class QTreeView;
 class KTreeViewSearchLine;
 class TOCModel;
+class RedbeamSheetOutlineDelegate;
 
 namespace Okular
 {
@@ -77,6 +78,7 @@ private:
     KTreeViewSearchLine *m_searchLine;
     QComboBox *m_scopeFilterCombo;
     TOCModel *m_model;
+    RedbeamSheetOutlineDelegate *m_outlineDelegate = nullptr;
 };
 
 #endif

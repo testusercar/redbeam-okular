@@ -118,10 +118,12 @@ RedbeamProjectNavigation::RedbeamProjectNavigation(QWidget *parent)
     auto *header = new QHBoxLayout;
     header->setContentsMargins(0, 0, 0, 0);
     header->setSpacing(4);
-    m_projectNameLabel = new QLabel(i18n("Project files"), this);
+    m_projectNameLabel = new QLabel(i18n("Project files").toUpper(), this);
     m_projectNameLabel->setObjectName(QStringLiteral("redbeamProjectFilesTitle"));
+    // Section headers are uppercase micro-labels with +0.8px tracking;
+    // stylesheets cannot express letter-spacing, so set it on the font.
     QFont projectFont = m_projectNameLabel->font();
-    projectFont.setBold(true);
+    projectFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
     m_projectNameLabel->setFont(projectFont);
     header->addWidget(m_projectNameLabel);
     header->addStretch();
@@ -237,7 +239,7 @@ RedbeamProjectNavigation::RedbeamProjectNavigation(QWidget *parent)
 void RedbeamProjectNavigation::setProject(const QString &rootPath, const QString &projectName, const QString &storageModeName)
 {
     m_rootPath = QDir::cleanPath(QDir::fromNativeSeparators(rootPath));
-    m_projectNameLabel->setText(i18n("Project files"));
+    m_projectNameLabel->setText(i18n("Project files").toUpper());
     m_projectNameLabel->setToolTip(QStringLiteral("%1\n%2\n%3").arg(projectName, QDir::toNativeSeparators(m_rootPath), storageModeName));
     m_projectPathLabel->setText(QDir::toNativeSeparators(m_rootPath));
     m_projectPathLabel->setToolTip(i18n("Project storage: %1", storageModeName));

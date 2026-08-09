@@ -364,6 +364,8 @@ private:
     void redbeamIndexAvailablePageText(int pageNumber);
     void redbeamProcessNextTextIndex();
     double redbeamProjectCalibrationForPage(int pageNumber, QString *pageId = nullptr) const;
+    double redbeamEffectiveCalibrationForPage(int pageNumber) const;
+    void redbeamApplyCalibrationToPage(int pageNumber, double feetPerPdfPoint, double presetFeetPerDrawingInch, const QString &reason);
     void redbeamPersistProjectCalibration(int pageNumber, double feetPerPdfPoint, const QString &source, RedbeamCommandOrigin origin = RedbeamCommandOrigin::Manual);
     void redbeamImportLegacyCalibrations();
     void redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes);
@@ -432,6 +434,7 @@ private:
     QPointer<MiniBar> m_miniBar;
     QPointer<MiniBar> m_pageNumberTool;
     QPointer<QComboBox> m_redbeamScalePresetCombo;
+    QPointer<QAction> m_redbeamCopyScaleAction;
     QPointer<QWidget> m_bottomBar;
     QPointer<PresentationWidget> m_presentationWidget;
     QPointer<ProgressWidget> m_progressWidget;
@@ -575,6 +578,7 @@ private Q_SLOTS:
     void slotAnnotationPreferences();
     void slotRedbeamTakeoffExport();
     void slotRedbeamScalePresetSelected(int index);
+    void slotRedbeamApplyScaleToSeries();
     void updateRedbeamScalePresetCombo();
     void slotHandleActivatedSourceReference(const QString &absFileName, int line, int col, bool *handled);
 };

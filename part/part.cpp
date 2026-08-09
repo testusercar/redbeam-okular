@@ -64,6 +64,7 @@
 #include <QPrintPreviewDialog>
 #include <QPrinter>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSettings>
@@ -546,6 +547,46 @@ static void redbeamSetPageCalibrationFeetPerPdfPoint(Okular::Document *document,
     Redbeam::setCalibrationFeetPerPdfPoint(documentPath, pageNumber, value, reason, context);
 }
 
+static QString redbeamPartPageDisplayLabel(Okular::Document *document, int pageIndex)
+{
+    const Okular::Page *page = document ? document->page(pageIndex) : nullptr;
+    QString label = page ? page->label() : QString();
+    // Some PDF producers pad page labels with NUL/control characters, which
+    // would otherwise leak into every UI string this label is embedded in.
+    label.removeIf([](QChar character) { return character.category() == QChar::Other_Control; });
+    label = label.trimmed();
+    return label.isEmpty() ? QString::number(pageIndex + 1) : label;
+}
+
+// Sheet-code series for a page label: the leading token up to the first
+// separator, with the trailing sheet number reduced to its first digit, so
+// "A-413A - REFLECTED CEILING PLAN" belongs to series "A-4" and "G-002" to
+// "G-0". Labels without a code-like prefix form a series of their own.
+// NOTE: keep in sync with the duplicate in part/toc.cpp (redbeamTocSheetSeries).
+static QString redbeamPartSheetSeries(const QString &pageLabel, bool *codeLike = nullptr)
+{
+    if (codeLike) {
+        *codeLike = false;
+    }
+    const QString label = pageLabel.trimmed();
+    QString token = label;
+    for (int i = 0; i < label.size(); ++i) {
+        if (label.at(i).isSpace()) {
+            token = label.left(i);
+            break;
+        }
+    }
+    static const QRegularExpression codeExpression(QStringLiteral("^([A-Za-z]{1,3}[-.]?)(\\d)\\d*[A-Za-z]*$"));
+    const QRegularExpressionMatch match = codeExpression.match(token);
+    if (!match.hasMatch()) {
+        return label;
+    }
+    if (codeLike) {
+        *codeLike = true;
+    }
+    return match.captured(1).toUpper() + match.captured(2);
+}
+
 #undef OKULAR_KEEP_FILE_OPEN
 
 #ifdef OKULAR_KEEP_FILE_OPEN
@@ -704,15 +745,22 @@ public:
 
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
     {
-        const bool dark = option.palette.color(QPalette::Window).lightness() < 128;
+        // Resolve the theme from the window property; widget palettes under the
+        // part can lag behind a runtime theme switch.
+        const QWidget *paletteWindow = option.widget ? option.widget->window() : nullptr;
+        const QString themeName = paletteWindow ? paletteWindow->property("redbeamTheme").toString() : QString();
+        const bool dark = themeName.isEmpty()
+            ? option.palette.color(QPalette::Window).lightness() < 128
+            : themeName != QLatin1String("light");
         if (index.data(Qt::UserRole + 2).toBool()) {
             painter->save();
             QFont sectionFont = option.font;
-            sectionFont.setPointSizeF(qMax(8.0, sectionFont.pointSizeF() - 1.0));
+            sectionFont.setPixelSize(10);
             sectionFont.setWeight(QFont::DemiBold);
+            sectionFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
             painter->setFont(sectionFont);
-            painter->setPen(QColor(dark ? QStringLiteral("#8f8f8f") : QStringLiteral("#6a6a66")));
-            painter->drawText(option.rect.adjusted(12, 5, -12, 0), Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString());
+            painter->setPen(QColor(dark ? QStringLiteral("#646b76") : QStringLiteral("#9096a0")));
+            painter->drawText(option.rect.adjusted(12, 5, -12, 0), Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString().toUpper());
             painter->restore();
             return;
         }
@@ -721,6 +769,10 @@ public:
         initStyleOption(&background, index);
         background.text.clear();
         background.icon = QIcon();
+        // The hover/selection fill is painted below with token colors; the
+        // native highlight would use the (possibly stale) widget palette.
+        background.state.setFlag(QStyle::State_Selected, false);
+        background.state.setFlag(QStyle::State_MouseOver, false);
         const QWidget *widget = option.widget;
         QStyle *style = widget ? widget->style() : QApplication::style();
         style->drawControl(QStyle::CE_ItemViewItem, &background, painter, widget);
@@ -732,9 +784,9 @@ public:
         if (selected || option.state.testFlag(QStyle::State_MouseOver)) {
             painter->setPen(Qt::NoPen);
             painter->setBrush(selected
-                                  ? QColor(dark ? QStringLiteral("#202020") : QStringLiteral("#dededa"))
-                                  : QColor(dark ? QStringLiteral("#181818") : QStringLiteral("#e8e8e5")));
-            painter->drawRoundedRect(row, 5, 5);
+                                  ? QColor(dark ? QStringLiteral("#22252b") : QStringLiteral("#e9eaee"))
+                                  : QColor(dark ? QStringLiteral("#1e2126") : QStringLiteral("#eef0f3")));
+            painter->drawRoundedRect(row, 6, 6);
         }
 
         const QRect iconRect(row.left() + 11, row.center().y() - 9, 18, 18);
@@ -743,25 +795,24 @@ public:
 
         const QRect labelRect = row.adjusted(40, 0, -12, 0);
         painter->setPen(!enabled
-                            ? QColor(dark ? QStringLiteral("#666666") : QStringLiteral("#9a9a96"))
+                            ? QColor(dark ? QStringLiteral("#646b76") : QStringLiteral("#9096a0"))
                             : (selected
-                                   ? QColor(dark ? QStringLiteral("#f2f2f2") : QStringLiteral("#1f1f1f"))
-                                   : QColor(dark ? QStringLiteral("#b8b8b8") : QStringLiteral("#555552"))));
+                                   ? QColor(dark ? QStringLiteral("#e8eaed") : QStringLiteral("#1b1d22"))
+                                   : QColor(dark ? QStringLiteral("#9ba1aa") : QStringLiteral("#5a6069"))));
         painter->drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter, index.data(Qt::DisplayRole).toString());
         const QString shortcut = index.data(Qt::UserRole + 1).toString();
         if (!shortcut.isEmpty()) {
             QFont shortcutFont = option.font;
-            shortcutFont.setPointSizeF(qMax(8.0, shortcutFont.pointSizeF() - 1.0));
+            shortcutFont.setFamilies({QStringLiteral("IBM Plex Mono"), QStringLiteral("Consolas")});
+            shortcutFont.setPixelSize(10);
             painter->setFont(shortcutFont);
             const QFontMetrics metrics(shortcutFont);
-            const int pillWidth = metrics.horizontalAdvance(shortcut) + 16;
-            const QRect pill(row.right() - pillWidth - 8, row.center().y() - 11, pillWidth, 22);
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(selected
-                                  ? QColor(dark ? QStringLiteral("#3a3a3a") : QStringLiteral("#d0d0cc"))
-                                  : QColor(dark ? QStringLiteral("#2a2a2a") : QStringLiteral("#e8e8e5")));
-            painter->drawRoundedRect(pill, 11, 11);
-            painter->setPen(QColor(dark ? QStringLiteral("#c8c8c8") : QStringLiteral("#555552")));
+            const int pillWidth = metrics.horizontalAdvance(shortcut) + 14;
+            const QRect pill(row.right() - pillWidth - 8, row.center().y() - 9, pillWidth, 18);
+            painter->setPen(QColor(dark ? QStringLiteral("#24272d") : QStringLiteral("#e4e6ea")));
+            painter->setBrush(QColor(dark ? QStringLiteral("#101114") : QStringLiteral("#ebecef")));
+            painter->drawRoundedRect(pill, 4, 4);
+            painter->setPen(QColor(dark ? QStringLiteral("#646b76") : QStringLiteral("#9096a0")));
             painter->drawText(pill, Qt::AlignCenter, shortcut);
         }
         painter->restore();
@@ -865,7 +916,7 @@ public:
             m_backdrop = new QWidget(anchor);
             m_backdrop->setObjectName(QStringLiteral("redbeamCommandPaletteBackdrop"));
             m_backdrop->setAttribute(Qt::WA_StyledBackground, true);
-            m_backdrop->setStyleSheet(QStringLiteral("background:rgba(0,0,0,89);"));
+            m_backdrop->setStyleSheet(QStringLiteral("background:rgba(6,7,9,140);"));
         }
         m_backdrop->setGeometry(anchor->rect());
         m_backdrop->show();
@@ -1250,8 +1301,15 @@ Part::Part(QObject *parent, const QVariantList &args)
     auto *searchLayout = new QVBoxLayout(m_redbeamSearchPanel);
     searchLayout->setContentsMargins(8, 8, 8, 8);
     searchLayout->setSpacing(6);
-    auto *searchTitle = new QLabel(i18n("Search current PDF"), m_redbeamSearchPanel);
+    auto *searchTitle = new QLabel(i18n("Search current PDF").toUpper(), m_redbeamSearchPanel);
     searchTitle->setObjectName(QStringLiteral("redbeamSearchTitle"));
+    {
+        // Section headers are uppercase micro-labels with +0.8px tracking;
+        // stylesheets cannot express letter-spacing, so set it on the font.
+        QFont sectionFont = searchTitle->font();
+        sectionFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
+        searchTitle->setFont(sectionFont);
+    }
     searchLayout->addWidget(searchTitle);
     m_searchWidget = new SearchWidget(m_redbeamSearchPanel, m_document);
     m_searchWidget->setObjectName(QStringLiteral("redbeamPdfSearchInput"));
@@ -1271,7 +1329,7 @@ Part::Part(QObject *parent, const QVariantList &args)
         m_redbeamSearchResults->clear();
         const QString query = requestedQuery.trimmed();
         if (query.size() < 3) {
-            searchTitle->setText(i18n("Search current PDF"));
+            searchTitle->setText(i18n("Search current PDF").toUpper());
             return;
         }
         int displayedCount = 0;
@@ -1304,11 +1362,11 @@ Part::Part(QObject *parent, const QVariantList &args)
             auto *item = new QListWidgetItem(i18n("No matches in this PDF"), m_redbeamSearchResults);
             item->setFlags(Qt::NoItemFlags);
             item->setSizeHint(QSize(0, 36));
-            searchTitle->setText(i18n("0 results"));
+            searchTitle->setText(i18n("0 results").toUpper());
         } else if (displayedCount < totalCount) {
-            searchTitle->setText(i18n("Showing %1 of %2", displayedCount, totalCount));
+            searchTitle->setText(i18n("Showing %1 of %2", displayedCount, totalCount).toUpper());
         } else {
-            searchTitle->setText(i18np("%1 result", "%1 results", totalCount));
+            searchTitle->setText(i18np("%1 result", "%1 results", totalCount).toUpper());
         }
         redbeamPartUiLog(QStringLiteral("search-sidebar queryLength=%1 results=%2 durationMs=%3 indexed=%4")
                              .arg(query.size())
@@ -1329,7 +1387,7 @@ Part::Part(QObject *parent, const QVariantList &args)
                 rebuildSearchResults(query);
                 return;
             }
-            searchTitle->setText(i18n("Searching current PDF…"));
+            searchTitle->setText(i18n("Searching current PDF…").toUpper());
             searchPresentationTimer->start();
         });
     }
@@ -1872,6 +1930,13 @@ void Part::setupViewerActions()
         m_pageView->annotator()->activateBuiltinTool(RedbeamCalibrateScaleToolId, PageViewAnnotator::ShowTip::Yes);
         m_pageView->setFocus();
     });
+
+    QAction *redbeamApplyScaleSeries = ac->addAction(QStringLiteral("redbeam_apply_scale_series"));
+    redbeamApplyScaleSeries->setText(i18n("Set Scale on All Matching Sheets"));
+    redbeamApplyScaleSeries->setIcon(RedbeamIcons::icon(QStringLiteral("ruler")));
+    redbeamApplyScaleSeries->setToolTip(i18n("Apply the current page's scale calibration to every sheet in the same series (for example A-4xx)."));
+    ac->setDefaultShortcut(redbeamApplyScaleSeries, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
+    connect(redbeamApplyScaleSeries, &QAction::triggered, this, &Part::slotRedbeamApplyScaleToSeries);
 
     struct RedbeamPaletteTool {
         const char *id;
@@ -3139,6 +3204,79 @@ void Part::slotRedbeamScalePresetSelected(int index)
     displayInfoMessage(i18n("Redbeam scale %1 applied to page %2.", m_redbeamScalePresetCombo->itemText(index), pageNumber + 1), KMessageWidget::Information, 2500);
 }
 
+double Part::redbeamEffectiveCalibrationForPage(int pageNumber) const
+{
+    const double projectCalibration = redbeamProjectCalibrationForPage(pageNumber);
+    if (projectCalibration > 0.0 && std::isfinite(projectCalibration)) {
+        return projectCalibration;
+    }
+    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+    const double legacyCalibration = redbeamPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber);
+    return legacyCalibration > 0.0 && std::isfinite(legacyCalibration) ? legacyCalibration : 0.0;
+}
+
+void Part::redbeamApplyCalibrationToPage(int pageNumber, double feetPerPdfPoint, double presetFeetPerDrawingInch, const QString &reason)
+{
+    // Mirrors the scale-preset apply flow so persistence stays correct: legacy
+    // per-page store, project database command, preset bookkeeping, scope panel.
+    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+    redbeamSetPageCalibrationFeetPerPdfPoint(m_document, documentPath, pageNumber, feetPerPdfPoint, reason);
+    redbeamPersistProjectCalibration(pageNumber, feetPerPdfPoint, reason);
+    redbeamSetPageCalibrationPresetFeetPerDrawingInch(documentPath, pageNumber, presetFeetPerDrawingInch);
+    if (m_redbeamScopePanel) {
+        m_redbeamScopePanel->setPageCalibrationFeetPerPdfPoint(pageNumber, feetPerPdfPoint, reason);
+    }
+}
+
+void Part::slotRedbeamApplyScaleToSeries()
+{
+    if (!m_document || m_document->pages() == 0) {
+        return;
+    }
+
+    const int pageNumber = static_cast<int>(m_document->currentPage());
+    const double calibration = redbeamEffectiveCalibrationForPage(pageNumber);
+    if (calibration <= 0.0) {
+        if (m_pageView) {
+            m_pageView->displayMessage(i18n("Set a scale on this sheet first."),
+                                       i18n("The current page has no scale calibration, so there is nothing to apply to the matching sheets."),
+                                       PageViewMessage::Warning,
+                                       5000);
+        }
+        return;
+    }
+
+    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+    const QString series = redbeamPartSheetSeries(redbeamPartPageDisplayLabel(m_document, pageNumber));
+    const double presetFeetPerDrawingInch = redbeamPageCalibrationPresetFeetPerDrawingInch(documentPath, pageNumber);
+    int updated = 0;
+    for (uint index = 0; index < m_document->pages(); ++index) {
+        const int candidate = static_cast<int>(index);
+        if (candidate == pageNumber) {
+            continue;
+        }
+        if (redbeamPartSheetSeries(redbeamPartPageDisplayLabel(m_document, candidate)) != series) {
+            continue;
+        }
+        redbeamApplyCalibrationToPage(candidate, calibration, presetFeetPerDrawingInch, QStringLiteral("scale-series"));
+        ++updated;
+    }
+    if (m_redbeamScopePanel && updated > 0) {
+        m_redbeamScopePanel->refreshScopeViews();
+    }
+    redbeamPartUiLog(QStringLiteral("scale-series page=%1 series=%2 feetPerPdfPoint=%3 updated=%4 doc=%5")
+                         .arg(pageNumber)
+                         .arg(series)
+                         .arg(calibration, 0, 'g', 16)
+                         .arg(updated)
+                         .arg(documentPath));
+    if (updated > 0) {
+        displayInfoMessage(i18np("Applied the current sheet scale to %1 other sheet in series %2.", "Applied the current sheet scale to %1 other sheets in series %2.", updated, series), KMessageWidget::Information, 3500);
+    } else {
+        displayInfoMessage(i18n("No other sheets match series %1.", series), KMessageWidget::Information, 3500);
+    }
+}
+
 void Part::updateRedbeamScalePresetCombo()
 {
     if (!m_redbeamScalePresetCombo) {
@@ -4305,12 +4443,92 @@ void Part::slotShowCommandPalette()
         return;
     }
 
-    QList<CommandPaletteEntry> entries;
     const QList<QAction *> actions = actionCollection()->actions();
+
+    // Page context section: the current sheet's scale commands, shown above the
+    // regular command list under a "PAGE · <sheet label>" header.
+    QList<CommandPaletteEntry> pageEntries;
+    const bool hasPageContext = m_document && m_document->isOpened() && m_document->pages() > 0;
+    if (hasPageContext) {
+        const int pageNumber = static_cast<int>(m_document->currentPage());
+        const QString pageLabel = redbeamPartPageDisplayLabel(m_document, pageNumber);
+        const QString pageSection = i18nc("@title:group command palette page context header", "PAGE · %1", pageLabel.toUpper());
+        const QString takeoffSection = i18nc("@title:group command palette", "Takeoff");
+
+        auto appendPageEntry = [&pageEntries, &pageSection, &takeoffSection](QAction *action, const QString &labelOverride = QString()) {
+            if (!action) {
+                return;
+            }
+            const QString label = labelOverride.isEmpty() ? commandPaletteLabel(action) : labelOverride;
+            const QString shortcut = commandPaletteShortcut(action);
+            pageEntries.append({action,
+                                label,
+                                shortcut,
+                                QStringList{label, shortcut, action->toolTip(), action->whatsThis(), action->statusTip(), pageSection}.join(QLatin1Char(' ')).toLower(),
+                                pageSection,
+                                commandPaletteIcon(action, takeoffSection)});
+        };
+
+        appendPageEntry(actionCollection()->action(QStringLiteral("redbeam_manual_calibration")), i18nc("@item:inlist command palette", "Set scale for this page…"));
+        for (QAction *action : actions) {
+            if (action && action->property("redbeamScalePresetAction").toBool()) {
+                appendPageEntry(action);
+            }
+        }
+
+        int copySourcePage = -1;
+        for (int candidate = pageNumber - 1; candidate >= 0; --candidate) {
+            if (redbeamEffectiveCalibrationForPage(candidate) > 0.0) {
+                copySourcePage = candidate;
+                break;
+            }
+        }
+        if (copySourcePage >= 0) {
+            if (!m_redbeamCopyScaleAction) {
+                m_redbeamCopyScaleAction = new QAction(this);
+                m_redbeamCopyScaleAction->setObjectName(QStringLiteral("redbeam_copy_scale_from_page"));
+                m_redbeamCopyScaleAction->setIcon(RedbeamIcons::icon(QStringLiteral("ruler")));
+                connect(m_redbeamCopyScaleAction, &QAction::triggered, this, [this]() {
+                    if (!m_document || m_document->pages() == 0 || !m_redbeamCopyScaleAction) {
+                        return;
+                    }
+                    bool sourceOk = false;
+                    const int sourcePage = m_redbeamCopyScaleAction->property("redbeamCopyScaleSourcePage").toInt(&sourceOk);
+                    const int targetPage = static_cast<int>(m_document->currentPage());
+                    if (!sourceOk || sourcePage < 0 || sourcePage >= static_cast<int>(m_document->pages()) || sourcePage == targetPage) {
+                        return;
+                    }
+                    const double calibration = redbeamEffectiveCalibrationForPage(sourcePage);
+                    if (calibration <= 0.0) {
+                        return;
+                    }
+                    const QString documentPath = realUrl().toDisplayString(QUrl::PreferLocalFile);
+                    redbeamApplyCalibrationToPage(targetPage, calibration, redbeamPageCalibrationPresetFeetPerDrawingInch(documentPath, sourcePage), QStringLiteral("scale-copy"));
+                    if (m_redbeamScopePanel) {
+                        m_redbeamScopePanel->refreshScopeViews();
+                    }
+                    updateRedbeamScalePresetCombo();
+                    redbeamPartUiLog(QStringLiteral("scale-copy sourcePage=%1 targetPage=%2 feetPerPdfPoint=%3 doc=%4").arg(sourcePage).arg(targetPage).arg(calibration, 0, 'g', 16).arg(documentPath));
+                    displayInfoMessage(i18n("Copied the scale from %1 to %2.", redbeamPartPageDisplayLabel(m_document, sourcePage), redbeamPartPageDisplayLabel(m_document, targetPage)), KMessageWidget::Information, 3500);
+                });
+            }
+            m_redbeamCopyScaleAction->setProperty("redbeamCopyScaleSourcePage", copySourcePage);
+            m_redbeamCopyScaleAction->setText(i18nc("@item:inlist command palette", "Copy scale from %1", redbeamPartPageDisplayLabel(m_document, copySourcePage)));
+            m_redbeamCopyScaleAction->setToolTip(i18n("Apply the scale calibration of the nearest earlier calibrated sheet to the current page."));
+            appendPageEntry(m_redbeamCopyScaleAction);
+        }
+    }
+
+    QList<CommandPaletteEntry> entries;
     entries.reserve(actions.size());
 
     for (QAction *action : actions) {
         if (!isCommandPaletteAction(action) || action == m_commandPalette) {
+            continue;
+        }
+        // The page context section above already lists the per-page scale
+        // commands; keep the regular list free of duplicates.
+        if (hasPageContext && (action->property("redbeamScalePresetAction").toBool() || action->objectName() == QLatin1String("redbeam_manual_calibration"))) {
             continue;
         }
 
@@ -4334,6 +4552,16 @@ void Part::slotShowCommandPalette()
         return QString::localeAwareCompare(lhs.label, rhs.label) < 0;
     });
 
+    // Collapse the regular list under a single "DOCUMENT" divider; the original
+    // category keeps ordering (sorted above) and stays searchable via keywords.
+    const QString documentSection = i18nc("@title:group command palette", "DOCUMENT");
+    for (CommandPaletteEntry &entry : entries) {
+        entry.section = documentSection;
+    }
+
+    QList<CommandPaletteEntry> allEntries = std::move(pageEntries);
+    allEntries += entries;
+
     QWidget *anchor = widget() ? widget()->window() : nullptr;
     if (!anchor) {
         return;
@@ -4344,7 +4572,7 @@ void Part::slotShowCommandPalette()
         popup = new CommandPalettePopup(anchor);
         m_commandPalettePopup = popup;
     }
-    popup->setEntries(std::move(entries));
+    popup->setEntries(std::move(allEntries));
     popup->showCentered(anchor);
 }
 

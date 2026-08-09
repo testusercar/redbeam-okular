@@ -1737,7 +1737,7 @@ RedbeamQueryResult RedbeamProjectSession::executeQuery(const RedbeamQuery &reque
         const int markupLimit = qBound(1, request.parameters.value(QStringLiteral("markupLimit")).toInt(250), 1000);
         QSqlQuery markups(database);
         markups.prepare(QStringLiteral(
-            "SELECT m.id, m.kind, d.relative_path, p.page_number, m.review_state, m.updated_at "
+            "SELECT m.id, m.kind, d.relative_path, p.page_number, m.review_state, m.updated_at, m.content_json "
             "FROM markups m JOIN documents d ON d.id=m.document_id JOIN pages p ON p.id=m.page_id "
             "WHERE m.scope_id=? AND m.deleted_at IS NULL AND m.review_state='accepted' "
             "ORDER BY m.updated_at DESC LIMIT ?"));
@@ -1753,6 +1753,7 @@ RedbeamQueryResult RedbeamProjectSession::executeQuery(const RedbeamQuery &reque
             markup.insert(QStringLiteral("pageNumber"), markups.value(3).toInt());
             markup.insert(QStringLiteral("reviewState"), markups.value(4).toString());
             markup.insert(QStringLiteral("updatedAt"), markups.value(5).toString());
+            markup.insert(QStringLiteral("content"), parsedJson(markups.value(6)));
             markupRows.append(markup);
         }
         result.data.insert(QStringLiteral("markups"), markupRows);

@@ -114,6 +114,16 @@ private:
 void ensureRedbeamSystemFonts()
 {
     static const bool initialized = [] {
+        const QStringList bundled{QStringLiteral(":/redbeam/fonts/Inter-Regular.otf"),
+                                  QStringLiteral(":/redbeam/fonts/Inter-Medium.otf"),
+                                  QStringLiteral(":/redbeam/fonts/Inter-SemiBold.otf"),
+                                  QStringLiteral(":/redbeam/fonts/Inter-Bold.otf"),
+                                  QStringLiteral(":/redbeam/fonts/IBMPlexMono-Regular.ttf"),
+                                  QStringLiteral(":/redbeam/fonts/IBMPlexMono-Medium.ttf"),
+                                  QStringLiteral(":/redbeam/fonts/IBMPlexMono-SemiBold.ttf")};
+        for (const QString &resource : bundled) {
+            QFontDatabase::addApplicationFont(resource);
+        }
 #ifdef Q_OS_WIN
         const QString windowsDirectory = qEnvironmentVariable("WINDIR", QStringLiteral("C:/Windows"));
         const QString fontsDirectory = windowsDirectory + QStringLiteral("/Fonts/");
@@ -164,74 +174,82 @@ RedbeamTheme systemTheme()
 QString lightThemeStyle(QString style)
 {
     const QList<QPair<QString, QString>> replacements = {
-        {QStringLiteral("#171717"), QStringLiteral("#f6f6f5")},
-        {QStringLiteral("#161616"), QStringLiteral("#f6f6f5")},
-        {QStringLiteral("#151515"), QStringLiteral("#f6f6f5")},
-        {QStringLiteral("#101010"), QStringLiteral("#d9d9d7")},
-        {QStringLiteral("#1b1b1d"), QStringLiteral("#fbfbfa")},
-        {QStringLiteral("#1b1b1b"), QStringLiteral("#fbfbfa")},
-        {QStringLiteral("#202020"), QStringLiteral("#f0f0ef")},
-        {QStringLiteral("#222222"), QStringLiteral("#efefee")},
-        {QStringLiteral("#232323"), QStringLiteral("#ececeb")},
-        {QStringLiteral("#242426"), QStringLiteral("#efefee")},
-        {QStringLiteral("#242424"), QStringLiteral("#dededc")},
-        {QStringLiteral("#252525"), QStringLiteral("#dededc")},
-        {QStringLiteral("#292929"), QStringLiteral("#e6e6e4")},
-        {QStringLiteral("#2a2a2c"), QStringLiteral("#fbfbfa")},
-        {QStringLiteral("#2a2a2a"), QStringLiteral("#e6e6e4")},
-        {QStringLiteral("#2b2b2b"), QStringLiteral("#e6e6e4")},
-        {QStringLiteral("#2c2c2e"), QStringLiteral("#e2e2e0")},
-        {QStringLiteral("#2d2d2d"), QStringLiteral("#e6e6e4")},
-        {QStringLiteral("#303032"), QStringLiteral("#dededc")},
-        {QStringLiteral("#323232"), QStringLiteral("#dededc")},
-        {QStringLiteral("#343436"), QStringLiteral("#dededc")},
-        {QStringLiteral("#343434"), QStringLiteral("#d4d4d1")},
-        {QStringLiteral("#353535"), QStringLiteral("#d8d8d5")},
-        {QStringLiteral("#3a3a3c"), QStringLiteral("#d4d4d1")},
-        {QStringLiteral("#3a3a3a"), QStringLiteral("#d1d1ce")},
-        {QStringLiteral("#3b3b3d"), QStringLiteral("#d4d4d1")},
-        {QStringLiteral("#414141"), QStringLiteral("#c8c8c5")},
-        {QStringLiteral("#444446"), QStringLiteral("#c4c4c1")},
-        {QStringLiteral("#444444"), QStringLiteral("#d0d0cd")},
-        {QStringLiteral("#474747"), QStringLiteral("#bebebb")},
-        {QStringLiteral("#505050"), QStringLiteral("#b5b5b2")},
-        {QStringLiteral("#535355"), QStringLiteral("#b4b4b1")},
-        {QStringLiteral("#575757"), QStringLiteral("#aaa9a6")},
-        {QStringLiteral("#5a5a5a"), QStringLiteral("#92928f")},
-        {QStringLiteral("#686868"), QStringLiteral("#aaa9a6")},
-        {QStringLiteral("#6f6f6f"), QStringLiteral("#aaa9a6")},
-        {QStringLiteral("#777777"), QStringLiteral("#898985")},
-        {QStringLiteral("#808080"), QStringLiteral("#777773")},
-        {QStringLiteral("#858585"), QStringLiteral("#898985")},
-        {QStringLiteral("#919191"), QStringLiteral("#6f6f6b")},
-        {QStringLiteral("#969696"), QStringLiteral("#6a6a66")},
-        {QStringLiteral("#9a9a9a"), QStringLiteral("#60605e")},
-        {QStringLiteral("#9b9b9b"), QStringLiteral("#666662")},
-        {QStringLiteral("#a0a0a0"), QStringLiteral("#60605e")},
-        {QStringLiteral("#a5a5a5"), QStringLiteral("#666662")},
-        {QStringLiteral("#a8a8a8"), QStringLiteral("#60605e")},
-        {QStringLiteral("#cfcfcf"), QStringLiteral("#40403d")},
-        {QStringLiteral("#d0d0d0"), QStringLiteral("#40403d")},
-        {QStringLiteral("#d7d7d7"), QStringLiteral("#30302e")},
-        {QStringLiteral("#d8d8d8"), QStringLiteral("#30302e")},
-        {QStringLiteral("#dedede"), QStringLiteral("#30302e")},
-        {QStringLiteral("#e5e5e5"), QStringLiteral("#242422")},
-        {QStringLiteral("#e6e6e6"), QStringLiteral("#242422")},
-        {QStringLiteral("#e7e7e7"), QStringLiteral("#242422")},
-        {QStringLiteral("#ececec"), QStringLiteral("#242422")},
-        {QStringLiteral("#ededed"), QStringLiteral("#1f1f1f")},
-        {QStringLiteral("#eeeeee"), QStringLiteral("#1f1f1f")},
-        {QStringLiteral("#f0f0f0"), QStringLiteral("#1f1f1f")},
-        {QStringLiteral("#f1f1f1"), QStringLiteral("#1f1f1f")},
-        {QStringLiteral("#f2f2f2"), QStringLiteral("#1f1f1f")},
-        {QStringLiteral("#f4f4f4"), QStringLiteral("#1f1f1f")},
-        {QStringLiteral("#111111"), QStringLiteral("#fbfbfa")},
-        {QStringLiteral("#f5f5f5"), QStringLiteral("#151515")},
-        {QStringLiteral("#ffffff"), QStringLiteral("#111111")},
+        {QStringLiteral("#171717"), QStringLiteral("#f4f6fa")},
+        {QStringLiteral("#161616"), QStringLiteral("#f4f6fa")},
+        {QStringLiteral("#151515"), QStringLiteral("#f4f6fa")},
+        {QStringLiteral("#101010"), QStringLiteral("#d6d8dc")},
+        {QStringLiteral("#1b1b1d"), QStringLiteral("#ffffff")},
+        {QStringLiteral("#1b1b1b"), QStringLiteral("#ffffff")},
+        {QStringLiteral("#202020"), QStringLiteral("#eef0f4")},
+        {QStringLiteral("#222222"), QStringLiteral("#edeff3")},
+        {QStringLiteral("#232323"), QStringLiteral("#eaecf0")},
+        {QStringLiteral("#242426"), QStringLiteral("#edeff3")},
+        {QStringLiteral("#242424"), QStringLiteral("#dbdde1")},
+        {QStringLiteral("#252525"), QStringLiteral("#dbdde1")},
+        {QStringLiteral("#292929"), QStringLiteral("#e3e5e9")},
+        {QStringLiteral("#2a2a2c"), QStringLiteral("#ffffff")},
+        {QStringLiteral("#2a2a2a"), QStringLiteral("#e3e5e9")},
+        {QStringLiteral("#2b2b2b"), QStringLiteral("#e3e5e9")},
+        {QStringLiteral("#2c2c2e"), QStringLiteral("#dfe1e5")},
+        {QStringLiteral("#2d2d2d"), QStringLiteral("#e3e5e9")},
+        {QStringLiteral("#303032"), QStringLiteral("#dbdde1")},
+        {QStringLiteral("#323232"), QStringLiteral("#dbdde1")},
+        {QStringLiteral("#343436"), QStringLiteral("#dbdde1")},
+        {QStringLiteral("#343434"), QStringLiteral("#d1d3d7")},
+        {QStringLiteral("#353535"), QStringLiteral("#d5d7db")},
+        {QStringLiteral("#3a3a3c"), QStringLiteral("#d1d3d7")},
+        {QStringLiteral("#3a3a3a"), QStringLiteral("#ced0d4")},
+        {QStringLiteral("#3b3b3d"), QStringLiteral("#d1d3d7")},
+        {QStringLiteral("#414141"), QStringLiteral("#c5c7cb")},
+        {QStringLiteral("#444446"), QStringLiteral("#c1c3c7")},
+        {QStringLiteral("#444444"), QStringLiteral("#cdcfd3")},
+        {QStringLiteral("#474747"), QStringLiteral("#bbbdc1")},
+        {QStringLiteral("#505050"), QStringLiteral("#b2b4b8")},
+        {QStringLiteral("#535355"), QStringLiteral("#b1b3b7")},
+        {QStringLiteral("#575757"), QStringLiteral("#a6a8ac")},
+        {QStringLiteral("#5a5a5a"), QStringLiteral("#8f9195")},
+        {QStringLiteral("#686868"), QStringLiteral("#a6a8ac")},
+        {QStringLiteral("#6f6f6f"), QStringLiteral("#a6a8ac")},
+        {QStringLiteral("#777777"), QStringLiteral("#86888c")},
+        {QStringLiteral("#808080"), QStringLiteral("#74767a")},
+        {QStringLiteral("#858585"), QStringLiteral("#86888c")},
+        {QStringLiteral("#919191"), QStringLiteral("#6c6e72")},
+        {QStringLiteral("#969696"), QStringLiteral("#67696d")},
+        {QStringLiteral("#9a9a9a"), QStringLiteral("#5d5f63")},
+        {QStringLiteral("#9b9b9b"), QStringLiteral("#636569")},
+        {QStringLiteral("#a0a0a0"), QStringLiteral("#5d5f63")},
+        {QStringLiteral("#a5a5a5"), QStringLiteral("#636569")},
+        {QStringLiteral("#a8a8a8"), QStringLiteral("#5d5f63")},
+        {QStringLiteral("#cfcfcf"), QStringLiteral("#3d3f43")},
+        {QStringLiteral("#d0d0d0"), QStringLiteral("#3d3f43")},
+        {QStringLiteral("#d7d7d7"), QStringLiteral("#2d2f33")},
+        {QStringLiteral("#d8d8d8"), QStringLiteral("#2d2f33")},
+        {QStringLiteral("#dedede"), QStringLiteral("#2d2f33")},
+        {QStringLiteral("#e5e5e5"), QStringLiteral("#212327")},
+        {QStringLiteral("#e6e6e6"), QStringLiteral("#212327")},
+        {QStringLiteral("#e7e7e7"), QStringLiteral("#212327")},
+        {QStringLiteral("#ececec"), QStringLiteral("#212327")},
+        {QStringLiteral("#ededed"), QStringLiteral("#1d1f23")},
+        {QStringLiteral("#eeeeee"), QStringLiteral("#1d1f23")},
+        {QStringLiteral("#f0f0f0"), QStringLiteral("#1d1f23")},
+        {QStringLiteral("#f1f1f1"), QStringLiteral("#1d1f23")},
+        {QStringLiteral("#f2f2f2"), QStringLiteral("#1d1f23")},
+        {QStringLiteral("#f4f4f4"), QStringLiteral("#1d1f23")},
+        {QStringLiteral("#111111"), QStringLiteral("#ffffff")},
+        {QStringLiteral("#f5f5f5"), QStringLiteral("#131519")},
+        {QStringLiteral("#ffffff"), QStringLiteral("#0f1115")},
         {QStringLiteral("#050505"), QStringLiteral("#ffffff")},
     };
-    for (const auto &replacement : replacements) {
-        style.replace(replacement.first, replacement.second, Qt::CaseInsensitive);
+    // Two-phase replacement: earlier mappings must not be re-mapped by later
+    // rules (e.g. "#1b1b1b" -> "#ffffff" would otherwise be clobbered by the
+    // subsequent "#ffffff" -> "#0f1115" rule).
+    for (qsizetype index = 0; index < replacements.size(); ++index) {
+        style.replace(replacements.at(index).first,
+                      QStringLiteral("@@L%1@@").arg(index),
+                      Qt::CaseInsensitive);
+    }
+    for (qsizetype index = 0; index < replacements.size(); ++index) {
+        style.replace(QStringLiteral("@@L%1@@").arg(index), replacements.at(index).second);
     }
     return style;
 }
@@ -239,27 +257,34 @@ QString lightThemeStyle(QString style)
 QString oledDarkThemeStyle(QString style)
 {
     const QList<QPair<QString, QString>> replacements = {
-        {QStringLiteral("#171717"), QStringLiteral("#050505")},
-        {QStringLiteral("#161616"), QStringLiteral("#050505")},
-        {QStringLiteral("#151515"), QStringLiteral("#050505")},
-        {QStringLiteral("#101010"), QStringLiteral("#000000")},
-        {QStringLiteral("#1b1b1d"), QStringLiteral("#080808")},
-        {QStringLiteral("#1b1b1b"), QStringLiteral("#080808")},
-        {QStringLiteral("#202020"), QStringLiteral("#0d0d0d")},
-        {QStringLiteral("#222222"), QStringLiteral("#101010")},
-        {QStringLiteral("#232323"), QStringLiteral("#111111")},
-        {QStringLiteral("#242426"), QStringLiteral("#121212")},
-        {QStringLiteral("#242424"), QStringLiteral("#151515")},
-        {QStringLiteral("#252525"), QStringLiteral("#161616")},
-        {QStringLiteral("#292929"), QStringLiteral("#181818")},
-        {QStringLiteral("#2a2a2c"), QStringLiteral("#191919")},
-        {QStringLiteral("#2a2a2a"), QStringLiteral("#191919")},
-        {QStringLiteral("#2b2b2b"), QStringLiteral("#1a1a1a")},
-        {QStringLiteral("#2c2c2e"), QStringLiteral("#1b1b1b")},
-        {QStringLiteral("#2c2c2c"), QStringLiteral("#1b1b1b")},
+        {QStringLiteral("#171717"), QStringLiteral("#101114")},
+        {QStringLiteral("#161616"), QStringLiteral("#101114")},
+        {QStringLiteral("#151515"), QStringLiteral("#101114")},
+        {QStringLiteral("#101010"), QStringLiteral("#0b0c0e")},
+        {QStringLiteral("#1b1b1d"), QStringLiteral("#14161a")},
+        {QStringLiteral("#1b1b1b"), QStringLiteral("#14161a")},
+        {QStringLiteral("#202020"), QStringLiteral("#16181c")},
+        {QStringLiteral("#222222"), QStringLiteral("#17191d")},
+        {QStringLiteral("#232323"), QStringLiteral("#1d2025")},
+        {QStringLiteral("#242426"), QStringLiteral("#191b1f")},
+        {QStringLiteral("#242424"), QStringLiteral("#1e2126")},
+        {QStringLiteral("#252525"), QStringLiteral("#1f2227")},
+        {QStringLiteral("#292929"), QStringLiteral("#22252b")},
+        {QStringLiteral("#2a2a2c"), QStringLiteral("#23262c")},
+        {QStringLiteral("#2a2a2a"), QStringLiteral("#23262c")},
+        {QStringLiteral("#2b2b2b"), QStringLiteral("#24272d")},
+        {QStringLiteral("#2c2c2e"), QStringLiteral("#25282e")},
+        {QStringLiteral("#2c2c2c"), QStringLiteral("#25282e")},
     };
-    for (const auto &replacement : replacements) {
-        style.replace(replacement.first, replacement.second, Qt::CaseInsensitive);
+    // Two-phase replacement, mirroring lightThemeStyle: a rule's output must
+    // never be treated as the input of a later rule.
+    for (qsizetype index = 0; index < replacements.size(); ++index) {
+        style.replace(replacements.at(index).first,
+                      QStringLiteral("@@D%1@@").arg(index),
+                      Qt::CaseInsensitive);
+    }
+    for (qsizetype index = 0; index < replacements.size(); ++index) {
+        style.replace(QStringLiteral("@@D%1@@").arg(index), replacements.at(index).second);
     }
     return style;
 }
@@ -270,30 +295,30 @@ namespace RedbeamDesign
 SemanticTokens semanticTokens(bool dark)
 {
     if (dark) {
-        return {QColor(QStringLiteral("#000000")), QColor(QStringLiteral("#050505")),
-                QColor(QStringLiteral("#080808")), QColor(QStringLiteral("#111111")),
-                QColor(QStringLiteral("#181818")), QColor(QStringLiteral("#202020")),
-                QColor(QStringLiteral("#2A2A2A")), QColor(QStringLiteral("#3A3A3A")),
-                QColor(QStringLiteral("#F2F2F2")), QColor(QStringLiteral("#B8B8B8")),
-                QColor(QStringLiteral("#8F8F8F")), QColor(QStringLiteral("#A8A8A8")),
-                QColor(QStringLiteral("#666666")), QColor(QStringLiteral("#D8D8D8")),
-                QColor(QStringLiteral("#FF4D55")), QColor(QStringLiteral("#FF6B6B"))};
+        return {QColor(QStringLiteral("#0B0C0E")), QColor(QStringLiteral("#101114")),
+                QColor(QStringLiteral("#14161A")), QColor(QStringLiteral("#1D2025")),
+                QColor(QStringLiteral("#22252B")), QColor(QStringLiteral("#292D34")),
+                QColor(QStringLiteral("#24272D")), QColor(QStringLiteral("#32363E")),
+                QColor(QStringLiteral("#E8EAED")), QColor(QStringLiteral("#9BA1AA")),
+                QColor(QStringLiteral("#7E848E")), QColor(QStringLiteral("#9BA1AA")),
+                QColor(QStringLiteral("#646B76")), QColor(QStringLiteral("#5A9CFF")),
+                QColor(QStringLiteral("#F0464F")), QColor(QStringLiteral("#FF6B6B"))};
     }
-    return {QColor(QStringLiteral("#F5F5F4")), QColor(QStringLiteral("#FBFBFA")),
-            QColor(QStringLiteral("#FFFFFF")), QColor(QStringLiteral("#F0F0EE")),
-            QColor(QStringLiteral("#E8E8E5")), QColor(QStringLiteral("#DEDEDA")),
-            QColor(QStringLiteral("#D0D0CC")), QColor(QStringLiteral("#B8B8B2")),
-            QColor(QStringLiteral("#1F1F1F")), QColor(QStringLiteral("#555552")),
-            QColor(QStringLiteral("#6A6A66")), QColor(QStringLiteral("#60605E")),
-            QColor(QStringLiteral("#9A9A96")), QColor(QStringLiteral("#555552")),
-            QColor(QStringLiteral("#FF4D55")), QColor(QStringLiteral("#D63842"))};
+    return {QColor(QStringLiteral("#EDEEF1")), QColor(QStringLiteral("#FBFBFC")),
+            QColor(QStringLiteral("#FFFFFF")), QColor(QStringLiteral("#F4F5F7")),
+            QColor(QStringLiteral("#E9EAEE")), QColor(QStringLiteral("#E1E3E8")),
+            QColor(QStringLiteral("#E4E6EA")), QColor(QStringLiteral("#D2D5DB")),
+            QColor(QStringLiteral("#1B1D22")), QColor(QStringLiteral("#5A6069")),
+            QColor(QStringLiteral("#9096A0")), QColor(QStringLiteral("#5A6069")),
+            QColor(QStringLiteral("#9AA0AA")), QColor(QStringLiteral("#3B7DE0")),
+            QColor(QStringLiteral("#E8414A")), QColor(QStringLiteral("#D63842"))};
 }
 
 QString applicationStyleSheet()
 {
     QString style = QStringLiteral(R"QSS(
         QWidget[redbeamWorkspace="true"] {
-            font-family: "Segoe UI Variable", "Segoe UI";
+            font-family: "Inter";
             font-size: 13px;
             color: #eeeeee;
             background: #171717;
@@ -313,17 +338,17 @@ QString applicationStyleSheet()
         QToolBar#redbeamTopBar {
             spacing: 0;
             padding: 0;
-            min-height: 44px;
-            max-height: 44px;
+            min-height: 41px;
+            max-height: 41px;
             background: #171717;
             border-bottom: 1px solid #242424;
         }
         QWidget#redbeamTitleDragArea { background: transparent; }
         QToolButton#redbeamLogoButton {
-            min-width: 44px;
-            max-width: 44px;
-            min-height: 44px;
-            max-height: 44px;
+            min-width: 41px;
+            max-width: 41px;
+            min-height: 41px;
+            max-height: 41px;
             padding: 0;
             border: 0;
             border-right: 1px solid #242424;
@@ -334,12 +359,12 @@ QString applicationStyleSheet()
         QToolButton#redbeamLogoButton:hover { background: #202020; }
         QToolButton#redbeamLogoButton::menu-indicator { image:none; width:0; height:0; }
         QToolButton#redbeamProjectSwitcher {
-            min-height: 44px;
-            max-height: 44px;
+            min-height: 41px;
+            max-height: 41px;
             border: 0;
             border-right: 1px solid #242424;
             border-radius: 0;
-            padding: 0 30px 0 14px;
+            padding: 0 30px 0 12px;
             font-size: 13px;
         }
         QToolButton#redbeamProjectSwitcher:hover { background: #222222; }
@@ -359,9 +384,9 @@ QString applicationStyleSheet()
         QTabBar#redbeamTopDocumentTabs::tab {
             min-width: 168px;
             max-width: 240px;
-            min-height: 44px;
-            max-height: 44px;
-            padding: 0 12px;
+            min-height: 41px;
+            max-height: 41px;
+            padding: 0 10px 0 12px;
             margin: 0;
             border: 0;
             border-right: 1px solid #242424;
@@ -379,7 +404,7 @@ QString applicationStyleSheet()
         }
         QTabBar#redbeamTopDocumentTabs::close-button { margin-left: 4px; }
         QTabBar#redbeamTopDocumentTabs > QToolButton {
-            min-width:32px; max-width:32px; min-height:44px; max-height:44px;
+            min-width:32px; max-width:32px; min-height:41px; max-height:41px;
             padding:0; border:0; border-radius:0; background:transparent;
         }
         QTabBar#redbeamTopDocumentTabs > QToolButton:hover { background:#181818; }
@@ -475,7 +500,7 @@ QString applicationStyleSheet()
         }
         QTabBar#redbeamNavigationRail::tab:hover { background: #232323; }
         QTabBar#redbeamNavigationRail::tab:selected {
-            border-left: 2px solid #ff4d55;
+            border-left: 2px solid #f0464f;
             background: #2b2b2b;
         }
         QToolButton#redbeamSettingsRailButton {
@@ -575,8 +600,12 @@ QString applicationStyleSheet()
         }
         QSpinBox#redbeamBottomPageField::up-button,
         QSpinBox#redbeamBottomPageField::down-button { width: 0; border: 0; }
-        QLabel#redbeamBottomPageCount, QLabel#redbeamBottomZoom,
-        QToolButton#redbeamBottomScale { font-size: 12px; padding: 0 6px; }
+        QLabel#redbeamBottomPageCount { font-size: 12px; padding: 0 4px; }
+        QLabel#redbeamBottomZoom { font-size: 12px; padding: 0 6px; }
+        QToolButton#redbeamBottomScale {
+            font-size: 12px; min-height: 28px; max-height: 28px;
+            border-radius: 7px; padding: 0 22px 0 10px;
+        }
         QDockWidget::title { height: 0px; padding: 0px; }
         QToolButton[redbeamButton="true"], QPushButton[redbeamButton="true"] {
             color: #dedede;
@@ -645,11 +674,12 @@ QString applicationStyleSheet()
         QToolButton[scopeChip="true"][activeToolScope="true"] {
             color: #ffffff;
             border: 0;
-            border-radius: 8px;
-            padding: 0 8px;
-            min-height: 32px;
-            max-height: 32px;
+            border-radius: 7px;
+            padding: 0 4px 0 10px;
+            min-height: 28px;
+            max-height: 28px;
             background: transparent;
+            font-size: 12px;
             font-weight: 600;
         }
         QToolButton[scopeChip="true"][activeToolScope="true"]:hover {
@@ -918,18 +948,30 @@ QString applicationStyleSheet()
             padding: 0;
         }
         QToolButton[scopeTool="true"] {
-            min-width: 34px;
-            max-width: 34px;
-            min-height: 34px;
-            max-height: 34px;
+            min-width: 28px;
+            max-width: 28px;
+            min-height: 28px;
+            max-height: 28px;
             padding: 0;
-            border-radius: 8px;
+            border: 0;
+            border-radius: 7px;
             background: transparent;
-            qproperty-iconSize: 18px 18px;
+            qproperty-iconSize: 16px 16px;
         }
         QToolButton[scopeTool="true"]:hover { background: #343436; }
         QToolButton[scopeTool="true"]:checked { background: #414143; }
         QToolButton[scopeTool="true"]:disabled { color: #5e5e60; }
+        QToolButton#redbeamActiveScopeChevron {
+            min-width: 18px;
+            max-width: 18px;
+            min-height: 28px;
+            max-height: 28px;
+            padding: 0;
+            border: 0;
+            border-radius: 7px;
+            background: transparent;
+            qproperty-iconSize: 11px 11px;
+        }
         QWidget#redbeamScopeWorkbench {
             background: #171717;
             border-top: 1px solid #242424;
@@ -1096,7 +1138,7 @@ QString applicationStyleSheet()
         }
         QListWidget#redbeamSettingsCategories::item:selected { background: #202020; }
         QLabel#redbeamSettingsHeading { color: #f0f0f0; font-size: 20pt; font-weight: 600; padding-bottom: 18px; }
-        QLabel#redbeamSettingsSection { color: #8f8f8f; font-size: 10pt; font-weight: 600; }
+        QLabel#redbeamSettingsSection { color: #8f8f8f; font-weight: 600; }
         QFrame[settingRow="true"], QFrame[settingsPanel="true"] {
             background: #232323;
             border: 1px solid #343434;
@@ -1147,9 +1189,7 @@ QString applicationStyleSheet()
             border: 0;
         }
         QLabel[estimateSectionTitle="true"] {
-            color: #858585;
-            font-size: 13px;
-            font-weight: 600;
+            color: #9a9a9a;
             padding: 3px 2px 1px 2px;
         }
         QLabel[estimatePageTitle="true"] {
@@ -1178,7 +1218,8 @@ QString applicationStyleSheet()
         QListWidget#redbeamEstimateScopeList,
         QListWidget#redbeamScopeSpecificationsList,
         QListWidget#redbeamScopeQuantitiesList,
-        QListWidget#redbeamScopeMarkupsList {
+        QListWidget#redbeamScopeMarkupsList,
+        QListWidget#redbeamScopeOutputsList {
             border: 0;
             padding: 0;
             background: transparent;
@@ -1240,10 +1281,9 @@ QString applicationStyleSheet()
             border: 0;
         }
         QFrame[scopeDefinitionRow="true"] {
-            min-height: 40px;
-            max-height: 40px;
+            min-height: 32px;
+            max-height: 32px;
             border: 0;
-            border-top: 1px solid palette(mid);
             border-radius: 0;
         }
         QLabel[scopeDefinitionLabel="true"] {
@@ -1253,17 +1293,21 @@ QString applicationStyleSheet()
         QLineEdit[scopeDefinitionControl="true"],
         QDoubleSpinBox[scopeDefinitionControl="true"],
         QComboBox[scopeDefinitionControl="true"] {
-            min-height: 27px;
-            max-height: 27px;
-            border-radius: 3px;
+            min-height: 24px;
+            max-height: 24px;
+            border-radius: 6px;
             padding: 0 7px;
         }
+        QDoubleSpinBox[scopeDefinitionControl="true"] {
+            font-family: "IBM Plex Mono";
+            font-size: 11px;
+        }
         QLabel#redbeamScopeDefinitionState {
-            min-height: 20px;
-            padding: 0 7px;
-            border: 1px solid palette(mid);
-            border-radius: 3px;
-            font-size: 9px;
+            min-height: 16px;
+            padding: 2px 7px;
+            border: 0;
+            border-radius: 4px;
+            font-size: 10px;
             font-weight: 600;
             text-transform: uppercase;
         }
@@ -1272,10 +1316,11 @@ QString applicationStyleSheet()
             border-color: #FF6B6B;
         }
         QLabel#redbeamScopeFixedUnit {
-            min-height: 27px;
-            max-height: 27px;
+            min-height: 26px;
+            max-height: 26px;
             border: 1px solid palette(mid);
-            border-radius: 3px;
+            border-radius: 6px;
+            font-size: 11px;
         }
         QComboBox#redbeamScopeMarkupGrouping {
             min-height: 28px;
@@ -1289,187 +1334,356 @@ QString applicationStyleSheet()
     const RedbeamTheme theme = systemTheme();
     style = theme.dark ? oledDarkThemeStyle(style) : lightThemeStyle(style);
     style += theme.dark ? QStringLiteral(R"QSS(
-        QWidget[redbeamWorkspace="true"], QMainWindow, QDialog { color:#F2F2F2; background:#050505; }
-        QToolBar#redbeamTopBar { background:#050505; border-bottom:1px solid #2A2A2A; }
-        QDockWidget#redbeamLeftDock, QDockWidget#redbeamRightDock, QWidget#redbeamRightWorkspace { background:#080808; }
-        QToolButton#redbeamLogoButton, QToolButton#redbeamProjectSwitcher { border-right:1px solid #2A2A2A; }
-        QTabBar#redbeamTopDocumentTabs::tab { color:#B8B8B8; background:transparent; border-right:1px solid #2A2A2A; }
-        QTabBar#redbeamTopDocumentTabs::tab:hover { color:#F2F2F2; background:#151515; }
-        QTabBar#redbeamTopDocumentTabs::tab:selected { color:#F2F2F2; background:#202020; }
-        QTabBar#redbeamNavigationRail { background:#050505; border-right:1px solid #2A2A2A; }
-        QTabBar#redbeamNavigationRail::tab:selected { border:0; background:#202020; }
-        QTabBar#redbeamNavigationRail::tab:hover, QToolButton#redbeamSettingsRailButton:hover { background:#181818; }
-        QToolButton#redbeamSettingsRailButton { background:#050505; }
-        QTreeView#redbeamProjectTree { background:#080808; color:#B8B8B8; }
+        QWidget[redbeamWorkspace="true"], QMainWindow, QDialog { color:#e8eaed; background:#101114; }
+        QToolBar#redbeamTopBar { background:#101114; border-bottom:1px solid #24272d; }
+        QDockWidget#redbeamLeftDock, QDockWidget#redbeamRightDock, QWidget#redbeamRightWorkspace { background:#14161a; }
+        QToolButton#redbeamLogoButton, QToolButton#redbeamProjectSwitcher { border-right:1px solid #24272d; }
+        QTabBar#redbeamTopDocumentTabs::tab { color:#9ba1aa; background:transparent; border-right:1px solid #24272d; }
+        QTabBar#redbeamTopDocumentTabs::tab:hover { color:#e8eaed; background:#1e2126; }
+        QTabBar#redbeamTopDocumentTabs::tab:selected { color:#e8eaed; background:#16181c; border-bottom:2px solid #32363e; }
+        QTabBar#redbeamNavigationRail { background:#101114; border-right:1px solid #24272d; }
+        QTabBar#redbeamNavigationRail::tab:selected { border:0; background:#292d34; }
+        QTabBar#redbeamNavigationRail::tab:hover, QToolButton#redbeamSettingsRailButton:hover { background:#22252b; }
+        QToolButton#redbeamSettingsRailButton { background:#101114; }
+        QTreeView#redbeamProjectTree { background:#14161a; color:#9ba1aa; }
         QTreeView#redbeamProjectTree::item { min-height:22px; padding:0 2px; }
-        QTreeView#redbeamProjectTree::item:hover { background:#181818; }
-        QTreeView#redbeamProjectTree::item:selected { color:#F2F2F2; background:#202020; }
-        QTreeView#redbeamProjectTree::item:focus { border:1px solid #D8D8D8; }
-        QLabel#redbeamProjectFileStatus { color:#8F8F8F; }
-        QTabWidget#redbeamRightTabs > QTabBar::tab { color:#8F8F8F; }
-        QTabWidget#redbeamRightTabs > QTabBar::tab:hover { color:#B8B8B8; }
-        QTabWidget#redbeamRightTabs > QTabBar::tab:selected { color:#F2F2F2; border-bottom-color:#D8D8D8; }
+        QTreeView#redbeamProjectTree::item:hover { background:#22252b; }
+        QTreeView#redbeamProjectTree::item:selected { color:#e8eaed; background:#292d34; }
+        QTreeView#redbeamProjectTree::item:focus { border:1px solid #5a9cff; }
+        QLabel#redbeamProjectFileStatus { color:#7e848e; }
+        QTabWidget#redbeamRightTabs > QTabBar::tab { color:#7e848e; }
+        QTabWidget#redbeamRightTabs > QTabBar::tab:hover { color:#9ba1aa; }
+        QTabWidget#redbeamRightTabs > QTabBar::tab:selected { color:#e8eaed; border-bottom-color:#5a9cff; }
         QToolButton[redbeamButton="true"]:focus, QPushButton[redbeamButton="true"]:focus,
-        QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus { border-color:#D8D8D8; }
-        QToolButton[redbeamButton="true"]:disabled, QPushButton[redbeamButton="true"]:disabled { color:#666666; }
+        QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QTextEdit:focus { border-color:#5a9cff; }
+        QToolButton[redbeamButton="true"]:disabled, QPushButton[redbeamButton="true"]:disabled { color:#646b76; }
         QScrollBar:vertical { width:8px; background:transparent; margin:1px; }
         QScrollBar:horizontal { height:8px; background:transparent; margin:1px; }
-        QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background:#3A3A3A; border-radius:3px; min-height:32px; min-width:32px; }
-        QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background:#565656; }
-        QMenu { color:#F2F2F2; background:#111111; border:1px solid #3A3A3A; border-radius:6px; padding:2px; }
+        QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background:#32363e; border-radius:3px; min-height:32px; min-width:32px; }
+        QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background:#4a4f57; }
+        QMenu { color:#e8eaed; background:#1d2025; border:1px solid #32363e; border-radius:6px; padding:2px; }
         QMenu::item { min-height:20px; padding:3px 20px 3px 8px; border-radius:3px; }
-        QMenu::item:selected { background:#202020; }
-        QMenu::item:disabled { color:#666666; }
-        QMenu::separator { height:1px; background:#2A2A2A; margin:2px 5px; }
-        QToolButton#okularMenuSectionTitle { color:#8F8F8F; background:transparent; border:0; min-height:24px; padding:0 7px; text-align:left; }
-        QFrame#okularCommandPalette { background:#111111; border:1px solid #3A3A3A; border-radius:10px; }
-        QLineEdit#redbeamCommandPaletteSearch { color:#F2F2F2; background:#080808; border:1px solid #3A3A3A; }
-        QLineEdit#redbeamCommandPaletteSearch:focus { border-color:#D8D8D8; }
+        QMenu::item:selected { background:#292d34; }
+        QMenu::item:disabled { color:#646b76; }
+        QMenu::separator { height:1px; background:#24272d; margin:2px 5px; }
+        QToolButton#okularMenuSectionTitle { color:#7e848e; background:transparent; border:0; min-height:24px; padding:0 7px; text-align:left; }
+        QFrame#okularCommandPalette { background:#1d2025; border:1px solid #32363e; border-radius:10px; }
+        QLineEdit#redbeamCommandPaletteSearch { color:#e8eaed; background:transparent; border:0; border-bottom:1px solid #24272d; border-radius:0; }
+        QLineEdit#redbeamCommandPaletteSearch:focus { border-bottom-color:#24272d; }
+        QListWidget#redbeamCommandPaletteResults { background:#1d2025; }
+        QListWidget#redbeamCommandPaletteResults QScrollBar:vertical { background:#1d2025; }
         QFrame#redbeamScopeDefinitionSection, QFrame#redbeamScopeQuantitySection,
         QFrame#redbeamScopeMarkupSection, QFrame#redbeamScopeOutputSection {
-            background:#080808; border:0; border-top:1px solid #2A2A2A; border-radius:0;
+            background:transparent; border:0; border-radius:0;
         }
-        QFrame[scopeDefinitionRow="true"] { background:#080808; border-top-color:#2A2A2A; }
-        QLabel[scopeDefinitionLabel="true"] { color:#B8B8B8; }
-        QLineEdit[scopeDefinitionControl="true"], QDoubleSpinBox[scopeDefinitionControl="true"], QComboBox[scopeDefinitionControl="true"] {
-            color:#F2F2F2; background:#111111; border:1px solid #3A3A3A;
+        QFrame[scopeDefinitionRow="true"] { background:transparent; border:0; }
+        QLabel[scopeDefinitionLabel="true"] { color:#9ba1aa; }
+        QLineEdit[scopeDefinitionControl="true"], QDoubleSpinBox[scopeDefinitionControl="true"] {
+            color:#e8eaed; background:#101114; border:1px solid #24272d;
+        }
+        QComboBox[scopeDefinitionControl="true"] {
+            color:#e8eaed; background:#1d2025; border:1px solid #24272d;
         }
         QLineEdit[scopeDefinitionControl="true"]:hover, QDoubleSpinBox[scopeDefinitionControl="true"]:hover, QComboBox[scopeDefinitionControl="true"]:hover {
-            border-color:#565656;
+            border-color:#32363e;
         }
         QLineEdit[scopeDefinitionControl="true"]:focus, QDoubleSpinBox[scopeDefinitionControl="true"]:focus, QComboBox[scopeDefinitionControl="true"]:focus {
-            border-color:#D8D8D8;
+            border-color:#5a9cff;
         }
-        QLabel#redbeamScopeDefinitionState { color:#B8B8B8; background:#111111; border-color:#3A3A3A; }
-        QLabel#redbeamScopeFixedUnit { color:#B8B8B8; background:#111111; border-color:#3A3A3A; }
+        QLabel#redbeamScopeDefinitionState { color:#646b76; background:#22252b; border:0; }
+        QLabel#redbeamScopeFixedUnit { color:#9ba1aa; background:#1d2025; border-color:#24272d; }
         QWidget#redbeamScopeSelectorRail, QWidget#redbeamPanRail,
         QWidget#redbeamToolShelf, QWidget#redbeamMarkupToolShelf,
         QWidget#redbeamScopeActions,
         QWidget#redbeamDocumentControlRail, QWidget#redbeamScaleControlRail,
         QWidget#redbeamZoomControlRail {
-            background:#111111; border:1px solid #3A3A3A; border-radius:8px;
+            background:#1d2025; border:1px solid #32363e; border-radius:8px;
         }
         QWidget#redbeamScaleControlRail QToolButton { background:transparent; border:0; border-radius:7px; }
-        QWidget#redbeamScaleControlRail QToolButton:hover { background:#181818; }
-        QFrame#redbeamRailDivider { background:#3A3A3A; border:0; }
+        QWidget#redbeamScaleControlRail QToolButton:hover { background:#22252b; }
+        QFrame#redbeamRailDivider { background:#32363e; border:0; }
         QLabel#redbeamBottomPageCount, QLabel#redbeamBottomZoom,
-        QToolButton#redbeamBottomScale { color:#B8B8B8; }
-        QFrame#redbeamEstimateScopeIdentity { background:#111111; border:1px solid #2A2A2A; border-radius:0; }
+        QToolButton#redbeamBottomScale { color:#9ba1aa; }
+        QFrame#redbeamEstimateScopeIdentity { background:#1d2025; border:1px solid #24272d; border-radius:8px; }
         QFrame#redbeamEstimateCreateEditor, QFrame#redbeamScopeCreateEditor {
-            background:#111111; border:0; border-top:1px solid #2A2A2A; border-bottom:1px solid #2A2A2A; border-radius:0;
+            background:#1d2025; border:0; border-top:1px solid #24272d; border-bottom:1px solid #24272d; border-radius:0;
         }
         QLineEdit#redbeamEstimateCreateName, QLineEdit#redbeamScopeCreateName,
         QComboBox#redbeamScopeCreateType, QComboBox#redbeamScopeCreateColor {
-            color:#F2F2F2; background:#050505; border:1px solid #3A3A3A; border-radius:4px; min-height:32px;
+            color:#e8eaed; background:#101114; border:1px solid #32363e; border-radius:4px; min-height:32px;
         }
         QLineEdit#redbeamEstimateCreateName:focus, QLineEdit#redbeamScopeCreateName:focus,
-        QComboBox#redbeamScopeCreateType:focus, QComboBox#redbeamScopeCreateColor:focus { border-color:#D8D8D8; }
-        QLabel#redbeamScopeCreateHelp { color:#8F8F8F; font-size:10px; }
+        QComboBox#redbeamScopeCreateType:focus, QComboBox#redbeamScopeCreateColor:focus { border-color:#5a9cff; }
+        QLabel#redbeamScopeCreateHelp { color:#7e848e; font-size:10px; }
         QToolButton#redbeamEstimateCreateAccept, QToolButton#redbeamEstimateCreateCancel,
         QToolButton#redbeamScopeCreateAccept, QToolButton#redbeamScopeCreateCancel {
             min-width:32px; max-width:32px; min-height:32px; max-height:32px; padding:0; border-radius:4px;
         }
-        QToolButton[redbeamAutomationHovered="true"], QPushButton[redbeamAutomationHovered="true"] { background:#181818; }
-        QTreeView::item[redbeamAutomationHovered="true"], QListView::item[redbeamAutomationHovered="true"] { background:#181818; }
-        QToolButton[objectName^="redbeamRestoreCategory_"] { border:1px solid #3A3A3A; background:transparent; }
-        QToolButton[objectName^="redbeamRestoreCategory_"]:hover { background:#181818; }
+        QToolButton[redbeamAutomationHovered="true"], QPushButton[redbeamAutomationHovered="true"] { background:#22252b; }
+        QTreeView::item[redbeamAutomationHovered="true"], QListView::item[redbeamAutomationHovered="true"] { background:#22252b; }
+        QToolButton[objectName^="redbeamRestoreCategory_"] { border:1px solid #32363e; background:transparent; }
+        QToolButton[objectName^="redbeamRestoreCategory_"]:hover { background:#22252b; }
         QWidget#redbeamSettingControlColumn { background:transparent; border:0; }
         QListWidget#redbeamScopeSpecificationsList::item,
         QListWidget#redbeamScopeQuantitiesList::item,
         QListWidget#redbeamScopeMarkupsList::item,
-        QListWidget#redbeamScopeOutputsList::item { min-height:31px; }
-        QFrame[settingRow="true"], QFrame[settingsPanel="true"] { background:#111111; border:1px solid #2A2A2A; }
-        QLabel#redbeamSettingDescription { color:#8F8F8F; }
-        QWidget#redbeamLaunchHub, QWidget#redbeamLaunchContent { background:#080808; color:#F2F2F2; }
-        QWidget#redbeamLaunchTitleBar { background:#050505; }
-        QFrame#redbeamLaunchDivider { background:#2A2A2A; border:0; }
-        QLabel#redbeamLaunchBrand { color:#F2F2F2; font-size:12px; font-weight:600; }
-        QLabel#redbeamLaunchHeading { color:#F2F2F2; font-size:28px; font-weight:600; }
-        QLabel#redbeamLaunchIntro { color:#B8B8B8; font-size:12px; }
-        QLabel#redbeamLaunchSectionLabel { color:#8F8F8F; font-size:10px; font-weight:600; }
+        QListWidget#redbeamScopeOutputsList::item { min-height:26px; border-top:0; }
+        QFrame[settingRow="true"], QFrame[settingsPanel="true"] { background:#1d2025; border:1px solid #24272d; }
+        QLabel#redbeamSettingTitle { color:#e8eaed; }
+        QLabel#redbeamSettingDescription { color:#7e848e; }
+        QWidget#redbeamLaunchHub, QWidget#redbeamLaunchContent { background:#14161a; color:#e8eaed; }
+        QWidget#redbeamLaunchTitleBar { background:#101114; }
+        QFrame#redbeamLaunchDivider { background:#24272d; border:0; }
+        QLabel#redbeamLaunchBrand { color:#e8eaed; font-size:12px; font-weight:600; }
+        QLabel#redbeamLaunchHeading { color:#e8eaed; font-size:28px; font-weight:600; }
+        QLabel#redbeamLaunchIntro { color:#9ba1aa; font-size:12px; }
+        QLabel#redbeamLaunchSectionLabel { color:#7e848e; font-size:10px; font-weight:600; }
         QLabel#redbeamLaunchSectionMeta, QLabel#redbeamLaunchEmpty,
-        QLabel#redbeamLaunchProjectPath, QLabel#redbeamLaunchRestoreHelp { color:#8F8F8F; font-size:10px; }
-        QLabel#redbeamLaunchProjectTitle, QLabel#redbeamLaunchRestoreTitle { color:#F2F2F2; font-size:12px; font-weight:600; }
-        QLabel#redbeamLaunchProjectIcon { background:#111111; border-radius:6px; }
+        QLabel#redbeamLaunchProjectPath, QLabel#redbeamLaunchRestoreHelp { color:#7e848e; font-size:10px; }
+        QLabel#redbeamLaunchProjectTitle, QLabel#redbeamLaunchRestoreTitle { color:#e8eaed; font-size:12px; font-weight:600; }
+        QLabel#redbeamLaunchProjectIcon { background:#1d2025; border-radius:6px; }
         QListWidget#redbeamLaunchPinnedList, QListWidget#redbeamLaunchRecentList {
-            color:#F2F2F2; background:#080808; border:0; outline:0; padding:0;
+            color:#e8eaed; background:#14161a; border:0; outline:0; padding:0;
         }
         QListWidget#redbeamLaunchPinnedList::item, QListWidget#redbeamLaunchRecentList::item {
-            padding:0; margin:0; border:0; border-bottom:1px solid #2A2A2A; background:transparent;
+            padding:0; margin:0; border:0; border-bottom:1px solid #24272d; background:transparent;
         }
         QWidget#redbeamLaunchProjectRow { background:transparent; border:0; }
-        QWidget#redbeamLaunchProjectRow:hover, QWidget#redbeamLaunchProjectRow:focus { background:#181818; }
-        QLineEdit#redbeamLaunchSearch { color:#F2F2F2; background:#050505; border:1px solid #3A3A3A; border-radius:6px; }
-        QLineEdit#redbeamLaunchSearch:focus { border-color:#D8D8D8; }
+        QWidget#redbeamLaunchProjectRow:hover, QWidget#redbeamLaunchProjectRow:focus { background:#22252b; }
+        QLineEdit#redbeamLaunchSearch { color:#e8eaed; background:#101114; border:1px solid #32363e; border-radius:6px; }
+        QLineEdit#redbeamLaunchSearch:focus { border-color:#5a9cff; }
         QToolButton#redbeamLaunchOpenProject { min-height:38px; padding:0 16px; border-radius:6px; }
         QToolButton#redbeamLaunchMinimize, QToolButton#redbeamLaunchClose {
             min-width:36px; max-width:36px; min-height:32px; max-height:32px; padding:0; border-radius:5px;
         }
         QToolButton#redbeamLaunchClose:hover { background:#C42B1C; }
-        QToolButton#redbeamLaunchViewAll, QToolButton#redbeamLaunchSettings { color:#B8B8B8; }
-        QFrame#redbeamLaunchRestorePanel { background:#050505; border-top:1px solid #2A2A2A; }
-    )QSS") : QStringLiteral(R"QSS(
-        QWidget[redbeamWorkspace="true"], QMainWindow, QDialog { color:#1F1F1F; background:#FBFBFA; }
-        QToolBar#redbeamTopBar { background:#FBFBFA; border-bottom:1px solid #D0D0CC; }
-        QTabBar#redbeamTopDocumentTabs::tab { color:#555552; background:transparent; border-right:1px solid #D0D0CC; }
-        QTabBar#redbeamTopDocumentTabs::tab:hover { color:#1F1F1F; background:#E8E8E5; }
-        QTabBar#redbeamTopDocumentTabs::tab:selected { color:#1F1F1F; background:#DEDEDA; }
-        QTabBar#redbeamNavigationRail::tab:selected { border:0; background:#DEDEDA; }
-        QTreeView#redbeamProjectTree::item:hover { background:#E8E8E5; }
-        QTreeView#redbeamProjectTree::item:selected { color:#1F1F1F; background:#DEDEDA; }
-        QMenu { color:#1F1F1F; background:#FFFFFF; border:1px solid #D0D0CC; border-radius:6px; padding:2px; }
-        QMenu::item { min-height:20px; padding:3px 20px 3px 8px; border-radius:3px; }
-        QMenu::item:selected { background:#DEDEDA; }
-        QMenu::item:disabled { color:#9A9A96; }
-        QToolButton#okularMenuSectionTitle { color:#6A6A66; background:transparent; border:0; min-height:24px; padding:0 7px; text-align:left; }
+        QToolButton#redbeamLaunchViewAll, QToolButton#redbeamLaunchSettings { color:#9ba1aa; }
+        QFrame#redbeamLaunchRestorePanel { background:#101114; border-top:1px solid #24272d; }
+        QToolButton#redbeamBottomScale[scaleUnset="true"] { color:#f2b33d; }
+        QToolButton#redbeamBottomScale {
+            min-height:28px; max-height:28px; border-radius:7px; padding:0 22px 0 10px;
+        }
+        QToolButton#redbeamBottomScale::menu-indicator {
+            subcontrol-origin: padding; subcontrol-position: center right;
+            right: 6px; width: 12px; height: 12px;
+        }
+        QToolButton[scopeTool="true"]:hover { background:#22252b; }
+        QToolButton[scopeTool="true"]:checked { background:#292d34; }
+        QWidget#redbeamFloatingScopeControls { background:#1d2025; border:1px solid #32363e; border-radius:11px; }
         QWidget#redbeamScopeSelectorRail, QWidget#redbeamPanRail,
         QWidget#redbeamToolShelf, QWidget#redbeamMarkupToolShelf,
         QWidget#redbeamScopeActions,
         QWidget#redbeamDocumentControlRail, QWidget#redbeamScaleControlRail,
-        QWidget#redbeamZoomControlRail { background:#FFFFFF; border:1px solid #D0D0CC; border-radius:8px; }
-        QWidget#redbeamScaleControlRail QToolButton:hover { background:#E8E8E5; }
-        QFrame#redbeamEstimateScopeIdentity { background:#FFFFFF; border:1px solid #D0D0CC; border-radius:0; }
-        QFrame#redbeamEstimateCreateEditor, QFrame#redbeamScopeCreateEditor { background:#F0F0EE; border-color:#D0D0CC; }
+        QWidget#redbeamZoomControlRail { background:transparent; border:0; border-radius:8px; }
+        QWidget#redbeamSaveState { background:transparent; }
+        QLabel#redbeamSaveLabel { color:#7e848e; font-size:11px; }
+        QWidget#redbeamQuantityBlocker { background:rgba(242,179,61,0.09); border:1px solid rgba(242,179,61,0.28); border-radius:7px; }
+        QLabel#redbeamQuantityBlockerText { color:#9ba1aa; font-size:12px; background:transparent; border:0; }
+        QToolButton#redbeamQuantityBlockerAction { color:#5a9cff; background:transparent; border:0; font-weight:600; padding:0 4px; }
+        QLabel[estimateSectionTitle="true"] { color:#9ba1aa; }
+        QLabel#redbeamEstimateBreadcrumb { color:#646b76; font-size:11px; }
+        QWidget#redbeamEstimates, QWidget#redbeamEstimateListPage, QWidget#redbeamEstimateOverviewPage,
+        QWidget#redbeamEstimateScopePage, QWidget#redbeamEstimateEmptyState,
+        QScrollArea#redbeamEstimateScopeScroll, QWidget#redbeamEstimateScopeBody,
+        QScrollArea#redbeamEstimateScopeScroll > QWidget > QWidget { background:#14161a; }
+        QListWidget#redbeamEstimateList::item:hover,
+        QListWidget#redbeamEstimatePinnedFiles::item:hover,
+        QListWidget#redbeamEstimateScopeList::item:hover,
+        QListWidget#redbeamScopeSpecificationsList::item:hover,
+        QListWidget#redbeamScopeQuantitiesList::item:hover,
+        QListWidget#redbeamScopeMarkupsList::item:hover { background:#22252b; }
+        QListWidget#redbeamEstimateList::item:selected,
+        QListWidget#redbeamEstimateScopeList::item:selected { color:#e8eaed; background:#292d34; }
+        QListWidget::item:hover, QTreeWidget::item:hover, QTreeView::item:hover { background:#22252b; }
+        QListWidget::item:selected, QTreeWidget::item:selected, QTreeView::item:selected { color:#e8eaed; background:#292d34; }
+        QComboBox#redbeamScopeMarkupGrouping {
+            min-height:22px; max-height:22px; font-size:11px; color:#9ba1aa;
+            padding:0 20px 0 8px; border:1px solid #24272d; border-radius:5px; background:#1d2025;
+        }
+        QWidget#redbeamPagesHeader, QWidget#redbeamSearchPanel, QWidget#redbeamOutlineContainer { background:#14161a; }
+        QLabel#redbeamPagesTitle, QLabel#redbeamSearchTitle, QLabel#redbeamProjectFilesTitle {
+            color:#9ba1aa; font-size:10px; font-weight:600;
+        }
+        QTabWidget#redbeamOutlineTabs::pane { border:0; top:0; background:#14161a; }
+        QTabWidget#redbeamOutlineTabs QTabBar::tab {
+            color:#646b76; background:transparent; border:0; border-bottom:2px solid transparent;
+            border-radius:0; min-height:30px; padding:0 10px; font-size:12px; font-weight:500;
+        }
+        QTabWidget#redbeamOutlineTabs QTabBar::tab:hover { color:#9ba1aa; }
+        QTabWidget#redbeamOutlineTabs QTabBar::tab:selected { color:#e8eaed; background:transparent; border-bottom:2px solid #e8eaed; }
+        QWidget#redbeamOutlineContainer QLineEdit {
+            min-height:28px; max-height:28px; background:#101114; border:1px solid #24272d;
+            border-radius:6px; padding:0 9px; font-size:12px;
+        }
+        QWidget#redbeamOutlineContainer QLineEdit:focus { border-color:#5a9cff; }
+        QWidget#redbeamOutlineContainer QListWidget { background:#14161a; }
+        QTreeView#redbeamContentsTree { background:#14161a; }
+        QTreeView#redbeamContentsTree::item { min-height:24px; border-radius:5px; padding:0 5px; }
+        QTreeView#redbeamContentsTree::item:hover { background:#22252b; }
+        QTreeView#redbeamContentsTree::item:selected { color:#e8eaed; background:#20303f; }
+        QListWidget#redbeamPdfSearchResults { background:#14161a; }
+        QListWidget#redbeamPdfSearchResults::item { color:#9ba1aa; border-bottom:1px solid #1e2126; }
+        QListWidget#redbeamPdfSearchResults::item:hover,
+        QListWidget#redbeamPdfSearchResults::item:selected { background:#1e2126; color:#e8eaed; }
+        QSpinBox#redbeamBottomPageField {
+            min-height:22px; max-height:22px; background:#101114; border:1px solid #24272d;
+            border-radius:5px; padding:0 5px; font-family:"IBM Plex Mono"; font-size:11px; color:#e8eaed;
+        }
+        QLabel#redbeamBottomZoom { font-family:"IBM Plex Mono"; font-size:11px; color:#9ba1aa; }
+        QLabel#redbeamBottomPageCount { font-size:11px; color:#646b76; }
+        QToolButton#redbeamBottomScale { font-size:11px; }
+        QLabel#redbeamSettingsSection { color:#9ba1aa; }
+    )QSS") : QStringLiteral(R"QSS(
+        QWidget[redbeamWorkspace="true"], QMainWindow, QDialog { color:#1d1f23; background:#ffffff; }
+        QToolBar#redbeamTopBar { background:#ffffff; border-bottom:1px solid #cdcfd3; }
+        QTabBar#redbeamTopDocumentTabs::tab { color:#525458; background:transparent; border-right:1px solid #cdcfd3; }
+        QTabBar#redbeamTopDocumentTabs::tab:hover { color:#1d1f23; background:#e5e7eb; }
+        QTabBar#redbeamTopDocumentTabs::tab:selected { color:#1d1f23; background:#f4f5f7; border-bottom:2px solid #d2d5db; }
+        QTabBar#redbeamNavigationRail::tab:selected { border:0; background:#dbdde1; }
+        QTreeView#redbeamProjectTree::item:hover { background:#e5e7eb; }
+        QTreeView#redbeamProjectTree::item:selected { color:#1d1f23; background:#dbdde1; }
+        QMenu { color:#1d1f23; background:#ffffff; border:1px solid #cdcfd3; border-radius:6px; padding:2px; }
+        QMenu::item { min-height:20px; padding:3px 20px 3px 8px; border-radius:3px; }
+        QMenu::item:selected { background:#dbdde1; }
+        QMenu::item:disabled { color:#97999d; }
+        QToolButton#okularMenuSectionTitle { color:#67696d; background:transparent; border:0; min-height:24px; padding:0 7px; text-align:left; }
+        QWidget#redbeamScopeSelectorRail, QWidget#redbeamPanRail,
+        QWidget#redbeamToolShelf, QWidget#redbeamMarkupToolShelf,
+        QWidget#redbeamScopeActions,
+        QWidget#redbeamDocumentControlRail, QWidget#redbeamScaleControlRail,
+        QWidget#redbeamZoomControlRail { background:#ffffff; border:1px solid #cdcfd3; border-radius:8px; }
+        QWidget#redbeamScaleControlRail QToolButton:hover { background:#e5e7eb; }
+        QFrame#redbeamEstimateScopeIdentity { background:#ffffff; border:1px solid #e4e6ea; border-radius:8px; }
+        QFrame#redbeamEstimateCreateEditor, QFrame#redbeamScopeCreateEditor { background:#edeff3; border-color:#cdcfd3; }
         QLineEdit#redbeamEstimateCreateName, QLineEdit#redbeamScopeCreateName,
         QComboBox#redbeamScopeCreateType, QComboBox#redbeamScopeCreateColor {
-            color:#1F1F1F; background:#FFFFFF; border:1px solid #D0D0CC;
+            color:#1d1f23; background:#ffffff; border:1px solid #cdcfd3;
         }
-        QLabel#redbeamScopeCreateHelp { color:#6A6A66; }
-        QWidget#redbeamLaunchHub, QWidget#redbeamLaunchContent { background:#FFFFFF; color:#1F1F1F; }
-        QWidget#redbeamLaunchTitleBar, QFrame#redbeamLaunchRestorePanel { background:#FBFBFA; }
-        QFrame#redbeamLaunchDivider, QFrame#redbeamLaunchRestorePanel { border-color:#D0D0CC; }
+        QLabel#redbeamScopeCreateHelp { color:#67696d; }
+        QWidget#redbeamLaunchHub, QWidget#redbeamLaunchContent { background:#ffffff; color:#1d1f23; }
+        QWidget#redbeamLaunchTitleBar, QFrame#redbeamLaunchRestorePanel { background:#ffffff; }
+        QFrame#redbeamLaunchDivider, QFrame#redbeamLaunchRestorePanel { border-color:#cdcfd3; }
         QLabel#redbeamLaunchBrand, QLabel#redbeamLaunchHeading,
-        QLabel#redbeamLaunchProjectTitle, QLabel#redbeamLaunchRestoreTitle { color:#1F1F1F; }
+        QLabel#redbeamLaunchProjectTitle, QLabel#redbeamLaunchRestoreTitle { color:#1d1f23; }
         QLabel#redbeamLaunchIntro, QLabel#redbeamLaunchSectionLabel, QLabel#redbeamLaunchSectionMeta,
-        QLabel#redbeamLaunchEmpty, QLabel#redbeamLaunchProjectPath, QLabel#redbeamLaunchRestoreHelp { color:#6A6A66; }
-        QLabel#redbeamLaunchProjectIcon { background:#F0F0EE; }
-        QListWidget#redbeamLaunchPinnedList, QListWidget#redbeamLaunchRecentList { color:#1F1F1F; background:#FFFFFF; border:0; }
-        QListWidget#redbeamLaunchPinnedList::item, QListWidget#redbeamLaunchRecentList::item { border-bottom:1px solid #D0D0CC; }
-        QWidget#redbeamLaunchProjectRow:hover, QWidget#redbeamLaunchProjectRow:focus { background:#E8E8E5; }
-        QLineEdit#redbeamLaunchSearch { color:#1F1F1F; background:#FFFFFF; border:1px solid #D0D0CC; }
-        QToolButton#redbeamLaunchViewAll, QToolButton#redbeamLaunchSettings { color:#555552; }
+        QLabel#redbeamLaunchEmpty, QLabel#redbeamLaunchProjectPath, QLabel#redbeamLaunchRestoreHelp { color:#67696d; }
+        QLabel#redbeamLaunchProjectIcon { background:#edeff3; }
+        QListWidget#redbeamLaunchPinnedList, QListWidget#redbeamLaunchRecentList { color:#1d1f23; background:#ffffff; border:0; }
+        QListWidget#redbeamLaunchPinnedList::item, QListWidget#redbeamLaunchRecentList::item { border-bottom:1px solid #cdcfd3; }
+        QWidget#redbeamLaunchProjectRow:hover, QWidget#redbeamLaunchProjectRow:focus { background:#e5e7eb; }
+        QLineEdit#redbeamLaunchSearch { color:#1d1f23; background:#ffffff; border:1px solid #cdcfd3; }
+        QToolButton#redbeamLaunchViewAll, QToolButton#redbeamLaunchSettings { color:#525458; }
         QFrame#redbeamScopeDefinitionSection, QFrame#redbeamScopeQuantitySection,
         QFrame#redbeamScopeMarkupSection, QFrame#redbeamScopeOutputSection {
-            background:#FFFFFF; border:0; border-top:1px solid #D0D0CC; border-radius:0;
+            background:transparent; border:0; border-radius:0;
         }
-        QFrame[scopeDefinitionRow="true"] { background:#FFFFFF; border-top-color:#D0D0CC; }
-        QLabel[scopeDefinitionLabel="true"] { color:#555552; }
-        QLineEdit[scopeDefinitionControl="true"], QDoubleSpinBox[scopeDefinitionControl="true"], QComboBox[scopeDefinitionControl="true"] {
-            color:#1F1F1F; background:#FFFFFF; border:1px solid #D0D0CC;
+        QFrame[scopeDefinitionRow="true"] { background:transparent; border:0; }
+        QLabel[scopeDefinitionLabel="true"] { color:#5a6069; }
+        QLineEdit[scopeDefinitionControl="true"], QDoubleSpinBox[scopeDefinitionControl="true"] {
+            color:#1b1d22; background:#ebecef; border:1px solid #e4e6ea;
+        }
+        QComboBox[scopeDefinitionControl="true"] {
+            color:#1b1d22; background:#ffffff; border:1px solid #e4e6ea;
         }
         QLineEdit[scopeDefinitionControl="true"]:hover, QDoubleSpinBox[scopeDefinitionControl="true"]:hover, QComboBox[scopeDefinitionControl="true"]:hover {
-            border-color:#9A9A96;
+            border-color:#d2d5db;
         }
         QLineEdit[scopeDefinitionControl="true"]:focus, QDoubleSpinBox[scopeDefinitionControl="true"]:focus, QComboBox[scopeDefinitionControl="true"]:focus {
-            border-color:#555552;
+            border-color:#3b7de0;
         }
-        QLabel#redbeamScopeDefinitionState { color:#555552; background:#F0F0EE; border-color:#D0D0CC; }
-        QLabel#redbeamScopeFixedUnit { color:#555552; background:#F0F0EE; border-color:#D0D0CC; }
-        QFrame#redbeamRailDivider { background:#D0D0CC; border:0; }
-        QToolButton[objectName^="redbeamRestoreCategory_"] { border:1px solid #D0D0CC; background:transparent; }
+        QLabel#redbeamScopeDefinitionState { color:#9096a0; background:#e9eaee; border:0; }
+        QLabel#redbeamScopeFixedUnit { color:#5a6069; background:#ffffff; border-color:#e4e6ea; }
+        QFrame#redbeamRailDivider { background:#cdcfd3; border:0; }
+        QToolButton[objectName^="redbeamRestoreCategory_"] { border:1px solid #cdcfd3; background:transparent; }
         QScrollBar:vertical { width:8px; background:transparent; margin:1px; }
         QScrollBar:horizontal { height:8px; background:transparent; margin:1px; }
-        QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background:#B8B8B2; border-radius:3px; min-height:32px; min-width:32px; }
+        QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background:#b4b6ba; border-radius:3px; min-height:32px; min-width:32px; }
+        QToolButton#redbeamBottomScale[scaleUnset="true"] { color:#c98a18; }
+        QToolButton#redbeamBottomScale {
+            min-height:28px; max-height:28px; border-radius:7px; padding:0 22px 0 10px;
+        }
+        QToolButton#redbeamBottomScale::menu-indicator {
+            subcontrol-origin: padding; subcontrol-position: center right;
+            right: 6px; width: 12px; height: 12px;
+        }
+        QToolButton[scopeTool="true"]:hover { background:#e5e7eb; }
+        QToolButton[scopeTool="true"]:checked { background:#dbdde1; }
+        QWidget#redbeamFloatingScopeControls { background:#ffffff; border:1px solid #d2d5db; border-radius:11px; }
+        QWidget#redbeamScopeSelectorRail, QWidget#redbeamPanRail,
+        QWidget#redbeamToolShelf, QWidget#redbeamMarkupToolShelf,
+        QWidget#redbeamScopeActions,
+        QWidget#redbeamDocumentControlRail, QWidget#redbeamScaleControlRail,
+        QWidget#redbeamZoomControlRail { background:transparent; border:0; border-radius:8px; }
+        QWidget#redbeamSaveState { background:transparent; }
+        QLabel#redbeamSaveLabel { color:#9096a0; font-size:11px; }
+        QWidget#redbeamQuantityBlocker { background:rgba(201,138,24,0.10); border:1px solid rgba(201,138,24,0.30); border-radius:7px; }
+        QLabel#redbeamQuantityBlockerText { color:#5a6069; font-size:12px; background:transparent; border:0; }
+        QToolButton#redbeamQuantityBlockerAction { color:#3b7de0; background:transparent; border:0; font-weight:600; padding:0 4px; }
+        QLabel[estimateSectionTitle="true"] { color:#5a6069; }
+        QLabel#redbeamEstimateBreadcrumb { color:#9096a0; font-size:11px; }
+        QWidget#redbeamEstimates, QWidget#redbeamEstimateListPage, QWidget#redbeamEstimateOverviewPage,
+        QWidget#redbeamEstimateScopePage, QWidget#redbeamEstimateEmptyState,
+        QScrollArea#redbeamEstimateScopeScroll, QWidget#redbeamEstimateScopeBody,
+        QScrollArea#redbeamEstimateScopeScroll > QWidget > QWidget { background:#f4f5f7; }
+        QListWidget#redbeamEstimateList::item:hover,
+        QListWidget#redbeamEstimatePinnedFiles::item:hover,
+        QListWidget#redbeamEstimateScopeList::item:hover,
+        QListWidget#redbeamScopeSpecificationsList::item:hover,
+        QListWidget#redbeamScopeQuantitiesList::item:hover,
+        QListWidget#redbeamScopeMarkupsList::item:hover { background:#e9eaee; }
+        QListWidget#redbeamEstimateList::item:selected,
+        QListWidget#redbeamEstimateScopeList::item:selected { color:#1b1d22; background:#e1e3e8; }
+        QListWidget::item:hover, QTreeWidget::item:hover, QTreeView::item:hover { background:#e9eaee; }
+        QListWidget::item:selected, QTreeWidget::item:selected, QTreeView::item:selected { color:#1b1d22; background:#e1e3e8; }
+        QListWidget#redbeamScopeSpecificationsList::item,
+        QListWidget#redbeamScopeQuantitiesList::item,
+        QListWidget#redbeamScopeMarkupsList::item,
+        QListWidget#redbeamScopeOutputsList::item { min-height:26px; border-top:0; }
+        QComboBox#redbeamScopeMarkupGrouping {
+            min-height:22px; max-height:22px; font-size:11px; color:#5a6069;
+            padding:0 20px 0 8px; border:1px solid #e4e6ea; border-radius:5px; background:#ffffff;
+        }
+        QWidget#redbeamPagesHeader, QWidget#redbeamSearchPanel, QWidget#redbeamOutlineContainer { background:#f4f5f7; }
+        QLabel#redbeamPagesTitle, QLabel#redbeamSearchTitle, QLabel#redbeamProjectFilesTitle {
+            color:#5a6069; font-size:10px; font-weight:600;
+        }
+        QTabWidget#redbeamOutlineTabs::pane { border:0; top:0; background:#f4f5f7; }
+        QTabWidget#redbeamOutlineTabs QTabBar::tab {
+            color:#9096a0; background:transparent; border:0; border-bottom:2px solid transparent;
+            border-radius:0; min-height:30px; padding:0 10px; font-size:12px; font-weight:500;
+        }
+        QTabWidget#redbeamOutlineTabs QTabBar::tab:hover { color:#5a6069; }
+        QTabWidget#redbeamOutlineTabs QTabBar::tab:selected { color:#1b1d22; background:transparent; border-bottom:2px solid #1b1d22; }
+        QWidget#redbeamOutlineContainer QLineEdit {
+            min-height:28px; max-height:28px; background:#ebecef; border:1px solid #e4e6ea;
+            border-radius:6px; padding:0 9px; font-size:12px; color:#1b1d22;
+        }
+        QWidget#redbeamOutlineContainer QLineEdit:focus { border-color:#3b7de0; }
+        QWidget#redbeamOutlineContainer QListWidget { background:#f4f5f7; }
+        QTreeView#redbeamContentsTree { background:#f4f5f7; color:#5a6069; }
+        QTreeView#redbeamContentsTree::item { min-height:24px; border-radius:5px; padding:0 5px; }
+        QTreeView#redbeamContentsTree::item:hover { background:#e9eaee; }
+        QTreeView#redbeamContentsTree::item:selected { color:#1b1d22; background:#deeafb; }
+        QListWidget#redbeamPdfSearchResults { background:#f4f5f7; }
+        QListWidget#redbeamPdfSearchResults::item { color:#5a6069; border-bottom:1px solid #e9eaee; }
+        QListWidget#redbeamPdfSearchResults::item:hover,
+        QListWidget#redbeamPdfSearchResults::item:selected { background:#e9eaee; color:#1b1d22; }
+        QSpinBox#redbeamBottomPageField {
+            min-height:22px; max-height:22px; background:#ebecef; border:1px solid #e4e6ea;
+            border-radius:5px; padding:0 5px; font-family:"IBM Plex Mono"; font-size:11px; color:#1b1d22;
+        }
+        QLabel#redbeamBottomZoom { font-family:"IBM Plex Mono"; font-size:11px; color:#5a6069; }
+        QLabel#redbeamBottomPageCount { font-size:11px; color:#9096a0; }
+        QToolButton#redbeamBottomScale { font-size:11px; }
+        QLabel#redbeamSettingsSection { color:#5a6069; }
+        QFrame[settingRow="true"], QFrame[settingsPanel="true"] { background:#ffffff; border:1px solid #e4e6ea; }
+        QLabel#redbeamSettingTitle { color:#1b1d22; }
+        QLabel#redbeamSettingDescription { color:#5a6069; }
+        QLineEdit#redbeamCommandPaletteSearch { color:#1b1d22; background:transparent; border:0; border-bottom:1px solid #e4e6ea; border-radius:0; }
+        QLineEdit#redbeamCommandPaletteSearch:focus { border-bottom-color:#e4e6ea; }
+        QFrame#okularCommandPalette { background:#ffffff; border:1px solid #d2d5db; border-radius:10px; }
+        QListWidget#redbeamCommandPaletteResults { background:#ffffff; }
+        QListWidget#redbeamCommandPaletteResults QScrollBar:vertical { background:#ffffff; }
     )QSS");
     return style;
 }
@@ -1480,6 +1694,11 @@ void apply(QWidget *root)
         return;
     }
     ensureRedbeamSystemFonts();
+    if (qApp && qApp->font().family() != QLatin1String("Inter")) {
+        QFont interFont(QStringLiteral("Inter"));
+        interFont.setPixelSize(13);
+        qApp->setFont(interFont);
+    }
     const RedbeamTheme theme = systemTheme();
     QPalette palette = root->palette();
     palette.setColor(QPalette::Window, theme.chrome);

@@ -61,6 +61,8 @@ public:
     void setSettingsMode(bool settingsMode);
     void setDocumentTabs(QTabWidget *tabs);
     void setRecentProjects(const QList<QUrl> &projects, const QString &currentProjectRoot);
+    void noteProjectActivity();
+    void setSaveState(bool saving);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -107,6 +109,11 @@ private:
     bool m_syncingDocumentTabs = false;
     bool m_settingsMode = false;
     int m_lastDocumentTabsWidth = -1;
+    QWidget *m_saveStateWidget = nullptr;
+    QLabel *m_saveStateDot = nullptr;
+    QLabel *m_saveStateLabel = nullptr;
+    QAction *m_saveStateAction = nullptr;
+    QTimer *m_saveTimer = nullptr;
     QLabel *m_documentLabel = nullptr;
     QAction *m_documentLabelAction = nullptr;
     QSpinBox *m_pageField = nullptr;

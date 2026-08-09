@@ -1905,6 +1905,12 @@ void Shell::setupRedbeamWorkspace()
         resizeDocks({m_redbeamRightDock}, {380}, Qt::Horizontal);
     }
     m_redbeamRightWorkspace->setSession(m_projectSession.get());
+    if (m_projectSession && m_redbeamTopBar) {
+        connect(m_projectSession.get(), &RedbeamProjectSession::projectChanged, m_redbeamTopBar,
+                [this](const QString &, const QString &) {
+                    if (m_redbeamTopBar) m_redbeamTopBar->noteProjectActivity();
+                });
+    }
 
     if (!m_redbeamScopeDock && m_redbeamCentralHost && m_redbeamCentralLayout) {
         m_redbeamScopeDockHost = new QWidget(m_redbeamCentralHost);

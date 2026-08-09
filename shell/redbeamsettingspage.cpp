@@ -82,21 +82,21 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing, true);
         const bool dark = palette().color(QPalette::Window).lightness() < 128;
         QColor track = isChecked()
-            ? QColor(dark ? QStringLiteral("#d8d8d8") : QStringLiteral("#60605e"))
-            : QColor(dark ? QStringLiteral("#3a3a3a") : QStringLiteral("#d0d0cc"));
-        if (!isEnabled()) track = QColor(dark ? QStringLiteral("#242424") : QStringLiteral("#e2e2de"));
-        if (underMouse() && isEnabled()) track = track.lighter(dark ? 118 : 105);
+            ? QColor(dark ? QStringLiteral("#5a9cff") : QStringLiteral("#3b7de0"))
+            : QColor(dark ? QStringLiteral("#292d34") : QStringLiteral("#e1e3e8"));
+        if (!isEnabled()) track = QColor(dark ? QStringLiteral("#1d2025") : QStringLiteral("#eef0f3"));
+        if (underMouse() && isEnabled()) track = track.lighter(dark ? 112 : 103);
         painter.setPen(Qt::NoPen);
         painter.setBrush(track);
         painter.drawRoundedRect(rect(), 9, 9);
         const qreal x = isChecked() ? 18.0 : 2.0;
         painter.setBrush(isChecked()
-                             ? QColor(dark ? QStringLiteral("#050505") : QStringLiteral("#ffffff"))
-                             : QColor(dark ? QStringLiteral("#b8b8b8") : QStringLiteral("#6a6a66")));
+                             ? QColor(QStringLiteral("#ffffff"))
+                             : QColor(dark ? QStringLiteral("#646b76") : QStringLiteral("#9096a0")));
         painter.drawEllipse(QRectF(x, 2, 14, 14));
         if (hasFocus()) {
             painter.setBrush(Qt::NoBrush);
-            painter.setPen(QPen(QColor(dark ? QStringLiteral("#d8d8d8") : QStringLiteral("#555552")), 1));
+            painter.setPen(QPen(QColor(dark ? QStringLiteral("#5a9cff") : QStringLiteral("#3b7de0")), 1));
             painter.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 9, 9);
         }
     }
@@ -297,8 +297,15 @@ QWidget *RedbeamSettingsPage::createCategoryPage(const QString &categoryId, cons
                 displayedSection = i18n("New Projects");
             }
             seenSections.insert(currentSection);
-            auto *section = new QLabel(displayedSection, canvas);
+            auto *section = new QLabel(displayedSection.toUpper(), canvas);
             section->setObjectName(QStringLiteral("redbeamSettingsSection"));
+            // Section headers are uppercase micro-labels with +0.8px tracking;
+            // stylesheets cannot express letter-spacing, so set it on the font.
+            QFont sectionFont = section->font();
+            sectionFont.setPixelSize(10);
+            sectionFont.setWeight(QFont::DemiBold);
+            sectionFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
+            section->setFont(sectionFont);
             if (layout->count() > 1) section->setContentsMargins(0, 18, 0, 0);
             layout->addWidget(section);
         }
@@ -514,8 +521,15 @@ QWidget *RedbeamSettingsPage::createProviderPanel(QWidget *parent)
     auto *layout = new QVBoxLayout(m_providerPanel);
     layout->setContentsMargins(18, 16, 18, 16);
     layout->setSpacing(10);
-    auto *heading = new QLabel(i18n("Provider sign-in"), m_providerPanel);
+    auto *heading = new QLabel(i18n("Provider sign-in").toUpper(), m_providerPanel);
     heading->setObjectName(QStringLiteral("redbeamSettingsSection"));
+    {
+        QFont sectionFont = heading->font();
+        sectionFont.setPixelSize(10);
+        sectionFont.setWeight(QFont::DemiBold);
+        sectionFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
+        heading->setFont(sectionFont);
+    }
     layout->addWidget(heading);
     m_providerStatus = new QLabel(i18n("Checking provider status…"), m_providerPanel);
     m_providerStatus->setWordWrap(true);

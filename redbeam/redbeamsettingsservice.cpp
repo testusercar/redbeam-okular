@@ -200,6 +200,7 @@ void RedbeamSettingsService::buildRegistry()
         booleanSetting("advanced.graphicsAntialiasing", "advanced", "Rendering", "Graphics antialiasing", "Smooth vector drawing edges in the viewer.", true),
         booleanSetting("advanced.textHinting", "advanced", "Rendering", "Text hinting", "Align rendered text to the display pixel grid.", false),
         {QStringLiteral("advanced.fileMonitoring"), QStringLiteral("advanced"), QStringLiteral("Troubleshooting"), QStringLiteral("File-monitoring detail"), QStringLiteral("Choose how aggressively REDBEAM watches linked source PDFs."), {QStringLiteral("watcher"), QStringLiteral("reload")}, RedbeamSettingType::Choice, QStringLiteral("balanced"), choices({{"conservative", "Conservative"}, {"balanced", "Balanced"}, {"responsive", "Responsive"}}), 0, 0, 1, false},
+        booleanSetting("advanced.chatEnabled", "advanced", "Preview features", "Enable project chat panel", "Show the retired Chat tab in the estimates workspace. Requires reopening the project window.", false, {"assistant", "codex", "ai chat"}),
         actionSetting("advanced.resetAll", "advanced", "Reset", "Reset all preferences", "Restore application preferences without deleting projects, recent projects, credentials, or project data.", {"factory defaults"}),
 
         actionSetting("about.systemInformation", "about", "REDBEAM", "System information", "Copy REDBEAM version, build, architecture, Windows, and supported-format information."),

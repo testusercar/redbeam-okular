@@ -1,0 +1,11 @@
+<RCC>
+    <qresource prefix="/redbeam/fonts">
+        <file alias="Inter-Regular.otf">fonts/Inter-Regular.otf</file>
+        <file alias="Inter-Medium.otf">fonts/Inter-Medium.otf</file>
+        <file alias="Inter-SemiBold.otf">fonts/Inter-SemiBold.otf</file>
+        <file alias="Inter-Bold.otf">fonts/Inter-Bold.otf</file>
+        <file alias="IBMPlexMono-Regular.ttf">fonts/IBMPlexMono-Regular.ttf</file>
+        <file alias="IBMPlexMono-Medium.ttf">fonts/IBMPlexMono-Medium.ttf</file>
+        <file alias="IBMPlexMono-SemiBold.ttf">fonts/IBMPlexMono-SemiBold.ttf</file>
+    </qresource>
+</RCC>

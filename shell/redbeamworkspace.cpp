@@ -60,6 +60,7 @@
 #include <QPaintEvent>
 #include <QPixmap>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QSettings>
@@ -84,6 +85,14 @@
 
 namespace
 {
+bool redbeamDarkThemeActive(const QWidget *widget)
+{
+    const QWidget *window = widget ? widget->window() : nullptr;
+    const QString theme = window ? window->property("redbeamTheme").toString() : QString();
+    if (!theme.isEmpty()) return theme != QLatin1String("light");
+    return widget && widget->palette().color(QPalette::Window).lightness() < 128;
+}
+
 class InlineScopeSwitch final : public QAbstractButton
 {
 public:
@@ -93,12 +102,13 @@ public:
         setCheckable(true);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::StrongFocus);
-        setFixedSize(34, 18);
+        setFixedSize(30, 17);
     }
 
     void setAccentColor(const QColor &color)
     {
-        m_accent = color.isValid() ? color : QColor(QStringLiteral("#F0AB42"));
+        // An invalid color keeps the theme default (interactive link blue).
+        m_accent = color;
         update();
     }
 
@@ -107,19 +117,22 @@ protected:
     {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        const bool dark = palette().color(QPalette::Window).lightness() < 128;
-        const QColor track = isChecked() ? m_accent : (dark ? QColor(QStringLiteral("#3A3A3A")) : QColor(QStringLiteral("#D0D0CC")));
-        painter.setPen(hasFocus() ? QPen(dark ? QColor(QStringLiteral("#D8D8D8")) : QColor(QStringLiteral("#555552")), 1.0) : Qt::NoPen);
+        const bool dark = redbeamDarkThemeActive(this);
+        const QColor accent = m_accent.isValid()
+            ? m_accent
+            : (dark ? QColor(QStringLiteral("#5A9CFF")) : QColor(QStringLiteral("#3B7DE0")));
+        const QColor track = isChecked() ? accent : (dark ? QColor(QStringLiteral("#292D34")) : QColor(QStringLiteral("#E1E3E8")));
+        painter.setPen(hasFocus() ? QPen(dark ? QColor(QStringLiteral("#5A9CFF")) : QColor(QStringLiteral("#3B7DE0")), 1.0) : Qt::NoPen);
         painter.setBrush(track);
-        painter.drawRoundedRect(QRectF(0.5, 0.5, width() - 1.0, height() - 1.0), 8.5, 8.5);
+        painter.drawRoundedRect(QRectF(0.5, 0.5, width() - 1.0, height() - 1.0), 8.0, 8.0);
         painter.setPen(Qt::NoPen);
-        painter.setBrush(isChecked() ? QColor(QStringLiteral("#050505")) : (dark ? QColor(QStringLiteral("#B8B8B8")) : QColor(QStringLiteral("#FFFFFF"))));
-        const qreal thumbX = isChecked() ? width() - 16.0 : 2.0;
-        painter.drawEllipse(QRectF(thumbX, 2.0, 14.0, 14.0));
+        painter.setBrush(isChecked() ? QColor(QStringLiteral("#FFFFFF")) : (dark ? QColor(QStringLiteral("#646B76")) : QColor(QStringLiteral("#9096A0"))));
+        const qreal thumbX = isChecked() ? width() - 15.0 : 2.0;
+        painter.drawEllipse(QRectF(thumbX, 2.0, 13.0, 13.0));
     }
 
 private:
-    QColor m_accent = QColor(QStringLiteral("#F0AB42"));
+    QColor m_accent;
 };
 
 class CompactDoubleSpinBox final : public QDoubleSpinBox
@@ -182,9 +195,35 @@ protected:
         painter.setFont(font());
         painter.setPen(palette().color(foregroundRole()));
         const QRect available = contentsRect();
-        painter.drawText(available,
+        const QFontMetrics metrics = fontMetrics();
+        // Breadcrumbs render their final segment one step brighter than the
+        // leading path, matching the design spec's crumb treatment.
+        const QString separator = QStringLiteral("  ›  ");
+        const int separatorIndex = m_fullText.lastIndexOf(separator);
+        if (separatorIndex < 0) {
+            painter.drawText(available,
+                             alignment() | Qt::TextSingleLine,
+                             metrics.elidedText(m_fullText, Qt::ElideMiddle, available.width()));
+            return;
+        }
+        const bool dark = redbeamDarkThemeActive(this);
+        const QColor brightColor = dark ? QColor(QStringLiteral("#9BA1AA")) : QColor(QStringLiteral("#5A6069"));
+        const QString prefix = m_fullText.left(separatorIndex + separator.size());
+        const QString suffix = m_fullText.mid(separatorIndex + separator.size());
+        const int suffixWidth = metrics.horizontalAdvance(suffix);
+        if (suffixWidth >= available.width()) {
+            painter.setPen(brightColor);
+            painter.drawText(available,
+                             alignment() | Qt::TextSingleLine,
+                             metrics.elidedText(suffix, Qt::ElideMiddle, available.width()));
+            return;
+        }
+        const QString elidedPrefix = metrics.elidedText(prefix, Qt::ElideMiddle, available.width() - suffixWidth);
+        painter.drawText(available, alignment() | Qt::TextSingleLine, elidedPrefix);
+        painter.setPen(brightColor);
+        painter.drawText(available.adjusted(metrics.horizontalAdvance(elidedPrefix), 0, 0, 0),
                          alignment() | Qt::TextSingleLine,
-                         fontMetrics().elidedText(m_fullText, Qt::ElideMiddle, available.width()));
+                         suffix);
     }
 
 private:
@@ -208,7 +247,7 @@ public:
         setMinimumHeight(48);
         setFocusPolicy(Qt::StrongFocus);
         setCursor(Qt::PointingHandCursor);
-        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        const bool dark = redbeamDarkThemeActive(this);
         setStyleSheet(QStringLiteral(
             "QFrame#%1 { background:transparent; border:0; border-bottom:1px solid %2; }"
             "QFrame#%1:hover { background:%3; }"
@@ -217,12 +256,12 @@ public:
             "QFrame#%1 QLabel { color:%6; background:transparent; border:0; }"
             "QFrame#%1 QLabel[secondary=\"true\"] { color:%7; }")
                           .arg(objectName(),
-                               dark ? QStringLiteral("#2a2a2a") : QStringLiteral("#d0d0cc"),
-                               dark ? QStringLiteral("#181818") : QStringLiteral("#e8e8e5"),
-                               dark ? QStringLiteral("#202020") : QStringLiteral("#dededa"),
-                               dark ? QStringLiteral("#d8d8d8") : QStringLiteral("#555552"),
-                               dark ? QStringLiteral("#f2f2f2") : QStringLiteral("#1f1f1f"),
-                               dark ? QStringLiteral("#8f8f8f") : QStringLiteral("#6a6a66")));
+                               dark ? QStringLiteral("#24272d") : QStringLiteral("#e4e6ea"),
+                               dark ? QStringLiteral("#22252b") : QStringLiteral("#e9eaee"),
+                               dark ? QStringLiteral("#292d34") : QStringLiteral("#e1e3e8"),
+                               dark ? QStringLiteral("#5a9cff") : QStringLiteral("#3b7de0"),
+                               dark ? QStringLiteral("#e8eaed") : QStringLiteral("#1b1d22"),
+                               dark ? QStringLiteral("#9ba1aa") : QStringLiteral("#5a6069")));
         auto *layout = new QHBoxLayout(this);
         layout->setContentsMargins(8, 4, 6, 4);
         layout->setSpacing(8);
@@ -246,7 +285,7 @@ public:
         m_takeOff->setIcon(RedbeamIcons::icon(QStringLiteral("crosshair"), QColor(QStringLiteral("#050505"))));
         m_takeOff->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         m_takeOff->setStyleSheet(QStringLiteral(
-            "QToolButton { color:#050505; background:%1; border:0; border-radius:5px; padding:4px 7px; font-weight:600; }")
+            "QToolButton { color:#050505; background:%1; border:0; border-radius:6px; padding:4px 8px; font-size:12px; font-weight:600; }")
                                      .arg(scopeColor.name(QColor::HexRgb)));
         layout->addWidget(m_takeOff);
         connect(m_takeOff, &QToolButton::clicked, this, [takeOff = std::move(takeOff)] {
@@ -504,12 +543,36 @@ QString scopeControlSuffix(const QString &key)
     return suffix;
 }
 
+QFont redbeamMonoFont()
+{
+    QFont font(QStringLiteral("IBM Plex Mono"));
+    font.setStyleHint(QFont::Monospace);
+    return font;
+}
+
 void addInactiveListItem(QListWidget *list, const QString &text)
 {
     auto *item = new QListWidgetItem(text, list);
     item->setFlags(Qt::NoItemFlags);
-    item->setForeground(QColor(QStringLiteral("#8a8a8a")));
-    item->setSizeHint(QSize(item->sizeHint().width(), 38));
+    item->setForeground(QColor(redbeamDarkThemeActive(list) ? QStringLiteral("#646b76") : QStringLiteral("#9096a0")));
+    item->setSizeHint(QSize(item->sizeHint().width(), 32));
+}
+
+// Section headers are 10px uppercase micro-labels with +0.8px letter spacing.
+// Qt stylesheets cannot express letter-spacing or text-transform, so the label
+// font and casing are applied here; color comes from the theme stylesheet.
+void applySectionHeaderLabel(QLabel *label)
+{
+    if (!label) return;
+    QFont font = label->font();
+    font.setPixelSize(10);
+    font.setWeight(QFont::DemiBold);
+    font.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
+    label->setFont(font);
+    label->setText(label->text().toUpper());
+    // Section header rows are 30px tall; the label carries the height so the
+    // icon and trailing controls center against it.
+    label->setMinimumHeight(30);
 }
 
 void addKeyValueListItem(QListWidget *list,
@@ -529,7 +592,8 @@ void addKeyValueListItem(QListWidget *list,
     layout->setSpacing(7);
     auto *label = new QLabel(labelText, row);
     label->setProperty("secondary", true);
-    label->setStyleSheet(QStringLiteral("color:#858585;"));
+    const bool darkRow = redbeamDarkThemeActive(list);
+    label->setStyleSheet(darkRow ? QStringLiteral("color:#9ba1aa;") : QStringLiteral("color:#5a6069;"));
     layout->addWidget(label, 1);
     if (identityColor.isValid()) {
         auto *dot = new QLabel(row);
@@ -538,7 +602,10 @@ void addKeyValueListItem(QListWidget *list,
         layout->addWidget(dot);
     }
     auto *value = new QLabel(valueText.isEmpty() ? QStringLiteral("\u2014") : valueText, row);
-    value->setStyleSheet(QStringLiteral("color:#c7c7c7;"));
+    QFont valueFont = redbeamMonoFont();
+    valueFont.setPixelSize(11);
+    value->setFont(valueFont);
+    value->setStyleSheet(darkRow ? QStringLiteral("color:#e8eaed;") : QStringLiteral("color:#1b1d22;"));
     value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     value->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(value);
@@ -737,7 +804,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     setFloatable(false);
     setContextMenuPolicy(Qt::PreventContextMenu);
     setIconSize(QSize(18, 18));
-    setFixedHeight(44);
+    setFixedHeight(42);
     if (layout()) {
         layout()->setContentsMargins(0, 0, 0, 0);
         layout()->setSpacing(0);
@@ -746,7 +813,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_logoButton = RedbeamDesign::iconButton(QStringLiteral("scan-line"), i18n("REDBEAM menu"), this);
     m_logoButton->setIcon(RedbeamIcons::icon(QStringLiteral("scan-line"), QColor(QStringLiteral("#FF4D55"))));
     m_logoButton->setObjectName(QStringLiteral("redbeamLogoButton"));
-    m_logoButton->setFixedSize(44, 44);
+    m_logoButton->setFixedSize(42, 42);
     m_logoButton->setPopupMode(QToolButton::InstantPopup);
     addWidget(m_logoButton);
 
@@ -756,7 +823,9 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_projectButton->setIcon(RedbeamIcons::icon(QStringLiteral("folder-documents"), RedbeamIcons::Role::Default));
     m_projectButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_projectButton->setPopupMode(QToolButton::InstantPopup);
-    m_projectButton->setFixedWidth(280);
+    // Hug the project name like the mock's .proj cell; cap so pathological
+    // names cannot push the tab strip off screen.
+    m_projectButton->setMaximumWidth(280);
     m_projectMenu = new QMenu(m_projectButton);
     connect(m_projectMenu, &QMenu::aboutToShow, this, &RedbeamWorkspaceTopBar::projectMenuAboutToShow);
     m_projectButton->setMenu(m_projectMenu);
@@ -774,7 +843,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_documentTabs->setExpanding(false);
     m_documentTabs->setUsesScrollButtons(true);
     m_documentTabs->setIconSize(QSize(16, 16));
-    m_documentTabs->setFixedHeight(44);
+    m_documentTabs->setFixedHeight(42);
     m_documentTabs->setMinimumWidth(0);
     m_documentTabs->setMaximumWidth(780);
     m_documentTabs->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
@@ -813,14 +882,14 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
 
     m_newDocumentButton = RedbeamDesign::iconButton(QStringLiteral("plus"), i18n("Open a project document"), this);
     m_newDocumentButton->setObjectName(QStringLiteral("redbeamNewDocumentButton"));
-    m_newDocumentButton->setFixedSize(32, 44);
+    m_newDocumentButton->setFixedSize(32, 42);
     connect(m_newDocumentButton, &QToolButton::clicked, this, &RedbeamWorkspaceTopBar::newDocumentRequested);
     m_newDocumentAction = addWidget(m_newDocumentButton);
 
     m_documentLabel = new QLabel(i18n("Settings"), this);
     m_documentLabel->setObjectName(QStringLiteral("redbeamSettingsTitle"));
     m_documentLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    m_documentLabel->setFixedSize(280, 44);
+    m_documentLabel->setFixedSize(280, 42);
     m_documentLabel->setVisible(false);
     m_documentLabelAction = addWidget(m_documentLabel);
     m_documentLabelAction->setVisible(false);
@@ -870,6 +939,25 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_backgroundAction = addWidget(m_backgroundButton);
     m_backgroundAction->setVisible(false);
 
+    m_saveStateWidget = new QWidget(this);
+    m_saveStateWidget->setObjectName(QStringLiteral("redbeamSaveState"));
+    auto *saveLayout = new QHBoxLayout(m_saveStateWidget);
+    saveLayout->setContentsMargins(10, 0, 10, 0);
+    saveLayout->setSpacing(6);
+    m_saveStateDot = new QLabel(m_saveStateWidget);
+    m_saveStateDot->setObjectName(QStringLiteral("redbeamSaveDot"));
+    m_saveStateDot->setFixedSize(7, 7);
+    saveLayout->addWidget(m_saveStateDot);
+    m_saveStateLabel = new QLabel(i18n("Saved"), m_saveStateWidget);
+    m_saveStateLabel->setObjectName(QStringLiteral("redbeamSaveLabel"));
+    saveLayout->addWidget(m_saveStateLabel);
+    m_saveStateAction = addWidget(m_saveStateWidget);
+    m_saveTimer = new QTimer(this);
+    m_saveTimer->setSingleShot(true);
+    m_saveTimer->setInterval(900);
+    connect(m_saveTimer, &QTimer::timeout, this, [this] { setSaveState(false); });
+    setSaveState(false);
+
     m_unscopedButton = RedbeamDesign::textButton(i18n("Unscoped %1", 0), this);
     m_unscopedButton->setIcon(RedbeamIcons::icon(QStringLiteral("flag")));
     m_unscopedButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -883,7 +971,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_contextAction = addWidget(m_contextButton);
     m_contextAction->setVisible(false);
 
-    m_rightWorkspaceButton = RedbeamDesign::iconButton(QStringLiteral("right-sidebar"), i18n("Chat and project outputs"), this);
+    m_rightWorkspaceButton = RedbeamDesign::iconButton(QStringLiteral("right-sidebar"), i18n("Toggle estimates panel"), this);
     connect(m_rightWorkspaceButton, &QToolButton::clicked, this, &RedbeamWorkspaceTopBar::rightWorkspaceRequested);
     m_rightWorkspaceAction = addWidget(m_rightWorkspaceButton);
     m_rightWorkspaceAction->setVisible(false);
@@ -992,7 +1080,7 @@ void RedbeamWorkspaceTopBar::setContextMode(bool contextMode)
     m_contextButton->setVisible(!contextMode);
     m_rightWorkspaceButton->setVisible(!contextMode);
     if (m_contextAction) m_contextAction->setVisible(false);
-    if (m_rightWorkspaceAction) m_rightWorkspaceAction->setVisible(false);
+    if (m_rightWorkspaceAction) m_rightWorkspaceAction->setVisible(!contextMode);
 }
 
 void RedbeamWorkspaceTopBar::setSettingsMode(bool settingsMode)
@@ -1026,11 +1114,13 @@ void RedbeamWorkspaceTopBar::setSettingsMode(bool settingsMode)
     if (m_backgroundButton) m_backgroundButton->setVisible(false);
     if (m_unscopedButton) m_unscopedButton->setVisible(false);
     if (m_contextButton) m_contextButton->setVisible(false);
-    if (m_rightWorkspaceButton) m_rightWorkspaceButton->setVisible(false);
+    if (m_saveStateWidget) m_saveStateWidget->setVisible(!settingsMode);
+    if (m_saveStateAction) m_saveStateAction->setVisible(!settingsMode);
+    if (m_rightWorkspaceButton) m_rightWorkspaceButton->setVisible(!settingsMode);
     if (m_backgroundAction) m_backgroundAction->setVisible(false);
     if (m_unscopedAction) m_unscopedAction->setVisible(false);
     if (m_contextAction) m_contextAction->setVisible(false);
-    if (m_rightWorkspaceAction) m_rightWorkspaceAction->setVisible(false);
+    if (m_rightWorkspaceAction) m_rightWorkspaceAction->setVisible(!settingsMode);
     if (m_titleDragArea) m_titleDragArea->setVisible(true);
 }
 
@@ -1107,10 +1197,12 @@ void RedbeamWorkspaceTopBar::refreshState()
     m_backgroundAction->setVisible(showBackgroundStatus);
     m_unscopedButton->setVisible(false);
     m_contextButton->setVisible(false);
-    m_rightWorkspaceButton->setVisible(false);
+    // The estimates-panel toggle lives in the title bar now that the panel
+    // itself has no tab strip.
+    m_rightWorkspaceButton->setVisible(true);
     m_unscopedAction->setVisible(false);
     m_contextAction->setVisible(false);
-    m_rightWorkspaceAction->setVisible(false);
+    m_rightWorkspaceAction->setVisible(true);
     updateAdaptiveLayout();
     refreshWindowControls();
 }
@@ -1119,7 +1211,9 @@ void RedbeamWorkspaceTopBar::updateAdaptiveLayout()
 {
     if (!m_projectButton || !m_documentTabs) return;
     const bool compact = width() < 1120;
-    m_projectButton->setFixedWidth(280);
+    // Hug the project name (mock .proj); the cap keeps pathological titles
+    // from crowding out the tab strip and still bounds the elide width below.
+    m_projectButton->setMaximumWidth(280);
     m_documentTabs->setMaximumWidth(compact ? 420 : 780);
     if (m_backgroundButton) m_backgroundButton->setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
     if (m_unscopedButton) m_unscopedButton->setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
@@ -1344,7 +1438,7 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
             for (QToolButton *button : m_documentTabs->findChildren<QToolButton *>(QString(), Qt::FindDirectChildrenOnly)) {
                 if (button->objectName().startsWith(QLatin1String("redbeamDocumentTabClose"))
                     || button->objectName().startsWith(QLatin1String("redbeamDocumentTabPopOut"))) continue;
-                button->setFixedSize(32, 44);
+                button->setFixedSize(32, 42);
                 button->setAutoRaise(true);
                 const bool left = button->objectName().contains(QLatin1String("Left"), Qt::CaseInsensitive)
                     || button->x() < m_documentTabs->width() / 2;
@@ -1353,6 +1447,21 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
                 button->setVisible(overflow);
             }
         });
+    }
+}
+
+void RedbeamWorkspaceTopBar::noteProjectActivity()
+{
+    setSaveState(true);
+    if (m_saveTimer) m_saveTimer->start();
+}
+
+void RedbeamWorkspaceTopBar::setSaveState(bool saving)
+{
+    if (m_saveStateLabel) m_saveStateLabel->setText(saving ? i18n("Saving\u2026") : i18n("Saved"));
+    if (m_saveStateDot) {
+        m_saveStateDot->setStyleSheet(saving ? QStringLiteral("background:#F2B33D;border-radius:3px;")
+                                             : QStringLiteral("background:#3ECF8E;border-radius:3px;"));
     }
 }
 
@@ -1380,18 +1489,28 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_floatingControls = new QWidget(m_scopeRow);
     m_floatingControls->setObjectName(QStringLiteral("redbeamFloatingScopeControls"));
+    addFloatingShadow(m_floatingControls, 18, 4);
     auto *floating = new QHBoxLayout(m_floatingControls);
-    floating->setContentsMargins(0, 0, 0, 0);
-    floating->setSpacing(6);
+    floating->setContentsMargins(6, 4, 6, 4);
+    floating->setSpacing(0);
+    // 1x20 hairline divider with 6px breathing room on both sides. Each
+    // divider is the first child of the rail it precedes, so hiding a rail in
+    // applyResponsiveLayout() hides its leading divider with it.
+    auto addRailDivider = [](QHBoxLayout *target, QWidget *parent) {
+        auto *divider = new QFrame(parent);
+        divider->setObjectName(QStringLiteral("redbeamRailDivider"));
+        divider->setFrameShape(QFrame::VLine);
+        divider->setFixedSize(1, 20);
+        target->addWidget(divider);
+        target->addSpacing(6);
+    };
 
     m_activeScopeGroup = new QWidget(m_floatingControls);
     m_activeScopeGroup->setObjectName(QStringLiteral("redbeamScopeSelectorRail"));
-    m_activeScopeGroup->setFixedHeight(40);
-    m_activeScopeGroup->setMinimumWidth(160);
+    m_activeScopeGroup->setFixedHeight(32);
     m_activeScopeGroup->setMaximumWidth(200);
-    addFloatingShadow(m_activeScopeGroup, 14, 2);
     auto *activeTools = new QHBoxLayout(m_activeScopeGroup);
-    activeTools->setContentsMargins(3, 3, 3, 3);
+    activeTools->setContentsMargins(0, 0, 0, 0);
     activeTools->setSpacing(0);
 
     m_activeScopeLayout = new QHBoxLayout;
@@ -1402,26 +1521,25 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_panShelf = new QWidget(m_floatingControls);
     m_panShelf->setObjectName(QStringLiteral("redbeamPanRail"));
-    m_panShelf->setFixedHeight(40);
-    addFloatingShadow(m_panShelf, 14, 2);
+    m_panShelf->setFixedHeight(32);
     auto *panLayout = new QHBoxLayout(m_panShelf);
-    panLayout->setContentsMargins(3, 3, 3, 3);
+    panLayout->setContentsMargins(0, 0, 0, 0);
     panLayout->setSpacing(0);
     m_panButton = RedbeamDesign::iconButton(QStringLiteral("move"), i18n("Pan"), m_panShelf);
     m_panButton->setObjectName(QStringLiteral("redbeamPanButton"));
     m_panButton->setProperty("scopeTool", true);
-    m_panButton->setFixedSize(34, 34);
+    m_panButton->setFixedSize(28, 28);
     connect(m_panButton, &QToolButton::clicked, this, [this] { activateTool(QStringLiteral("pan")); });
     panLayout->addWidget(m_panButton);
     floating->addWidget(m_panShelf);
 
     m_toolShelf = new QWidget(m_floatingControls);
     m_toolShelf->setObjectName(QStringLiteral("redbeamToolShelf"));
-    m_toolShelf->setFixedHeight(40);
-    addFloatingShadow(m_toolShelf, 14, 2);
+    m_toolShelf->setFixedHeight(32);
     auto *tools = new QHBoxLayout(m_toolShelf);
-    tools->setContentsMargins(3, 3, 3, 3);
-    tools->setSpacing(2);
+    tools->setContentsMargins(6, 0, 0, 0);
+    tools->setSpacing(0);
+    addRailDivider(tools, m_toolShelf);
     struct ToolDefinition {
         QString id;
         QString label;
@@ -1440,7 +1558,7 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
         button->setProperty("toolIcon", definition.icon);
         button->setProperty("scopeTool", true);
         button->setCheckable(true);
-        button->setFixedSize(34, 34);
+        button->setFixedSize(28, 28);
         connect(button, &QToolButton::clicked, this, [this, definition, button] {
             for (QToolButton *candidate : std::as_const(m_toolButtons)) candidate->setChecked(candidate == button);
             activateTool(definition.id);
@@ -1456,11 +1574,10 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_markupShelf = new QWidget(m_floatingControls);
     m_markupShelf->setObjectName(QStringLiteral("redbeamMarkupToolShelf"));
-    m_markupShelf->setFixedHeight(40);
-    addFloatingShadow(m_markupShelf, 14, 2);
+    m_markupShelf->setFixedHeight(32);
     auto *markupTools = new QHBoxLayout(m_markupShelf);
-    markupTools->setContentsMargins(3, 3, 3, 3);
-    markupTools->setSpacing(2);
+    markupTools->setContentsMargins(0, 0, 0, 0);
+    markupTools->setSpacing(0);
     const QList<ToolDefinition> secondaryTools = {
         {QStringLiteral("highlight"), i18n("Highlight"), QStringLiteral("draw-highlight")},
         {QStringLiteral("callout"), i18n("Callout"), QStringLiteral("comment")},
@@ -1477,15 +1594,16 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_scopeActions = new QWidget(m_floatingControls);
     m_scopeActions->setObjectName(QStringLiteral("redbeamScopeActions"));
-    m_scopeActions->setFixedHeight(40);
-    addFloatingShadow(m_scopeActions, 14, 2);
+    m_scopeActions->setFixedHeight(32);
     auto *scopeActions = new QHBoxLayout(m_scopeActions);
-    scopeActions->setContentsMargins(3, 3, 3, 3);
-    scopeActions->setSpacing(2);
+    scopeActions->setContentsMargins(6, 0, 0, 0);
+    scopeActions->setSpacing(0);
+    addRailDivider(scopeActions, m_scopeActions);
 
     m_addScopeButton = RedbeamDesign::iconButton(QStringLiteral("list-add"), i18n("Add scope"), m_scopeActions);
     m_addScopeButton->setObjectName(QStringLiteral("redbeamAddScopeButton"));
-    m_addScopeButton->setFixedSize(34, 34);
+    m_addScopeButton->setProperty("scopeTool", true);
+    m_addScopeButton->setFixedSize(28, 28);
     connect(m_addScopeButton, &QToolButton::clicked, this, &RedbeamScopeDock::createScope);
     scopeActions->addWidget(m_addScopeButton);
 
@@ -1506,42 +1624,38 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_documentControls = new QWidget(m_floatingControls);
     m_documentControls->setObjectName(QStringLiteral("redbeamDocumentControlRail"));
-    m_documentControls->setFixedHeight(40);
-    addFloatingShadow(m_documentControls, 14, 2);
+    m_documentControls->setFixedHeight(32);
     auto *documentControls = new QHBoxLayout(m_documentControls);
-    documentControls->setContentsMargins(4, 4, 4, 4);
-    documentControls->setSpacing(0);
+    documentControls->setContentsMargins(6, 0, 0, 0);
+    documentControls->setSpacing(2);
+    addRailDivider(documentControls, m_documentControls);
     QToolButton *previousPage = RedbeamDesign::iconButton(QStringLiteral("arrow-left"), i18n("Previous page"), m_documentControls);
-    previousPage->setFixedSize(30, 30);
+    previousPage->setProperty("scopeTool", true);
+    previousPage->setFixedSize(28, 28);
     connect(previousPage, &QToolButton::clicked, this, [this] {
         if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("previous_page"))) action->trigger();
     });
     documentControls->addWidget(previousPage);
-    auto addRailDivider = [](QHBoxLayout *target, QWidget *parent) {
-        auto *divider = new QFrame(parent);
-        divider->setObjectName(QStringLiteral("redbeamRailDivider"));
-        divider->setFrameShape(QFrame::VLine);
-        divider->setFixedSize(1, 22);
-        target->addWidget(divider);
-    };
-    addRailDivider(documentControls, m_documentControls);
     m_pageField = new QSpinBox(m_documentControls);
+    m_pageField->setFont(redbeamMonoFont());
     m_pageField->setObjectName(QStringLiteral("redbeamBottomPageField"));
     m_pageField->setRange(1, 1);
     m_pageField->setKeyboardTracking(false);
-    m_pageField->setFixedWidth(32);
+    m_pageField->setFixedWidth(34);
+    m_pageField->setAlignment(Qt::AlignCenter);
     m_pageField->setAccessibleName(i18n("Page number"));
     connect(m_pageField, &QSpinBox::editingFinished, this, [this] {
         if (m_part) QMetaObject::invokeMethod(m_part, "goToPage", Q_ARG(uint, static_cast<uint>(m_pageField->value())));
     });
     documentControls->addWidget(m_pageField);
     m_pageCountLabel = new QLabel(i18n("of %1", 0), m_documentControls);
+    m_pageCountLabel->setFont(redbeamMonoFont());
     m_pageCountLabel->setObjectName(QStringLiteral("redbeamBottomPageCount"));
     m_pageCountLabel->setProperty("secondary", true);
     documentControls->addWidget(m_pageCountLabel);
-    addRailDivider(documentControls, m_documentControls);
     QToolButton *nextPage = RedbeamDesign::iconButton(QStringLiteral("arrow-right"), i18n("Next page"), m_documentControls);
-    nextPage->setFixedSize(30, 30);
+    nextPage->setProperty("scopeTool", true);
+    nextPage->setFixedSize(28, 28);
     connect(nextPage, &QToolButton::clicked, this, [this] {
         if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("next_page"))) action->trigger();
     });
@@ -1550,17 +1664,16 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_scaleControls = new QWidget(m_floatingControls);
     m_scaleControls->setObjectName(QStringLiteral("redbeamScaleControlRail"));
-    m_scaleControls->setFixedHeight(40);
-    addFloatingShadow(m_scaleControls, 14, 2);
+    m_scaleControls->setFixedHeight(32);
     auto *scaleControls = new QHBoxLayout(m_scaleControls);
-    scaleControls->setContentsMargins(5, 4, 8, 4);
-    scaleControls->setSpacing(3);
+    scaleControls->setContentsMargins(6, 0, 0, 0);
+    scaleControls->setSpacing(0);
+    addRailDivider(scaleControls, m_scaleControls);
     m_scaleButton = RedbeamDesign::textButton(i18n("Scale unset"), m_scaleControls);
     m_scaleButton->setObjectName(QStringLiteral("redbeamBottomScale"));
     m_scaleButton->setIcon(RedbeamIcons::icon(QStringLiteral("ruler"), RedbeamIcons::Role::Default));
     m_scaleButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_scaleButton->setPopupMode(QToolButton::InstantPopup);
-    m_scaleButton->setMinimumWidth(102);
     m_scaleButton->setAccessibleName(i18n("Set drawing scale for the current page"));
     m_scaleMenu = new QMenu(m_scaleButton);
     connect(m_scaleMenu, &QMenu::aboutToShow, this, [this] {
@@ -1581,26 +1694,26 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
 
     m_zoomControls = new QWidget(m_floatingControls);
     m_zoomControls->setObjectName(QStringLiteral("redbeamZoomControlRail"));
-    m_zoomControls->setFixedHeight(40);
-    addFloatingShadow(m_zoomControls, 14, 2);
+    m_zoomControls->setFixedHeight(32);
     auto *zoomControls = new QHBoxLayout(m_zoomControls);
-    zoomControls->setContentsMargins(4, 4, 4, 4);
-    zoomControls->setSpacing(0);
+    zoomControls->setContentsMargins(6, 0, 0, 0);
+    zoomControls->setSpacing(2);
+    addRailDivider(zoomControls, m_zoomControls);
     QToolButton *zoomOut = RedbeamDesign::iconButton(QStringLiteral("minus"), i18n("Zoom out"), m_zoomControls);
-    zoomOut->setFixedSize(30, 30);
+    zoomOut->setProperty("scopeTool", true);
+    zoomOut->setFixedSize(28, 28);
     connect(zoomOut, &QToolButton::clicked, this, [this] {
         if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("view_zoom_out"))) action->trigger();
     });
     zoomControls->addWidget(zoomOut);
-    addRailDivider(zoomControls, m_zoomControls);
     m_zoomLabel = new QLabel(QStringLiteral("100%"), m_zoomControls);
+    m_zoomLabel->setFont(redbeamMonoFont());
     m_zoomLabel->setObjectName(QStringLiteral("redbeamBottomZoom"));
     m_zoomLabel->setAlignment(Qt::AlignCenter);
-    m_zoomLabel->setMinimumWidth(42);
     zoomControls->addWidget(m_zoomLabel);
-    addRailDivider(zoomControls, m_zoomControls);
     QToolButton *zoomIn = RedbeamDesign::iconButton(QStringLiteral("plus"), i18n("Zoom in"), m_zoomControls);
-    zoomIn->setFixedSize(30, 30);
+    zoomIn->setProperty("scopeTool", true);
+    zoomIn->setFixedSize(28, 28);
     connect(zoomIn, &QToolButton::clicked, this, [this] {
         if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("view_zoom_in"))) action->trigger();
     });
@@ -1906,7 +2019,7 @@ void RedbeamScopeDock::rebuildVisibleChips()
         m_activeScopeLayout->addWidget(activeChip, 1);
         QToolButton *chevron = RedbeamDesign::iconButton(QStringLiteral("chevron-down"), i18n("Switch active scope"), m_activeScopeGroup);
         chevron->setObjectName(QStringLiteral("redbeamActiveScopeChevron"));
-        chevron->setFixedSize(28, 32);
+        chevron->setFixedSize(18, 28);
         connect(chevron, &QToolButton::clicked, this, &RedbeamScopeDock::openOverflowMenu);
         m_activeScopeLayout->addWidget(chevron);
     }
@@ -1978,11 +2091,10 @@ void RedbeamScopeDock::updateToolColors()
         break;
     }
     if (m_activeScopeGroup) {
-        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        const bool dark = redbeamDarkThemeActive(this);
         m_activeScopeGroup->setStyleSheet(QStringLiteral(
-            "QWidget#redbeamScopeSelectorRail { background:%1; border:1px solid %2; border-radius:9px; }")
-                                              .arg(dark ? QStringLiteral("#111111") : QStringLiteral("#ffffff"),
-                                                   dark ? QStringLiteral("#3a3a3a") : QStringLiteral("#d0d0cc")));
+            "QWidget#redbeamScopeSelectorRail { background:transparent; border:0; border-radius:8px; }"));
+        Q_UNUSED(dark)
     }
     QColor idleColor = activeColor;
     idleColor.setAlphaF(0.62f);
@@ -1994,12 +2106,12 @@ void RedbeamScopeDock::updateToolColors()
             button->setIcon(RedbeamIcons::icon(iconName, RedbeamIcons::Role::OnAccent));
         } else {
             QIcon stateIcon;
-            stateIcon.addPixmap(RedbeamIcons::icon(iconName, idleColor).pixmap(18, 18), QIcon::Normal, QIcon::Off);
-            stateIcon.addPixmap(RedbeamIcons::icon(iconName, activeColor).pixmap(18, 18), QIcon::Active, QIcon::Off);
-            stateIcon.addPixmap(RedbeamIcons::icon(iconName, RedbeamIcons::Role::Disabled).pixmap(18, 18), QIcon::Disabled, QIcon::Off);
+            stateIcon.addPixmap(RedbeamIcons::icon(iconName, idleColor).pixmap(16, 16), QIcon::Normal, QIcon::Off);
+            stateIcon.addPixmap(RedbeamIcons::icon(iconName, activeColor).pixmap(16, 16), QIcon::Active, QIcon::Off);
+            stateIcon.addPixmap(RedbeamIcons::icon(iconName, RedbeamIcons::Role::Disabled).pixmap(16, 16), QIcon::Disabled, QIcon::Off);
             button->setIcon(stateIcon);
         }
-        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        const bool dark = redbeamDarkThemeActive(this);
         button->setStyleSheet(QStringLiteral(
             "QToolButton { border:0; border-radius:7px; background:transparent; }"
             "QToolButton:hover { background:%2; }"
@@ -2049,6 +2161,12 @@ void RedbeamScopeDock::refreshDocumentControls()
         }
     } else {
         m_zoomLabel->setText(QStringLiteral("—"));
+    }
+    const bool scaleUnset = hasDocument && feetPerPdfPoint <= 0.0;
+    if (m_scaleButton->property("scaleUnset").toBool() != scaleUnset) {
+        m_scaleButton->setProperty("scaleUnset", scaleUnset);
+        m_scaleButton->style()->unpolish(m_scaleButton);
+        m_scaleButton->style()->polish(m_scaleButton);
     }
     m_scaleButton->setText(redbeamScaleDisplayLabel(feetPerPdfPoint));
 }
@@ -2257,6 +2375,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     estimateListHeader->setContentsMargins(0, 0, 0, 0);
     auto *estimateListTitle = new QLabel(i18n("Estimates"), m_estimateListPage);
     estimateListTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(estimateListTitle);
     estimateListHeader->addWidget(estimateListTitle);
     estimateListHeader->addStretch();
     QToolButton *newEstimate = RedbeamDesign::iconButton(QStringLiteral("list-add"), i18n("New estimate"), m_estimateListPage);
@@ -2341,6 +2460,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
 
     auto *pinnedTitle = new QLabel(i18n("Pinned"), m_estimateOverviewPage);
     pinnedTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(pinnedTitle);
     overviewLayout->addWidget(pinnedTitle);
     m_estimateFileList = new QListWidget(m_estimateOverviewPage);
     m_estimateFileList->setObjectName(QStringLiteral("redbeamEstimatePinnedFiles"));
@@ -2353,6 +2473,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     scopeHeader->setContentsMargins(0, 4, 0, 0);
     auto *scopeTitle = new QLabel(i18n("Scopes"), m_estimateOverviewPage);
     scopeTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(scopeTitle);
     scopeHeader->addWidget(scopeTitle);
     scopeHeader->addStretch();
     QToolButton *newScope = RedbeamDesign::iconButton(QStringLiteral("list-add"), i18n("Add scope"), m_estimateOverviewPage);
@@ -2431,7 +2552,13 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     m_estimateBreadcrumb = new MiddleElideLabel(i18n("Estimates"), m_estimateScopePage);
     m_estimateBreadcrumb->setObjectName(QStringLiteral("redbeamEstimateBreadcrumb"));
     m_estimateBreadcrumb->setProperty("secondary", true);
-    scopePageLayout->addWidget(m_estimateBreadcrumb);
+    // Breadcrumb sits at 14px from the panel edge and 10px from the top
+    // (page margins are 10/8); the label paints through contentsRect(), so
+    // the extra inset lives on a wrapper layout rather than QSS padding.
+    auto *crumbRow = new QHBoxLayout;
+    crumbRow->setContentsMargins(4, 2, 4, 0);
+    crumbRow->addWidget(m_estimateBreadcrumb);
+    scopePageLayout->addLayout(crumbRow);
 
     m_estimateScopeIdentity = new QFrame(m_estimateScopePage);
     m_estimateScopeIdentity->setObjectName(QStringLiteral("redbeamEstimateScopeIdentity"));
@@ -2483,7 +2610,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     scopeBody->setObjectName(QStringLiteral("redbeamEstimateScopeBody"));
     auto *scopeBodyLayout = new QVBoxLayout(scopeBody);
     scopeBodyLayout->setContentsMargins(0, 0, 0, 0);
-    scopeBodyLayout->setSpacing(8);
+    scopeBodyLayout->setSpacing(10);
 
     auto section = [scopeBody](const QString &objectName) {
         auto *frame = new QFrame(scopeBody);
@@ -2506,6 +2633,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     definitionHeader->addWidget(definitionIcon);
     auto *definitionTitle = new QLabel(i18n("Scope definition"), m_scopeDefinitionSection);
     definitionTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(definitionTitle);
     definitionHeader->addWidget(definitionTitle);
     definitionHeader->addStretch();
     m_scopeDefinitionState = new QLabel(i18n("Inline"), m_scopeDefinitionSection);
@@ -2534,6 +2662,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     quantityHeader->addWidget(quantityIcon);
     auto *quantityTitle = new QLabel(i18n("Scope quantities"), m_scopeQuantitySection);
     quantityTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(quantityTitle);
     quantityHeader->addWidget(quantityTitle);
     quantityHeader->addStretch();
     quantityLayout->addLayout(quantityHeader);
@@ -2555,6 +2684,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     groupingRow->addWidget(markupIcon);
     auto *openMarkupsTitle = new QLabel(i18n("Open markups"), m_scopeMarkupSection);
     openMarkupsTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(openMarkupsTitle);
     groupingRow->addWidget(openMarkupsTitle);
     groupingRow->addStretch();
     m_scopeMarkupGrouping = new QComboBox(m_scopeMarkupSection);
@@ -2582,6 +2712,7 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     outputHeader->addWidget(outputIcon);
     auto *outputTitle = new QLabel(i18n("Outputs"), m_scopeOutputSection);
     outputTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(outputTitle);
     outputHeader->addWidget(outputTitle);
     outputHeader->addStretch();
     outputLayout->addLayout(outputHeader);
@@ -2648,30 +2779,32 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     m_tabs->setTabIcon(0, RedbeamIcons::icon(QStringLiteral("comment")));
     m_tabs->setCurrentIndex(1);
 
-    auto *rightHeaderActions = new QWidget(m_tabs);
-    rightHeaderActions->setObjectName(QStringLiteral("redbeamRightHeaderActions"));
-    auto *rightHeaderLayout = new QHBoxLayout(rightHeaderActions);
-    rightHeaderLayout->setContentsMargins(0, 0, 8, 0);
-    rightHeaderLayout->setSpacing(2);
-    QToolButton *collapse = RedbeamDesign::iconButton(QStringLiteral("right-sidebar"), i18n("Collapse right workspace"), rightHeaderActions);
-    connect(collapse, &QToolButton::clicked, this, &RedbeamRightWorkspace::collapseRequested);
-    rightHeaderLayout->addWidget(collapse);
-    m_tabs->setCornerWidget(rightHeaderActions, Qt::TopRightCorner);
+    // Chat is retired for now; the panel opens directly on Estimates with the
+    // breadcrumb as its first row. Re-enable via the advanced.chatEnabled
+    // setting. The collapse toggle lives in the title bar.
+    const bool chatEnabled = RedbeamSettingsService::instance()->value(QStringLiteral("advanced.chatEnabled")).toBool();
+    if (!chatEnabled) {
+        m_tabs->removeTab(0);
+        m_tabs->setCurrentIndex(0);
+        m_tabs->tabBar()->setVisible(false);
+    }
 
-    auto *providers = RedbeamProviderManager::instance();
-    connect(providers, &RedbeamProviderManager::activeProviderChanged, this, [this](const QString &providerId) {
-        m_providerStatus->setText(providerDisplayName(providerId) + QStringLiteral(" · ") + i18n("Checking"));
-    });
-    connect(providers, &RedbeamProviderManager::authenticationChanged, this, [this](RedbeamProviderAuthState state, const QString &message) {
-        m_providerStatus->setText(providerDisplayName(RedbeamProviderManager::instance()->activeProviderId()) + QStringLiteral(" · ") + authStateText(state));
-        m_providerStatus->setToolTip(message);
-    });
-    connect(providers, &RedbeamProviderManager::turnDelta, this, &RedbeamRightWorkspace::providerTurnDelta);
-    connect(providers, &RedbeamProviderManager::turnCompleted, this, &RedbeamRightWorkspace::providerTurnCompleted);
-    connect(providers, &RedbeamProviderManager::turnFailed, this, &RedbeamRightWorkspace::providerTurnFailed);
-    connect(providers, &RedbeamProviderManager::toolCallCompleted, this, &RedbeamRightWorkspace::providerToolCallCompleted);
-    providers->start();
-    providers->refreshAuthentication();
+    if (chatEnabled) {
+        auto *providers = RedbeamProviderManager::instance();
+        connect(providers, &RedbeamProviderManager::activeProviderChanged, this, [this](const QString &providerId) {
+            m_providerStatus->setText(providerDisplayName(providerId) + QStringLiteral(" · ") + i18n("Checking"));
+        });
+        connect(providers, &RedbeamProviderManager::authenticationChanged, this, [this](RedbeamProviderAuthState state, const QString &message) {
+            m_providerStatus->setText(providerDisplayName(RedbeamProviderManager::instance()->activeProviderId()) + QStringLiteral(" · ") + authStateText(state));
+            m_providerStatus->setToolTip(message);
+        });
+        connect(providers, &RedbeamProviderManager::turnDelta, this, &RedbeamRightWorkspace::providerTurnDelta);
+        connect(providers, &RedbeamProviderManager::turnCompleted, this, &RedbeamRightWorkspace::providerTurnCompleted);
+        connect(providers, &RedbeamProviderManager::turnFailed, this, &RedbeamRightWorkspace::providerTurnFailed);
+        connect(providers, &RedbeamProviderManager::toolCallCompleted, this, &RedbeamRightWorkspace::providerToolCallCompleted);
+        providers->start();
+        providers->refreshAuthentication();
+    }
 }
 
 void RedbeamRightWorkspace::setSession(RedbeamProjectSession *session)
@@ -3042,23 +3175,24 @@ void RedbeamRightWorkspace::refreshEstimateScope()
                                          humanizedLabel(scope.value(QStringLiteral("scopeType")).toString()),
                                          i18np("%1 markup", "%1 markups", markupCount)));
     if (m_estimateBreadcrumb) {
-        const QString fullBreadcrumb = i18n("Estimates  /  %1  /  %2",
+        const QString fullBreadcrumb = i18n("Estimates  ›  %1  ›  %2",
                                              m_openEstimateName,
                                              scope.value(QStringLiteral("label")).toString());
         static_cast<MiddleElideLabel *>(m_estimateBreadcrumb)->setFullText(fullBreadcrumb);
     }
     const QColor scopeColor(scope.value(QStringLiteral("color")).toString());
     const QColor resolvedScopeColor = scopeColor.isValid() ? scopeColor : QColor(QStringLiteral("#ff4d3d"));
-    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    const bool dark = redbeamDarkThemeActive(this);
     if (m_estimateScopeIdentity) {
         m_estimateScopeIdentity->setStyleSheet(QStringLiteral(
-            "QFrame#redbeamEstimateScopeIdentity { background:%1; border:1px solid %2; border-radius:0; }")
-                                                   .arg(dark ? QStringLiteral("#111111") : QStringLiteral("#ffffff"),
-                                                        dark ? QStringLiteral("#2a2a2a") : QStringLiteral("#d0d0cc")));
+            "QFrame#redbeamEstimateScopeIdentity { background:%1; border:1px solid %2; border-radius:8px; }")
+                                                   .arg(dark ? QStringLiteral("#1d2025") : QStringLiteral("#ffffff"),
+                                                        dark ? QStringLiteral("#24272d") : QStringLiteral("#e4e6ea")));
     }
     if (m_estimateScopeColorStrip) {
-        m_estimateScopeColorStrip->setStyleSheet(QStringLiteral("background:%1; border:0;")
-                                                     .arg(resolvedScopeColor.name(QColor::HexRgb)));
+        // The scope color reads from the 10px identity dot; a colored edge
+        // strip would fight the card's rounded hairline border.
+        m_estimateScopeColorStrip->setStyleSheet(QStringLiteral("background:transparent; border:0;"));
     }
     if (m_estimateScopeColorDot) {
         m_estimateScopeColorDot->setStyleSheet(QStringLiteral("background:%1; border-radius:5px;")
@@ -3066,10 +3200,9 @@ void RedbeamRightWorkspace::refreshEstimateScope()
     }
     if (m_takeOffButton) {
         m_takeOffButton->setStyleSheet(QStringLiteral(
-            "QToolButton { color:#050505; border:1px solid %1; background:%1; padding:0 10px; font-weight:600; }"
-            "QToolButton:hover { background:%2; border-color:%2; color:#050505; }")
-                                           .arg(resolvedScopeColor.name(QColor::HexRgb), resolvedScopeColor.name(QColor::HexRgb)));
-        m_takeOffButton->setIcon(RedbeamIcons::icon(QStringLiteral("crosshair"), QColor(QStringLiteral("#050505"))));
+            "QToolButton { color:#ffffff; border:0; background:#F0464F; border-radius:7px; padding:0 12px; min-height:28px; max-height:28px; font-size:12px; font-weight:600; }"
+            "QToolButton:hover { background:#FF5A63; color:#ffffff; }"));
+        m_takeOffButton->setIcon(RedbeamIcons::icon(QStringLiteral("crosshair"), QColor(QStringLiteral("#FFFFFF"))));
     }
 
     rebuildScopeDefinitionEditor(scope);
@@ -3132,10 +3265,33 @@ void RedbeamRightWorkspace::refreshEstimateScope()
                        && liveStatus.value(QStringLiteral("hasMarkedPages")).toBool()) {
                 const QString blockerMessage = liveStatus.value(QStringLiteral("message")).toString();
                 if (!blockerMessage.isEmpty()) {
-                    addInactiveListItem(m_scopeQuantityList, blockerMessage);
-                    if (QListWidgetItem *blockerItem = m_scopeQuantityList->item(m_scopeQuantityList->count() - 1)) {
-                        blockerItem->setToolTip(blockerMessage);
+                    auto *item = new QListWidgetItem(m_scopeQuantityList);
+                    item->setFlags(Qt::ItemIsEnabled);
+                    auto *row = new QWidget(m_scopeQuantityList);
+                    row->setObjectName(QStringLiteral("redbeamQuantityBlocker"));
+                    auto *blockerLayout = new QHBoxLayout(row);
+                    blockerLayout->setContentsMargins(10, 8, 10, 8);
+                    blockerLayout->setSpacing(8);
+                    auto *icon = new QLabel(row);
+                    icon->setPixmap(RedbeamIcons::icon(QStringLiteral("flag"), QColor(QStringLiteral("#F2B33D"))).pixmap(14, 14));
+                    blockerLayout->addWidget(icon, 0, Qt::AlignTop);
+                    auto *text = new QLabel(blockerMessage, row);
+                    text->setWordWrap(true);
+                    text->setObjectName(QStringLiteral("redbeamQuantityBlockerText"));
+                    blockerLayout->addWidget(text, 1);
+                    if (blockerMessage.contains(QLatin1String("scale"), Qt::CaseInsensitive)) {
+                        auto *fix = new QToolButton(row);
+                        fix->setObjectName(QStringLiteral("redbeamQuantityBlockerAction"));
+                        fix->setText(i18n("Set scale"));
+                        fix->setCursor(Qt::PointingHandCursor);
+                        connect(fix, &QToolButton::clicked, this, [this] {
+                            if (!m_part) return;
+                            if (QAction *action = m_part->actionCollection()->action(QStringLiteral("redbeam_manual_calibration"))) action->trigger();
+                        });
+                        blockerLayout->addWidget(fix, 0, Qt::AlignTop);
                     }
+                    item->setSizeHint(QSize(10, qMax(46, row->sizeHint().height())));
+                    m_scopeQuantityList->setItemWidget(item, row);
                     quantitiesAdded = true;
                 }
             }
@@ -3353,7 +3509,7 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         valueInput->setDecimals(3);
         valueInput->setRange(0.0, 1000000.0);
         valueInput->setSingleStep(0.25);
-        valueInput->setFixedWidth(86);
+        valueInput->setFixedWidth(68);
         bool hasValue = false;
         const double currentValue = specifications.value(valueKey).toVariant().toString().toDouble(&hasValue);
         if (!allowZero) valueInput->setSpecialValueText(QStringLiteral("—"));
@@ -3363,7 +3519,7 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         unitCombo->setObjectName(QStringLiteral("redbeamScope%1UnitDropdown").arg(scopeControlSuffix(valueKey)));
         unitCombo->setProperty("scopeDefinitionControl", true);
         unitCombo->setAccessibleName(i18n("%1 unit", labelText));
-        unitCombo->setFixedWidth(66);
+        unitCombo->setFixedWidth(56);
         const QStringList units = {QStringLiteral("in"), QStringLiteral("ft"), QStringLiteral("mm"), QStringLiteral("cm"), QStringLiteral("m")};
         for (const QString &unit : units) unitCombo->addItem(unit, unit);
         QString currentUnit = specifications.value(unitKey).toString();
@@ -3403,14 +3559,14 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         valueInput->setDecimals(3);
         valueInput->setRange(0.0, 1000000.0);
         valueInput->setSpecialValueText(QStringLiteral("—"));
-        valueInput->setFixedWidth(86);
+        valueInput->setFixedWidth(68);
         bool hasValue = false;
         const double currentValue = specifications.value(valueKey).toVariant().toString().toDouble(&hasValue);
         valueInput->setValue(hasValue ? currentValue : 0.0);
         layout->addWidget(valueInput);
         auto *unit = new QLabel(i18n("in"), control);
         unit->setObjectName(QStringLiteral("redbeamScopeFixedUnit"));
-        unit->setFixedWidth(66);
+        unit->setFixedWidth(56);
         unit->setAlignment(Qt::AlignCenter);
         unit->setToolTip(i18n("This existing field is stored in inches."));
         layout->addWidget(unit);
@@ -3424,9 +3580,9 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         addRow(labelText, control, QStringLiteral("redbeamScope%1Row").arg(scopeControlSuffix(valueKey)));
     };
 
-    auto addSwitch = [this, &addRow, &specifications, scopeColor](const QString &labelText,
-                                                                 const QString &parameter,
-                                                                 bool defaultValue = false) {
+    auto addSwitch = [this, &addRow, &specifications](const QString &labelText,
+                                                      const QString &parameter,
+                                                      bool defaultValue = false) {
         auto *control = new QWidget(m_scopeDefinitionEditor);
         auto *layout = new QHBoxLayout(control);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -3435,10 +3591,13 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         state->setObjectName(QStringLiteral("redbeamScope%1State").arg(scopeControlSuffix(parameter)));
         state->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         state->setMinimumWidth(24);
+        state->setProperty("secondary", true);
+        QFont stateFont = state->font();
+        stateFont.setPixelSize(10);
+        state->setFont(stateFont);
         auto *toggle = new InlineScopeSwitch(control);
         toggle->setObjectName(QStringLiteral("redbeamScope%1Switch").arg(scopeControlSuffix(parameter)));
         toggle->setAccessibleName(labelText);
-        toggle->setAccentColor(scopeColor);
         toggle->setChecked(scopeBoolean(specifications, parameter, defaultValue));
         state->setText(toggle->isChecked() ? i18n("On") : i18n("Off"));
         layout->addWidget(state);
@@ -3466,10 +3625,13 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         auto *state = new QLabel(control);
         state->setMinimumWidth(24);
         state->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        state->setProperty("secondary", true);
+        QFont stateFont = state->font();
+        stateFont.setPixelSize(10);
+        state->setFont(stateFont);
         auto *toggle = new InlineScopeSwitch(control);
         toggle->setObjectName(QStringLiteral("redbeamScopeFullPanelsOnlySwitch"));
         toggle->setAccessibleName(i18n("Full panels only"));
-        toggle->setAccentColor(scopeColor);
         toggle->setChecked(specifications.value(QStringLiteral("panelGranularity")).toString().toLower() != QLatin1String("half"));
         state->setText(toggle->isChecked() ? i18n("On") : i18n("Off"));
         layout->addWidget(state);
@@ -3563,14 +3725,17 @@ void RedbeamRightWorkspace::rebuildScopeMarkupList()
         groups[key].append(markup);
     }
 
+    const bool darkMarkups = redbeamDarkThemeActive(this);
     for (auto it = groups.constBegin(); it != groups.constEnd(); ++it) {
         auto *heading = new QListWidgetItem(i18np("%2  —  %1 markup", "%2  —  %1 markups", it.value().size(), it.key()),
                                             m_scopeMarkupList);
         heading->setFlags(Qt::ItemIsEnabled);
         QFont headingFont = heading->font();
-        headingFont.setBold(true);
+        headingFont.setPixelSize(11);
+        headingFont.setWeight(QFont::DemiBold);
         heading->setFont(headingFont);
-        heading->setSizeHint(QSize(heading->sizeHint().width(), 28));
+        heading->setForeground(QColor(darkMarkups ? QStringLiteral("#9BA1AA") : QStringLiteral("#5A6069")));
+        heading->setSizeHint(QSize(heading->sizeHint().width(), 26));
 
         for (const QJsonObject &markup : it.value()) {
             const QString relativePath = markup.value(QStringLiteral("relativePath")).toString();
@@ -3586,10 +3751,24 @@ void RedbeamRightWorkspace::rebuildScopeMarkupList()
             const QString label = grouping == QLatin1String("type")
                 ? i18n("Page %1 · %2", pageNumber, QFileInfo(relativePath).fileName())
                 : type;
-            auto *item = new QListWidgetItem(RedbeamIcons::icon(iconName), label, m_scopeMarkupList);
+            const QJsonObject content = markup.value(QStringLiteral("content")).toObject();
+            QString measurement = content.value(QStringLiteral("measurement")).toString();
+            if (measurement.isEmpty()) {
+                static const QRegularExpression measurePattern(QStringLiteral(":\\s*([0-9][0-9,.]*\\s*(?:SF|LF|EA|FT|IN)\\b)"), QRegularExpression::CaseInsensitiveOption);
+                const QStringList contentKeys{QStringLiteral("text"), QStringLiteral("contents"), QStringLiteral("label")};
+                for (const QString &key : contentKeys) {
+                    const auto match = measurePattern.match(content.value(key).toString());
+                    if (match.hasMatch()) {
+                        measurement = match.captured(1).toUpper();
+                        break;
+                    }
+                }
+            }
+            const QString rowText = measurement.isEmpty() ? label : i18n("%1  \u00b7  %2", label, measurement);
+            auto *item = new QListWidgetItem(RedbeamIcons::icon(iconName), rowText, m_scopeMarkupList);
             item->setData(Qt::UserRole, markup.value(QStringLiteral("id")).toString());
             item->setToolTip(QDir::toNativeSeparators(relativePath));
-            item->setSizeHint(QSize(item->sizeHint().width(), 30));
+            item->setSizeHint(QSize(item->sizeHint().width(), 28));
         }
     }
     fitDetailList(m_scopeMarkupList, 1080);

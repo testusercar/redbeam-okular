@@ -76,8 +76,15 @@ ThumbnailsBox::ThumbnailsBox(QWidget *parent)
     auto *headerLayout = new QHBoxLayout(header);
     headerLayout->setContentsMargins(10, 7, 7, 7);
     headerLayout->setSpacing(4);
-    auto *title = new QLabel(i18n("Pages"), header);
+    auto *title = new QLabel(i18n("Pages").toUpper(), header);
     title->setObjectName(QStringLiteral("redbeamPagesTitle"));
+    {
+        // Section headers are uppercase micro-labels with +0.8px tracking;
+        // stylesheets cannot express letter-spacing, so set it on the font.
+        QFont sectionFont = title->font();
+        sectionFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
+        title->setFont(sectionFont);
+    }
     headerLayout->addWidget(title, 1);
     auto *thumbnailMode = new QToolButton(header);
     thumbnailMode->setObjectName(QStringLiteral("redbeamPagesThumbnailMode"));

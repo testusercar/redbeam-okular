@@ -67,15 +67,15 @@ protected:
         Q_UNUSED(event)
         QPainter painter(this);
         const bool dark = palette().color(QPalette::Window).lightness() < 128;
-        painter.fillRect(rect(), dark ? QColor(QStringLiteral("#050505")) : QColor(QStringLiteral("#FBFBFA")));
-        painter.fillRect(QRect(width() - 1, 0, 1, height()), dark ? QColor(QStringLiteral("#2A2A2A")) : QColor(QStringLiteral("#D0D0CC")));
+        painter.fillRect(rect(), dark ? QColor(QStringLiteral("#101114")) : QColor(QStringLiteral("#FBFBFC")));
+        painter.fillRect(QRect(width() - 1, 0, 1, height()), dark ? QColor(QStringLiteral("#24272D")) : QColor(QStringLiteral("#E4E6EA")));
         const int hovered = underMouse() ? tabAt(mapFromGlobal(QCursor::pos())) : -1;
         for (int index = 0; index < count(); ++index) {
             const QRect tab = tabRect(index);
             if (index == currentIndex()) {
-                painter.fillRect(tab, dark ? QColor(QStringLiteral("#202020")) : QColor(QStringLiteral("#DEDEDA")));
+                painter.fillRect(tab, dark ? QColor(QStringLiteral("#292D34")) : QColor(QStringLiteral("#E1E3E8")));
             } else if (index == hovered) {
-                painter.fillRect(tab, dark ? QColor(QStringLiteral("#181818")) : QColor(QStringLiteral("#E8E8E5")));
+                painter.fillRect(tab, dark ? QColor(QStringLiteral("#22252B")) : QColor(QStringLiteral("#E9EAEE")));
             }
             QRect iconRect(0, 0, 18, 18);
             iconRect.moveCenter(tab.center());
