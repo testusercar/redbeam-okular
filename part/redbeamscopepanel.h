@@ -87,6 +87,10 @@ public:
     void setDocumentPath(const QString &documentPath);
     QString activeScopeId() const;
     QJsonObject scopeCalculationStatus(const QString &scopeId) const;
+    // Specification fields this scope's product type needs before it can calculate. Dimensional
+    // defaults are deliberately blank -- guessing a panel size would produce confident, wrong
+    // quantities -- so callers that create scopes should surface these immediately.
+    QStringList missingRequiredSpecifications(const QString &scopeId) const;
     QString autosaveSuppressionReason() const;
     static bool isAreaTakeoffConversionCandidate(const Okular::Annotation *annotation);
     QString areaTakeoffConversionUnavailableReason(const Okular::Annotation *annotation) const;

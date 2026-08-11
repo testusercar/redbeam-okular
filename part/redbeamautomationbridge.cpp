@@ -56,6 +56,7 @@
 #include <QPainter>
 #include <QPair>
 #include <QPixmap>
+#include <QPointF>
 #include <QMouseEvent>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -367,6 +368,55 @@ static double polygonAreaPdfPointsSquared(const QList<Okular::NormalizedPoint> &
         twiceArea += (a.x * pageWidth) * (b.y * pageHeight) - (b.x * pageWidth) * (a.y * pageHeight);
     }
     return qAbs(twiceArea) / 2.0;
+}
+
+// True when the outline crosses itself. A bow-tie encloses real area, but its shoelace sum
+// cancels to zero, so it is rejected by the same test as a genuinely collinear polygon --
+// callers need to be told which of the two they actually sent.
+static bool polygonSelfIntersects(const QList<Okular::NormalizedPoint> &points, double pageWidth, double pageHeight)
+{
+    // Collapse repeated vertices first. Duplicates are legitimate input, but the zero-length
+    // edges they create leave two real edges sharing a vertex without being adjacent by index,
+    // which a naive crossing test reports as an intersection.
+    QList<QPointF> vertices;
+    vertices.reserve(points.count());
+    for (const Okular::NormalizedPoint &point : points) {
+        const QPointF scaled(point.x * pageWidth, point.y * pageHeight);
+        if (vertices.isEmpty() || !qFuzzyCompare(vertices.last().x() + 1.0, scaled.x() + 1.0) || !qFuzzyCompare(vertices.last().y() + 1.0, scaled.y() + 1.0)) {
+            vertices.append(scaled);
+        }
+    }
+    while (vertices.count() > 1 && qFuzzyCompare(vertices.first().x() + 1.0, vertices.last().x() + 1.0) && qFuzzyCompare(vertices.first().y() + 1.0, vertices.last().y() + 1.0)) {
+        vertices.removeLast();
+    }
+
+    const int count = vertices.count();
+    if (count < 4) {
+        return false;
+    }
+    const auto cross = [](const QPointF &o, const QPointF &a, const QPointF &b) {
+        return (a.x() - o.x()) * (b.y() - o.y()) - (a.y() - o.y()) * (b.x() - o.x());
+    };
+    for (int i = 0; i < count; ++i) {
+        for (int j = i + 1; j < count; ++j) {
+            // Skip edges that share a vertex; they touch by construction, not by crossing.
+            if (j == i + 1 || (i == 0 && j == count - 1)) {
+                continue;
+            }
+            const QPointF p1 = vertices.at(i), p2 = vertices.at((i + 1) % count);
+            const QPointF q1 = vertices.at(j), q2 = vertices.at((j + 1) % count);
+            const double d1 = cross(p1, p2, q1);
+            const double d2 = cross(p1, p2, q2);
+            const double d3 = cross(q1, q2, p1);
+            const double d4 = cross(q1, q2, p2);
+            // Strictly opposite signs on both segments means a proper crossing through the
+            // interior. A zero keeps it a touch, which a simple polygon is allowed to have.
+            if (d1 * d2 < 0.0 && d3 * d4 < 0.0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static QString areaContents(double areaPdfPointsSquared, bool cutout, double scale)
@@ -1964,6 +2014,16 @@ QJsonObject RedbeamAutomationBridge::invokeUiAction(const QJsonObject &params)
         if (auto *button = qobject_cast<QAbstractButton *>(widget)) {
             QTimer::singleShot(0, button, &QAbstractButton::click);
             invoked = true;
+        } else {
+            // Custom row widgets (scope picker, menu rows) handle raw mouse
+            // events; synthesize a click for them.
+            const QPoint local = widget->rect().center();
+            const QPoint global = widget->mapToGlobal(local);
+            QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(widget, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(widget, &release);
+            invoked = true;
         }
     } else if (operation == QLatin1String("set_index")) {
         const int index = params.value(QStringLiteral("index")).toInt(-1);
@@ -2050,7 +2110,7 @@ QJsonObject RedbeamAutomationBridge::invokeUiAction(const QJsonObject &params)
                                             QStringLiteral("No visible tree row exactly matched the requested text."));
             }
         }
-    } else if (operation == QLatin1String("activate_path")) {
+    } else if (operation == QLatin1String("activate_path") || operation == QLatin1String("double_click_path")) {
         const QString requestedPath = QDir::cleanPath(QDir::fromNativeSeparators(params.value(QStringLiteral("text")).toString().trimmed()));
         if (auto *tree = qobject_cast<QTreeView *>(widget); tree && !requestedPath.isEmpty() && tree->model()) {
             auto *proxy = qobject_cast<QSortFilterProxyModel *>(tree->model());
@@ -2078,7 +2138,10 @@ QJsonObject RedbeamAutomationBridge::invokeUiAction(const QJsonObject &params)
                     }
                     tree->setCurrentIndex(match);
                     tree->scrollTo(match, QAbstractItemView::PositionAtCenter);
-                    QMetaObject::invokeMethod(tree, "activated", Qt::DirectConnection, Q_ARG(QModelIndex, match));
+                    QMetaObject::invokeMethod(tree,
+                                              operation == QLatin1String("double_click_path") ? "doubleClicked" : "activated",
+                                              Qt::DirectConnection,
+                                              Q_ARG(QModelIndex, match));
                     invoked = true;
                 }
             }
@@ -2525,6 +2588,18 @@ QJsonObject RedbeamAutomationBridge::createScope(const QJsonObject &params)
     object[QStringLiteral("ok")] = true;
     object[QStringLiteral("scope")] = redbeamScopeToJson(scope, m_part->m_document);
     object[QStringLiteral("scopes")] = listScopes().value(QStringLiteral("scopes"));
+
+    // Dimensional specifications ship blank on purpose: a guessed panel or profile size would
+    // produce confident, wrong quantities. Report what still has to be supplied so a remote
+    // caller does not discover the scope is unusable only when it later fails to calculate.
+    if (m_part->m_redbeamScopePanel) {
+        const QStringList missing = m_part->m_redbeamScopePanel->missingRequiredSpecifications(scope.id);
+        object[QStringLiteral("readyToCalculate")] = missing.isEmpty();
+        if (!missing.isEmpty()) {
+            object[QStringLiteral("requiredSpecifications")] = QJsonArray::fromStringList(missing);
+            object[QStringLiteral("message")] = QStringLiteral("Scope created. Set %1 with update_scope before it can calculate.").arg(missing.join(QStringLiteral(", ")));
+        }
+    }
     return object;
 }
 
@@ -2586,12 +2661,22 @@ QJsonObject RedbeamAutomationBridge::updateScope(const QJsonObject &params)
         }
     }
 
+    QStringList unrecognisedParameters;
     if (params.contains(QStringLiteral("parameters"))) {
         const QJsonObject parameters = params.value(QStringLiteral("parameters")).toObject();
         if (params.value(QStringLiteral("replaceParameters")).toBool(false)) {
             scope.parameters = RedbeamScopeStore::defaultParametersForType(scope.type);
         }
+        // A key that neither this product type defines nor this scope already carries has no
+        // effect on any quantity -- sending panelWidth to a Planks scope, say. Storing it and
+        // returning ok reads as success, so name it back to the caller instead. It is still
+        // stored, because a newer client may legitimately carry keys this build predates.
+        const QJsonObject recognised = RedbeamScopeStore::defaultParametersForType(scope.type);
+        const QJsonObject existing = scope.parameters;
         for (auto it = parameters.begin(); it != parameters.end(); ++it) {
+            if (!recognised.contains(it.key()) && !existing.contains(it.key())) {
+                unrecognisedParameters.append(it.key());
+            }
             scope.parameters[it.key()] = it.value();
         }
     }
@@ -2605,6 +2690,17 @@ QJsonObject RedbeamAutomationBridge::updateScope(const QJsonObject &params)
     object[QStringLiteral("ok")] = ok;
     object[QStringLiteral("scope")] = redbeamScopeToJson(scope, m_part->m_document);
     object[QStringLiteral("scopes")] = listScopes().value(QStringLiteral("scopes"));
+    if (!unrecognisedParameters.isEmpty()) {
+        unrecognisedParameters.sort();
+        object[QStringLiteral("unrecognizedParameters")] = QJsonArray::fromStringList(unrecognisedParameters);
+    }
+    if (ok && m_part->m_redbeamScopePanel) {
+        const QStringList missing = m_part->m_redbeamScopePanel->missingRequiredSpecifications(scope.id);
+        object[QStringLiteral("readyToCalculate")] = missing.isEmpty();
+        if (!missing.isEmpty()) {
+            object[QStringLiteral("requiredSpecifications")] = QJsonArray::fromStringList(missing);
+        }
+    }
     return object;
 }
 
@@ -2756,8 +2852,14 @@ QJsonObject RedbeamAutomationBridge::createArea(const QJsonObject &params, bool 
     const double pageWidthPdfPoints = scaleContext.isValid() ? scaleContext.pageWidthPdfPoints : page->width();
     const double pageHeightPdfPoints = scaleContext.isValid() ? scaleContext.pageHeightPdfPoints : page->height();
     const double areaPdf = polygonAreaPdfPointsSquared(points, pageWidthPdfPoints, pageHeightPdfPoints);
+    // Check crossing before area: when the lobes of a self-intersecting outline are unequal the
+    // shoelace sum is non-zero, so it would otherwise pass silently with a wrong quantity.
+    if (polygonSelfIntersects(points, pageWidthPdfPoints, pageHeightPdfPoints)) {
+        return redbeamBridgeFailure(QStringLiteral("self_intersecting_geometry"),
+                                    QStringLiteral("The outline crosses itself, so its enclosed area is ambiguous. Reorder the points into a simple, non-crossing boundary, or draw the lobes as separate markups."));
+    }
     if (!std::isfinite(areaPdf) || areaPdf <= 0.0) {
-        return redbeamBridgeFailure(QStringLiteral("degenerate_geometry"), QStringLiteral("The supplied points do not form a non-zero area."));
+        return redbeamBridgeFailure(QStringLiteral("degenerate_geometry"), QStringLiteral("The supplied points are collinear or coincident, so they enclose no area."));
     }
 
     const double scale = feetPerPdfPoint(m_part->m_document, m_part->realUrl().toDisplayString(QUrl::PreferLocalFile), pageIndex);

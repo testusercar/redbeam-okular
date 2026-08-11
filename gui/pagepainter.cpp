@@ -146,10 +146,61 @@ static QString redbeamAnnotationMeasurementLabel(const Okular::Annotation *annot
     return contents;
 }
 
-static void redbeamDrawMeasurementLabel(QPainter *painter, const QPainterPath &path, const QString &label)
+// Nudge a label box off any box already placed on this page. Coincident anchors are common
+// and legitimate -- a cutout centred in its area has the same bounding-box centre as the area
+// -- and without this an opaque label chip silently hides the one underneath it.
+static QRectF redbeamResolveLabelCollision(const QRectF &preferred, const QPainterPath &path, const QList<QRectF> &placed)
+{
+    const auto collides = [&placed](const QRectF &candidate) {
+        for (const QRectF &taken : placed) {
+            if (candidate.intersects(taken)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (!collides(preferred)) {
+        return preferred;
+    }
+
+    // Ladder outwards from the anchor, preferring placements whose centre still lies inside
+    // the shape so the label keeps reading as belonging to it.
+    const double step = preferred.height() + 3.0;
+    QRectF firstFree;
+    bool haveFirstFree = false;
+    for (int rung = 1; rung <= 12; ++rung) {
+        for (const double direction : {-1.0, 1.0}) {
+            const QRectF candidate = preferred.translated(0.0, direction * rung * step);
+            if (collides(candidate)) {
+                continue;
+            }
+            if (path.contains(candidate.center())) {
+                return candidate;
+            }
+            if (!haveFirstFree) {
+                firstFree = candidate;
+                haveFirstFree = true;
+            }
+        }
+    }
+    return haveFirstFree ? firstFree : preferred;
+}
+
+static void redbeamDrawMeasurementLabel(QPainter *painter, const QPainterPath &path, const QString &label, QList<QRectF> *placedBoxes = nullptr)
 {
     if (!painter || path.isEmpty() || label.isEmpty()) {
         return;
+    }
+
+    // A trailing warning sentinel means the area still needs a pattern
+    // direction; render it as a small amber glyph instead of literal text.
+    QString displayLabel = label;
+    bool needsOrientation = false;
+    if (displayLabel.endsWith(QStringLiteral(" ⚠"))) {
+        needsOrientation = true;
+        displayLabel.chop(2);
+        displayLabel = displayLabel.trimmed();
     }
 
     const QPointF center = path.boundingRect().center();
@@ -160,8 +211,14 @@ static void redbeamDrawMeasurementLabel(QPainter *painter, const QPainterPath &p
     painter->save();
     painter->setFont(labelFont);
     const QFontMetricsF metrics(labelFont);
-    const QRectF textRect = metrics.boundingRect(label);
-    QRectF box(center.x() - textRect.width() / 2.0 - 5.0, center.y() - textRect.height() / 2.0 - 3.0, textRect.width() + 10.0, textRect.height() + 6.0);
+    const QRectF textRect = metrics.boundingRect(displayLabel);
+    const double glyphDiameter = needsOrientation ? metrics.height() * 0.82 : 0.0;
+    const double glyphSlot = needsOrientation ? glyphDiameter + 4.0 : 0.0;
+    QRectF box(center.x() - (textRect.width() + glyphSlot) / 2.0 - 5.0, center.y() - textRect.height() / 2.0 - 3.0, textRect.width() + glyphSlot + 10.0, textRect.height() + 6.0);
+    if (placedBoxes) {
+        box = redbeamResolveLabelCollision(box, path, *placedBoxes);
+        placedBoxes->append(box);
+    }
     QColor bg(Qt::white);
     bg.setAlphaF(0.78);
     QColor border(QStringLiteral("#1b5f9e"));
@@ -169,8 +226,24 @@ static void redbeamDrawMeasurementLabel(QPainter *painter, const QPainterPath &p
     painter->setPen(QPen(border, 1.0));
     painter->setBrush(bg);
     painter->drawRoundedRect(box, 4.0, 4.0);
-    painter->setPen(QColor(QStringLiteral("#12324a")));
-    painter->drawText(box, Qt::AlignCenter, label);
+    if (needsOrientation) {
+        const QRectF glyphRect(box.left() + 5.0, box.center().y() - glyphDiameter / 2.0, glyphDiameter, glyphDiameter);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(QStringLiteral("#F2B33D")));
+        painter->drawEllipse(glyphRect);
+        QFont glyphFont = labelFont;
+        glyphFont.setPointSizeF(qMax(6.0, labelFont.pointSizeF() * 0.78));
+        glyphFont.setBold(true);
+        painter->setFont(glyphFont);
+        painter->setPen(QColor(QStringLiteral("#3A2A00")));
+        painter->drawText(glyphRect, Qt::AlignCenter, QStringLiteral("!"));
+        painter->setFont(labelFont);
+        painter->setPen(QColor(QStringLiteral("#12324a")));
+        painter->drawText(box.adjusted(glyphSlot + 5.0, 0.0, -5.0, 0.0), Qt::AlignVCenter | Qt::AlignLeft, displayLabel);
+    } else {
+        painter->setPen(QColor(QStringLiteral("#12324a")));
+        painter->drawText(box, Qt::AlignCenter, displayLabel);
+    }
     painter->restore();
 }
 
@@ -237,13 +310,14 @@ static void redbeamDrawMaskAnnotations(QPainter *painter,
         painter->drawPath(path);
     }
 
+    QList<QRectF> placedLabelBoxes;
     for (const auto *annotation : std::as_const(annotations)) {
         const QString label = redbeamAnnotationMeasurementLabel(annotation);
         if (label.isEmpty()) {
             continue;
         }
         const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
-        redbeamDrawMeasurementLabel(painter, path, label);
+        redbeamDrawMeasurementLabel(painter, path, label, &placedLabelBoxes);
     }
 
     painter->restore();
@@ -296,13 +370,14 @@ static void redbeamDrawMaskAnnotationOutlines(QPainter *painter,
         painter->drawPath(path);
     }
 
+    QList<QRectF> placedLabelBoxes;
     for (const auto *annotation : std::as_const(annotations)) {
         const QString label = redbeamAnnotationMeasurementLabel(annotation);
         if (label.isEmpty()) {
             continue;
         }
         const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
-        redbeamDrawMeasurementLabel(painter, path, label);
+        redbeamDrawMeasurementLabel(painter, path, label, &placedLabelBoxes);
     }
 
     painter->restore();

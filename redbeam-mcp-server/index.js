@@ -1890,7 +1890,7 @@ const tools = [
   },
   {
     name: 'redbeam_create_scope',
-    description: 'Legacy v1 direct mutation: create a scope definition in the focused document. For project-owned review-safe scopes use redbeam_propose_create_scope.',
+    description: 'Legacy v1 direct mutation: create a scope definition in the focused document. For project-owned review-safe scopes use redbeam_propose_create_scope. Dimensional specifications are deliberately blank in the product defaults, so the new scope cannot calculate until they are supplied; the response reports readyToCalculate and requiredSpecifications.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1904,7 +1904,7 @@ const tools = [
   },
   {
     name: 'redbeam_update_scope',
-    description: 'Legacy v1 direct mutation: update a focused-document scope. For project-owned scope specifications use redbeam_propose_update_scope_specifications.',
+    description: 'Legacy v1 direct mutation: update a focused-document scope. For project-owned scope specifications use redbeam_propose_update_scope_specifications. Parameter keys the scope\'s product type does not define are still stored but reported back in unrecognizedParameters; the response also reports readyToCalculate and requiredSpecifications.',
     inputSchema: {
       type: 'object',
       properties: {

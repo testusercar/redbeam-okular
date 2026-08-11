@@ -6,9 +6,9 @@ const path = require('path');
 const { tools } = require('./index');
 
 const root = path.resolve(__dirname, '..');
-const panelCpp = fs.readFileSync(path.join(root, 'okular-redbeam', 'part', 'redbeamscopepanel.cpp'), 'utf8');
-const panelHeader = fs.readFileSync(path.join(root, 'okular-redbeam', 'part', 'redbeamscopepanel.h'), 'utf8');
-const bridgeCpp = fs.readFileSync(path.join(root, 'okular-redbeam', 'part', 'redbeamautomationbridge.cpp'), 'utf8');
+const panelCpp = fs.readFileSync(path.join(root, 'part', 'redbeamscopepanel.cpp'), 'utf8');
+const panelHeader = fs.readFileSync(path.join(root, 'part', 'redbeamscopepanel.h'), 'utf8');
+const bridgeCpp = fs.readFileSync(path.join(root, 'part', 'redbeamautomationbridge.cpp'), 'utf8');
 
 function tool(name) {
   const match = tools.find(candidate => candidate.name === name);
@@ -53,6 +53,52 @@ function main() {
 
   assert.match(panelHeader, /QJsonObject\s+scopeCalculationStatus\s*\(\s*const QString &scopeId\s*\)\s*const\s*;/);
   assert.match(bridgeCpp, /m_redbeamScopePanel->scopeCalculationStatus\(scope\.id\)/);
+
+  // Cutouts must be removed from material area, never added to it. QPainterPath::toFillPolygons()
+  // drops the reverse winding that subtracted() gives an opening, so a signed sum over its output
+  // adds every cutout: an area with one opening reported gross + opening instead of gross - opening,
+  // while the panel layout deducted it. Pin the nesting-depth classification that replaced it.
+  const pathArea = bodyBetween(panelCpp, 'static double redbeamPathAreaPdfPointsSquared', 'static double redbeamPathPerimeterPdfPoints');
+  assert.doesNotMatch(
+    pathArea,
+    /\.toFillPolygons\(\)/,
+    'Material area must not be summed over toFillPolygons(); it does not preserve cutout winding and openings get added',
+  );
+  assert.match(
+    pathArea,
+    /redbeamPathBoundaryPolygons\(path\)/,
+    'Material area must classify real subpath boundaries, not fill polygons',
+  );
+  assert.match(
+    pathArea,
+    /depth\s*%\s*2\s*==\s*0\s*\)\s*\?\s*magnitude\s*:\s*-magnitude/,
+    'Even nesting depth is material and odd nesting depth is an opening',
+  );
+  assert.match(
+    pathArea,
+    /const QPointF probe = polygon\.first\(\);/,
+    'Nesting must be probed with a vertex: an outer ring\'s interior point can fall inside its own hole',
+  );
+
+  // A self-intersecting outline encloses an ambiguous area, and when its lobes are unequal the
+  // shoelace sum is non-zero, so it would otherwise be accepted with a wrong quantity.
+  assert.match(bridgeCpp, /static bool polygonSelfIntersects\s*\(/);
+  assert.match(bridgeCpp, /self_intersecting_geometry/);
+  const areaCreate = bodyBetween(bridgeCpp, 'const double areaPdf = polygonAreaPdfPointsSquared', 'const double scale = feetPerPdfPoint');
+  assert(
+    areaCreate.indexOf('polygonSelfIntersects') < areaCreate.indexOf('degenerate_geometry'),
+    'The crossing check must run before the zero-area check so unequal lobes cannot pass silently',
+  );
+
+  // The project row's colour column is authoritative; seeding from type defaults always populates
+  // scopeColor, so an emptiness test never falls through and the real colour is discarded.
+  const loadProjectScopes = bodyBetween(panelCpp, 'void RedbeamScopeStore::loadProjectScopes', 'QString RedbeamScopeStore::projectScopeType');
+  assert.match(loadProjectScopes, /const QString projectColor = object\.value\(QStringLiteral\("color"\)\)/);
+  assert.doesNotMatch(
+    loadProjectScopes,
+    /if \(scope\.parameters\.value\(QStringLiteral\("scopeColor"\)\)\.toString\(\)\.isEmpty\(\)\)/,
+    'Scope colour must not be resolved by testing an always-populated default for emptiness',
+  );
 
   const resultStruct = bodyBetween(panelCpp, 'struct RedbeamScopeLayoutResult', 'static bool redbeamShouldShowOverflowSegment');
   assert.match(resultStruct, /!areaPages\.isEmpty\(\)/);

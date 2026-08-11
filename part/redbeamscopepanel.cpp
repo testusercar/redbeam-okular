@@ -97,12 +97,19 @@ QString redbeamScopeSnapshotFingerprint(const QList<RedbeamScopeDefinition> &sco
 static void redbeamScopeLog(const QString &message)
 {
     static QFile logFile(QStandardPaths::writableLocation(QStandardPaths::TempLocation) + QStringLiteral("/redbeam-scope.log"));
+    static qint64 lastFlushMs = 0;
     if (!logFile.isOpen()) {
         (void)logFile.open(QIODevice::Append | QIODevice::Text);
     }
     if (logFile.isOpen()) {
         logFile.write((QDateTime::currentDateTime().toString(Qt::ISODateWithMs) + QStringLiteral(" ") + message + QLatin1Char('\n')).toUtf8());
-        logFile.flush();
+        // Flushing every line stalls paints during refresh storms; cap the
+        // flush rate and let the OS buffer absorb the rest.
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (nowMs - lastFlushMs >= 250) {
+            lastFlushMs = nowMs;
+            logFile.flush();
+        }
     }
 }
 
@@ -780,15 +787,6 @@ static double redbeamSignedPolygonAreaPdfPointsSquared(const QPolygonF &polygon)
     return twiceArea * 0.5;
 }
 
-static double redbeamPathAreaPdfPointsSquared(const QPainterPath &path)
-{
-    double area = 0.0;
-    for (const QPolygonF &polygon : path.toFillPolygons()) {
-        area += redbeamSignedPolygonAreaPdfPointsSquared(polygon);
-    }
-    return qAbs(area);
-}
-
 static QList<QPolygonF> redbeamPathBoundaryPolygons(const QPainterPath &path)
 {
     // Use real subpath boundaries for takeoff geometry. QPainterPath::toFillPolygons()
@@ -801,6 +799,54 @@ static QList<QPolygonF> redbeamPathBoundaryPolygons(const QPainterPath &path)
         polygons = path.toFillPolygons();
     }
     return polygons;
+}
+
+static double redbeamPathAreaPdfPointsSquared(const QPainterPath &path)
+{
+    // Material area with openings removed. QPainterPath::toFillPolygons() does not preserve
+    // the reverse winding that QPainterPath::subtracted() gives a cutout, so summing signed
+    // areas over its output ADDS every opening instead of removing it. Classify the real
+    // subpaths by nesting depth instead: even depth is material, odd depth is an opening.
+    // This also stays correct when one cutout splits a region into disjoint pieces.
+    const QList<QPolygonF> polygons = redbeamPathBoundaryPolygons(path);
+    if (polygons.isEmpty()) {
+        return 0.0;
+    }
+    if (polygons.size() == 1) {
+        return qAbs(redbeamSignedPolygonAreaPdfPointsSquared(polygons.first()));
+    }
+
+    QList<QPainterPath> subpaths;
+    subpaths.reserve(polygons.size());
+    for (const QPolygonF &polygon : polygons) {
+        QPainterPath subpath;
+        subpath.addPolygon(polygon);
+        subpath.closeSubpath();
+        subpaths.append(subpath);
+    }
+
+    double area = 0.0;
+    for (int index = 0; index < polygons.size(); ++index) {
+        const QPolygonF &polygon = polygons.at(index);
+        if (polygon.size() < 3) {
+            continue;
+        }
+        // Probe with a vertex, not an interior point. Rings produced by a boolean op never
+        // cross, so a ring sits wholly inside or wholly outside every other ring and any one
+        // of its vertices settles it. An interior point would not: the natural interior point
+        // of an outer ring can land inside that ring's own hole, which would count the outer
+        // ring as nested and drive the whole region negative.
+        const QPointF probe = polygon.first();
+        int depth = 0;
+        for (int other = 0; other < subpaths.size(); ++other) {
+            if (other != index && subpaths.at(other).contains(probe)) {
+                ++depth;
+            }
+        }
+        const double magnitude = qAbs(redbeamSignedPolygonAreaPdfPointsSquared(polygon));
+        area += (depth % 2 == 0) ? magnitude : -magnitude;
+    }
+    return qMax(0.0, area);
 }
 
 static double redbeamPathPerimeterPdfPoints(const QPainterPath &path)
@@ -4337,10 +4383,114 @@ static QJsonObject redbeamCanonicalizePayloadCalibrations(Okular::Document *docu
     return migrated;
 }
 
-static bool redbeamRefreshScaleSensitiveAnnotationContents(Okular::Document *document, const QString &documentPath)
+// Scope slug encoded in a managed annotation's unique name ("...-scope-<slug>-<uuid>").
+static QString redbeamScopeSlugFromAnnotationName(const QString &uniqueName)
+{
+    static const QRegularExpression scopedUuidRe(QStringLiteral("-scope-(.+)-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"));
+    const QRegularExpressionMatch match = scopedUuidRe.match(uniqueName);
+    return match.hasMatch() ? match.captured(1).toLower() : QString();
+}
+
+// True when a Panels/Planks area markup has an effective pattern orientation:
+// a scope-default direction anywhere in the document, an explicit or legacy
+// page direction on its page, or a shape/inside direction targeting the area.
+static bool redbeamAreaHasPatternOrientation(Okular::Document *document,
+                                             int pageIndex,
+                                             const Okular::Annotation *areaAnnotation,
+                                             const QString &areaScopeSlug,
+                                             double pageWidth,
+                                             double pageHeight,
+                                             bool scopeDefaultExists)
+{
+    if (scopeDefaultExists) {
+        return true;
+    }
+    const Okular::Page *page = document ? document->page(pageIndex) : nullptr;
+    if (!page) {
+        return false;
+    }
+    const QString scopeNeedle = QStringLiteral("-scope-") + areaScopeSlug + QLatin1Char('-');
+    const QPainterPath areaPath = redbeamAnnotationPath(areaAnnotation, pageWidth, pageHeight);
+    QList<const Okular::Annotation *> legacyDirections;
+    for (const Okular::Annotation *annotation : page->annotations()) {
+        if (!annotation || !annotation->uniqueName().startsWith(QStringLiteral("redbeam-pattern-direction")) || !annotation->uniqueName().contains(scopeNeedle)) {
+            continue;
+        }
+        if (redbeamDirectionIsScopeDefault(annotation)) {
+            continue;
+        }
+        if (redbeamDirectionIsExplicitPage(annotation)) {
+            if (redbeamPatternDirectionLine(annotation, pageWidth, pageHeight).length() > 0.0) {
+                return true;
+            }
+            continue;
+        }
+        const QString shapeKey = redbeamDirectionShapeKey(annotation);
+        if (!shapeKey.isEmpty()) {
+            if (shapeKey == redbeamAreaShapeKey(areaAnnotation)) {
+                return true;
+            }
+            continue;
+        }
+        legacyDirections.append(annotation);
+    }
+    for (const Okular::Annotation *direction : std::as_const(legacyDirections)) {
+        if (redbeamPatternDirectionLine(direction, pageWidth, pageHeight).length() <= 0.0) {
+            continue;
+        }
+        // A legacy direction inside this area orients it directly; one outside
+        // every area acts as the page default and orients this area too. Only
+        // a direction sitting inside a *different* area leaves this one bare.
+        if (redbeamDirectionTargetsArea(direction, areaAnnotation, areaPath, pageWidth, pageHeight)) {
+            return true;
+        }
+        bool insideOtherArea = false;
+        for (const Okular::Annotation *candidate : page->annotations()) {
+            if (!candidate || candidate == areaAnnotation || !candidate->uniqueName().startsWith(QStringLiteral("redbeam-area-")) || !candidate->uniqueName().contains(scopeNeedle)) {
+                continue;
+            }
+            const QPainterPath candidatePath = redbeamAnnotationPath(candidate, pageWidth, pageHeight);
+            if (redbeamDirectionTargetsArea(direction, candidate, candidatePath, pageWidth, pageHeight)) {
+                insideOtherArea = true;
+                break;
+            }
+        }
+        if (!insideOtherArea) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool redbeamRefreshScaleSensitiveAnnotationContents(Okular::Document *document, const QString &documentPath, const QList<RedbeamScopeDefinition> &scopes)
 {
     if (!document) {
         return false;
+    }
+
+    // Slugs of Panels/Planks scopes: their area markups carry an amber
+    // "needs pattern direction" marker until an orientation exists.
+    QSet<QString> patternedScopeSlugs;
+    for (const RedbeamScopeDefinition &scope : scopes) {
+        const QString productType = redbeamCanonicalProductType(scope.type);
+        if (productType == QLatin1String("Panels") || productType == QLatin1String("Planks")) {
+            patternedScopeSlugs.insert(scopeSlug(scope.id));
+        }
+    }
+    QSet<QString> scopeDefaultSlugs;
+    for (uint pageIndex = 0; pageIndex < document->pages(); ++pageIndex) {
+        const Okular::Page *page = document->page(pageIndex);
+        if (!page) {
+            continue;
+        }
+        for (const Okular::Annotation *annotation : page->annotations()) {
+            if (annotation && redbeamDirectionIsScopeDefault(annotation)) {
+                const QString slug = redbeamScopeSlugFromAnnotationName(annotation->uniqueName());
+                if (!slug.isEmpty()) {
+                    scopeDefaultSlugs.insert(slug);
+                }
+            }
+        }
     }
 
     bool changed = false;
@@ -4360,11 +4510,24 @@ static bool redbeamRefreshScaleSensitiveAnnotationContents(Okular::Document *doc
             if (!annotation) {
                 continue;
             }
+            // Never rewrite an annotation mid-drag: the mouse interaction may
+            // hold an open prepare/modify pair, and the pending geometry will
+            // be refreshed by the next pass once the drag commits.
+            if (annotation->flags() & (Okular::Annotation::BeingMoved | Okular::Annotation::BeingResized)) {
+                continue;
+            }
             const QString uniqueName = annotation->uniqueName();
             QString updatedContents;
             if (uniqueName.startsWith(QStringLiteral("redbeam-area-")) || uniqueName.startsWith(QStringLiteral("redbeam-cutout-"))) {
                 const QPainterPath path = redbeamAnnotationPath(annotation, pageWidth, pageHeight);
                 updatedContents = redbeamAreaContentsForScale(redbeamPathAreaPdfPointsSquared(path), uniqueName.startsWith(QStringLiteral("redbeam-cutout-")), feetPerPdfPoint);
+                if (uniqueName.startsWith(QStringLiteral("redbeam-area-"))) {
+                    const QString slug = redbeamScopeSlugFromAnnotationName(uniqueName);
+                    if (patternedScopeSlugs.contains(slug)
+                        && !redbeamAreaHasPatternOrientation(document, static_cast<int>(pageIndex), annotation, slug, pageWidth, pageHeight, scopeDefaultSlugs.contains(slug))) {
+                        updatedContents += QStringLiteral(" ⚠");
+                    }
+                }
             } else if (uniqueName.startsWith(QStringLiteral("redbeam-measure-length"))) {
                 updatedContents = redbeamLengthContentsForScale(redbeamPolylineLengthPdfPoints(redbeamAnnotationPoints(annotation), pageWidth, pageHeight), QStringLiteral("Length"), feetPerPdfPoint);
             } else if (uniqueName.startsWith(QStringLiteral("redbeam-measure-dimension"))) {
@@ -4735,9 +4898,18 @@ void RedbeamScopeStore::loadProjectScopes()
             for (auto iterator = specifications.begin(); iterator != specifications.end(); ++iterator) {
                 scope.parameters.insert(iterator.key(), iterator.value());
             }
-            if (scope.parameters.value(QStringLiteral("scopeColor")).toString().isEmpty()) {
-                scope.parameters.insert(QStringLiteral("scopeColor"), object.value(QStringLiteral("color")).toString(QStringLiteral("#4C8DFF")));
-            }
+            // The project row's colour column is authoritative -- it is what CreateScope and
+            // UpdateScopeSpecifications write, and what the project UI renders swatches from.
+            // Seeding parameters from the type defaults above always populates a scopeColor, so
+            // testing that for emptiness never falls through, and a scope whose specifications
+            // predate the scopeColor key would silently render in the default blue while the
+            // project listed its real colour.
+            const QString projectColor = object.value(QStringLiteral("color")).toString().trimmed();
+            const QString specificationColor = specifications.value(QStringLiteral("scopeColor")).toString().trimmed();
+            const QString resolvedColor = !projectColor.isEmpty() ? projectColor
+                : !specificationColor.isEmpty()                   ? specificationColor
+                                                                  : QStringLiteral("#4C8DFF");
+            scope.parameters.insert(QStringLiteral("scopeColor"), resolvedColor);
             scopes.append(scope);
         }
         m_scopes = scopes;
@@ -5159,6 +5331,18 @@ QString RedbeamScopePanel::activeScopeId() const
     return m_activeScopeId;
 }
 
+QStringList RedbeamScopePanel::missingRequiredSpecifications(const QString &scopeId) const
+{
+    if (!m_store) {
+        return {};
+    }
+    const RedbeamScopeDefinition scope = m_store->scopeById(scopeId);
+    if (scope.id.isEmpty()) {
+        return {};
+    }
+    return redbeamMissingRequiredLayoutFields(scope);
+}
+
 QJsonObject RedbeamScopePanel::scopeCalculationStatus(const QString &scopeId) const
 {
     QJsonObject status;
@@ -5549,7 +5733,7 @@ void RedbeamScopePanel::refreshScopeViews()
     }
     if (m_store && m_document) {
         m_refreshingScaleSensitiveAnnotations = true;
-        redbeamRefreshScaleSensitiveAnnotationContents(m_document, m_store->documentPath());
+        redbeamRefreshScaleSensitiveAnnotationContents(m_document, m_store->documentPath(), m_store->scopes());
         m_refreshingScaleSensitiveAnnotations = false;
         redbeamApplyScopeStyles(m_document, m_store->scopes());
     }

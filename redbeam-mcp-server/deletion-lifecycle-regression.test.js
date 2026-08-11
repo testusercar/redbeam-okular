@@ -5,9 +5,9 @@ const fs = require('fs');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const panelCpp = fs.readFileSync(path.join(root, 'okular-redbeam', 'part', 'redbeamscopepanel.cpp'), 'utf8');
-const panelHeader = fs.readFileSync(path.join(root, 'okular-redbeam', 'part', 'redbeamscopepanel.h'), 'utf8');
-const bridgeCpp = fs.readFileSync(path.join(root, 'okular-redbeam', 'part', 'redbeamautomationbridge.cpp'), 'utf8');
+const panelCpp = fs.readFileSync(path.join(root, 'part', 'redbeamscopepanel.cpp'), 'utf8');
+const panelHeader = fs.readFileSync(path.join(root, 'part', 'redbeamscopepanel.h'), 'utf8');
+const bridgeCpp = fs.readFileSync(path.join(root, 'part', 'redbeamautomationbridge.cpp'), 'utf8');
 
 function bodyBetween(source, start, end) {
   const startIndex = source.indexOf(start);

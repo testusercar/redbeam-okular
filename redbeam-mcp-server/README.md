@@ -121,8 +121,8 @@ Navigation / inspection:
 
 Legacy scope CRUD:
 
-- `redbeam_create_scope` - directly creates a focused-document scope from product defaults plus optional parameter/color overrides.
-- `redbeam_update_scope` - directly updates focused-document label/type/color/parameters by exact `scopeId`.
+- `redbeam_create_scope` - directly creates a focused-document scope from product defaults plus optional parameter/color overrides. Dimensional specifications (Panel W/L, Plank W, profile size, cassette width) are deliberately blank in those defaults, because a guessed product size would produce confident but wrong quantities. The response reports `readyToCalculate`, and when that is false, the `requiredSpecifications` still to be supplied via `redbeam_update_scope`.
+- `redbeam_update_scope` - directly updates focused-document label/type/color/parameters by exact `scopeId`. Parameter keys that neither the scope's product type defines nor the scope already carries are still stored, but are named back in `unrecognizedParameters` so that sending, say, `panelWidth` to a Planks scope no longer looks like a successful edit. The response also reports `readyToCalculate` / `requiredSpecifications`.
 - `redbeam_delete_scope` - requires `confirm: true`; if matching annotations exist, it also requires an explicit `deleteManagedAnnotations: true` or `preserveManagedAnnotations: true` decision.
 - `redbeam_get_scope_calculation` - returns the same all-page completeness and per-page blocker result used by the desktop totals UI.
 
