@@ -2356,6 +2356,13 @@ void Part::attachRedbeamProject(RedbeamProjectSession *session,
                 }
             }
         });
+        // Switching the active estimate swaps which scopes' markups the canvas
+        // projects, so the whole document re-projects.
+        connect(session, &RedbeamProjectSession::activeEstimateChanged, this, [this](const QString &) {
+            if (!m_redbeamProjectingMarkups) {
+                QTimer::singleShot(0, this, [this] { redbeamProjectAllMarkups(); });
+            }
+        });
         redbeamSynchronizeProjectPages();
     }
 }
@@ -2753,6 +2760,9 @@ void Part::redbeamImportLegacyCalibrations()
     }
 }
 
+static bool redbeamGeometryMatchesRecord(const Okular::Annotation *annotation, const QJsonObject &recordGeometry);
+static bool redbeamStyleMatchesRecord(const Okular::Annotation *annotation, const QJsonObject &recordStyle);
+
 void Part::redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes)
 {
     if (m_redbeamProjectingMarkups || !m_redbeamProjectSession || !m_document || !m_redbeamScopeStore || m_redbeamProjectDocumentId.isEmpty()
@@ -2845,11 +2855,30 @@ void Part::redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes)
         command.origin = allowDeletes ? RedbeamCommandOrigin::Manual : RedbeamCommandOrigin::Import;
         command.actorId = allowDeletes ? QStringLiteral("viewer") : QStringLiteral("legacy-annotation-import");
         if (existingIds.contains(id)) {
+            // A materialized annotation that still matches its record is not a
+            // user edit: emitting UpdateMarkup for it would spam the activity
+            // log and overwrite MCP/Chat-authored content with the adapter's
+            // canonical shape. Push updates only when something changed, and
+            // preserve foreign content unless the record is adapter-shaped.
+            const QJsonObject stored = existingById.value(id);
+            const QJsonObject storedContent = stored.value(QStringLiteral("content")).toObject();
+            const bool contentIsAdapterShaped = storedContent.contains(QStringLiteral("subType"));
+            const QJsonObject liveGeometry = RedbeamAnnotationAdapter::geometry(annotation);
+            const QJsonObject liveStyle = RedbeamAnnotationAdapter::style(annotation);
+            const QJsonObject liveContent = RedbeamAnnotationAdapter::content(annotation);
+            const bool geometryChanged = !redbeamGeometryMatchesRecord(annotation, stored.value(QStringLiteral("geometry")).toObject());
+            const bool styleChanged = !redbeamStyleMatchesRecord(annotation, stored.value(QStringLiteral("style")).toObject());
+            const bool contentChanged = contentIsAdapterShaped && liveContent != storedContent;
+            if (!geometryChanged && !styleChanged && !contentChanged) {
+                continue;
+            }
             command.type = RedbeamCommandType::UpdateMarkup;
             command.payload = {{QStringLiteral("markupId"), id},
-                               {QStringLiteral("geometry"), RedbeamAnnotationAdapter::geometry(annotation)},
-                               {QStringLiteral("style"), RedbeamAnnotationAdapter::style(annotation)},
-                               {QStringLiteral("content"), RedbeamAnnotationAdapter::content(annotation)}};
+                               {QStringLiteral("geometry"), liveGeometry},
+                               {QStringLiteral("style"), liveStyle}};
+            if (contentIsAdapterShaped) {
+                command.payload.insert(QStringLiteral("content"), liveContent);
+            }
         } else {
             command.type = RedbeamCommandType::CreateMarkup;
             command.payload = {{QStringLiteral("id"), id},
@@ -2898,6 +2927,41 @@ void Part::redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes)
     m_redbeamKnownMarkupIds.insert(pageNumber, currentIds);
 }
 
+// Structural record comparison for the canvas projection: records authored
+// over MCP/Chat may carry only a subset of the adapter's fields (a bare color,
+// bounds without points). Comparing full JSON made every projection pass
+// remove and re-add such annotations. Compare only what the record specifies.
+static bool redbeamGeometryMatchesRecord(const Okular::Annotation *annotation, const QJsonObject &recordGeometry)
+{
+    const QJsonObject live = RedbeamAnnotationAdapter::geometry(annotation);
+    if (recordGeometry.contains(QStringLiteral("bounds"))
+        && live.value(QStringLiteral("bounds")).toObject() != recordGeometry.value(QStringLiteral("bounds")).toObject()) {
+        return false;
+    }
+    const QJsonArray recordPoints = recordGeometry.value(QStringLiteral("points")).toArray();
+    if (!recordPoints.isEmpty() && live.value(QStringLiteral("points")).toArray() != recordPoints) {
+        return false;
+    }
+    return true;
+}
+
+static bool redbeamStyleMatchesRecord(const Okular::Annotation *annotation, const QJsonObject &recordStyle)
+{
+    if (recordStyle.contains(QStringLiteral("color"))
+        && QColor(recordStyle.value(QStringLiteral("color")).toString()) != annotation->style().color()) {
+        return false;
+    }
+    if (recordStyle.contains(QStringLiteral("opacity"))
+        && !qFuzzyCompare(recordStyle.value(QStringLiteral("opacity")).toDouble() + 1.0, annotation->style().opacity() + 1.0)) {
+        return false;
+    }
+    if (recordStyle.contains(QStringLiteral("width"))
+        && !qFuzzyCompare(recordStyle.value(QStringLiteral("width")).toDouble() + 1.0, annotation->style().width() + 1.0)) {
+        return false;
+    }
+    return true;
+}
+
 void Part::redbeamProjectMarkupsOntoPage(int pageNumber)
 {
     if (m_redbeamProjectingMarkups || !m_redbeamProjectSession || !m_document || m_redbeamProjectDocumentId.isEmpty() || pageNumber < 0
@@ -2922,17 +2986,39 @@ void Part::redbeamProjectMarkupsOntoPage(int pageNumber)
         }
     }
 
+    // The canvas projects the ACTIVE estimate only (Round 3 defect #09):
+    // markups whose scope belongs to another bidding round stay in the
+    // database but leave the canvas. Unscoped kinds (calibration references,
+    // measurements, dimensions) are estimate-independent and always render.
+    QSet<QString> activeScopeIds;
+    if (m_redbeamScopeStore) {
+        const QList<RedbeamScopeDefinition> activeScopes = m_redbeamScopeStore->scopes();
+        for (const RedbeamScopeDefinition &scope : activeScopes) {
+            activeScopeIds.insert(scope.id);
+        }
+    }
+
     QScopedValueRollback<bool> projectingGuard(m_redbeamProjectingMarkups, true);
     QSet<QString> activeIds;
     for (const QJsonValue &value : projection.data.value(QStringLiteral("markups")).toArray()) {
         const QJsonObject record = value.toObject();
         const QString id = record.value(QStringLiteral("id")).toString();
+        const QString recordScopeId = record.value(QStringLiteral("scopeId")).toString();
+        if (!recordScopeId.isEmpty() && !activeScopeIds.contains(recordScopeId)) {
+            continue; // hidden estimate: the prune loop below removes any canvas annotation for it
+        }
         activeIds.insert(id);
         Okular::Annotation *existing = current.value(id, nullptr);
+        // A record authored outside the viewer (MCP/Chat) carries free-form
+        // content; comparing it against the adapter's canonical content made
+        // every projection pass remove and re-add the annotation. Compare
+        // content only when the record is adapter-shaped.
+        const QJsonObject recordContent = record.value(QStringLiteral("content")).toObject();
         const bool differs = existing
-            && (RedbeamAnnotationAdapter::geometry(existing) != record.value(QStringLiteral("geometry")).toObject()
-                || RedbeamAnnotationAdapter::style(existing) != record.value(QStringLiteral("style")).toObject()
-                || RedbeamAnnotationAdapter::content(existing) != record.value(QStringLiteral("content")).toObject());
+            && (existing->uniqueName() != RedbeamAnnotationAdapter::expectedUniqueName(record)
+                || !redbeamGeometryMatchesRecord(existing, record.value(QStringLiteral("geometry")).toObject())
+                || !redbeamStyleMatchesRecord(existing, record.value(QStringLiteral("style")).toObject())
+                || (recordContent.contains(QStringLiteral("subType")) && RedbeamAnnotationAdapter::content(existing) != recordContent));
         if (differs) {
             m_document->removePageAnnotation(pageNumber, existing);
             existing = nullptr;
@@ -2949,6 +3035,8 @@ void Part::redbeamProjectMarkupsOntoPage(int pageNumber)
             m_document->removePageAnnotation(pageNumber, iterator.value());
         }
     }
+    // Register only the projected (active-estimate) set: the canvas->DB
+    // delete-differ must never treat a hidden estimate's markups as deleted.
     m_redbeamKnownMarkupIds.insert(pageNumber, activeIds);
 }
 

@@ -144,12 +144,61 @@ QJsonObject RedbeamAnnotationAdapter::content(const Okular::Annotation *annotati
     return value;
 }
 
+// The scope panel attributes kind and scope ownership through uniqueName
+// prefixes and the "-scope-<slug>-" marker, and markupId() recovers the
+// project id from the terminal UUID. A record materialized without those
+// conventions renders but is invisible to calculation (Round 3 defect #01):
+// the annotation existed yet the totals never moved. Reconstruct the
+// canonical name whenever the record does not carry one.
+static QString redbeamCanonicalUniqueName(const QString &kind, const QString &scopeId, const QString &markupId)
+{
+    const QString scopeMarker = scopeId.isEmpty() ? QString() : QStringLiteral("-scope-%1").arg(slug(scopeId));
+    if (kind == QLatin1String("area")) {
+        return QStringLiteral("redbeam-area-mcp%1-%2").arg(scopeMarker, markupId);
+    }
+    if (kind == QLatin1String("cutout")) {
+        return QStringLiteral("redbeam-cutout-mcp%1-%2").arg(scopeMarker, markupId);
+    }
+    if (kind == QLatin1String("pattern_direction")) {
+        return scopeId.isEmpty() ? QStringLiteral("redbeam-pattern-direction-%1").arg(markupId)
+                                 : QStringLiteral("redbeam-pattern-direction-default%1-%2").arg(scopeMarker, markupId);
+    }
+    if (kind == QLatin1String("measurement")) {
+        return QStringLiteral("redbeam-measure-length-%1").arg(markupId);
+    }
+    if (kind == QLatin1String("dimension")) {
+        return QStringLiteral("redbeam-measure-dimension-%1").arg(markupId);
+    }
+    if (kind == QLatin1String("calibration_reference")) {
+        return QStringLiteral("redbeam-calibration-%1").arg(markupId);
+    }
+    if (!kind.isEmpty()) {
+        return QStringLiteral("redbeam-markup-%1%2-%3").arg(kind, scopeMarker, markupId);
+    }
+    return QStringLiteral("redbeam-markup-%1").arg(markupId);
+}
+
+QString RedbeamAnnotationAdapter::expectedUniqueName(const QJsonObject &record)
+{
+    const QString fromContent = record.value(QStringLiteral("content")).toObject().value(QStringLiteral("uniqueName")).toString();
+    if (!fromContent.isEmpty()) {
+        return fromContent;
+    }
+    return redbeamCanonicalUniqueName(record.value(QStringLiteral("kind")).toString(),
+                                      record.value(QStringLiteral("scopeId")).toString(),
+                                      record.value(QStringLiteral("id")).toString());
+}
+
 Okular::Annotation *RedbeamAnnotationAdapter::fromProjectRecord(const QJsonObject &record)
 {
     const QJsonObject geometry = record.value(QStringLiteral("geometry")).toObject();
     const QJsonObject style = record.value(QStringLiteral("style")).toObject();
     const QJsonObject content = record.value(QStringLiteral("content")).toObject();
+    const QString recordKind = record.value(QStringLiteral("kind")).toString();
     const int subtype = content.value(QStringLiteral("subType")).toInt(static_cast<int>(Okular::Annotation::ALine));
+    // Areas, cutouts, and polygons enclose material; their outline must close
+    // for the layout engine even when a hand-written record omits the flag.
+    const bool defaultClosed = recordKind == QLatin1String("area") || recordKind == QLatin1String("cutout") || recordKind == QLatin1String("polygon");
 
     Okular::Annotation *annotation = nullptr;
     if (subtype == static_cast<int>(Okular::Annotation::ALine)) {
@@ -159,15 +208,24 @@ Okular::Annotation *RedbeamAnnotationAdapter::fromProjectRecord(const QJsonObjec
             const QJsonObject p = value.toObject();
             points.append(Okular::NormalizedPoint(p.value(QStringLiteral("x")).toDouble(), p.value(QStringLiteral("y")).toDouble()));
         }
+        if (points.isEmpty() && geometry.contains(QStringLiteral("bounds"))) {
+            const QJsonObject bounds = geometry.value(QStringLiteral("bounds")).toObject();
+            const double left = bounds.value(QStringLiteral("left")).toDouble();
+            const double top = bounds.value(QStringLiteral("top")).toDouble();
+            const double right = bounds.value(QStringLiteral("right")).toDouble();
+            const double bottom = bounds.value(QStringLiteral("bottom")).toDouble();
+            points << Okular::NormalizedPoint(left, top) << Okular::NormalizedPoint(right, top) << Okular::NormalizedPoint(right, bottom) << Okular::NormalizedPoint(left, bottom);
+        }
         line->setLinePoints(points);
-        line->setLineClosed(content.value(QStringLiteral("closed")).toBool());
+        line->setLineClosed(content.value(QStringLiteral("closed")).toBool(defaultClosed));
         line->setLineIntent(static_cast<Okular::LineAnnotation::LineIntent>(content.value(QStringLiteral("intent")).toInt()));
         annotation = line;
     } else {
         annotation = new Okular::TextAnnotation();
     }
 
-    annotation->setUniqueName(content.value(QStringLiteral("uniqueName")).toString(QStringLiteral("redbeam-markup-%1").arg(record.value(QStringLiteral("id")).toString())));
+    const QString canonicalName = redbeamCanonicalUniqueName(recordKind, record.value(QStringLiteral("scopeId")).toString(), record.value(QStringLiteral("id")).toString());
+    annotation->setUniqueName(content.value(QStringLiteral("uniqueName")).toString(canonicalName));
     annotation->setContents(content.value(QStringLiteral("contents")).toString());
     annotation->setBoundingRectangle(boundsFromJson(geometry));
     annotation->style().setColor(QColor(style.value(QStringLiteral("color")).toString(QStringLiteral("#2580b4"))));
