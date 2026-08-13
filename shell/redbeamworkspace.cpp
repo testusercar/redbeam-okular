@@ -2748,6 +2748,43 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     m_estimateList->setWordWrap(true);
     estimateListLayout->addWidget(m_estimateList, 1);
 
+    auto *reviewSection = new QWidget(m_estimateListPage);
+    reviewSection->setObjectName(QStringLiteral("redbeamReviewSection"));
+    auto *reviewLayout = new QVBoxLayout(reviewSection);
+    reviewLayout->setContentsMargins(0, 6, 0, 0);
+    reviewLayout->setSpacing(6);
+    auto *reviewTitle = new QLabel(i18n("Reviews"), reviewSection);
+    reviewTitle->setProperty("estimateSectionTitle", true);
+    applySectionHeaderLabel(reviewTitle);
+    reviewLayout->addWidget(reviewTitle);
+    m_reviewList = new QListWidget(reviewSection);
+    m_reviewList->setObjectName(QStringLiteral("redbeamReviewList"));
+    m_reviewList->setAccessibleName(i18n("Proposed changes awaiting review"));
+    m_reviewList->setWordWrap(true);
+    reviewLayout->addWidget(m_reviewList);
+    auto *reviewActions = new QHBoxLayout;
+    reviewActions->setContentsMargins(0, 0, 0, 0);
+    reviewActions->setSpacing(6);
+    QToolButton *reviewAccept = RedbeamDesign::textButton(i18n("Accept"), reviewSection, true);
+    reviewAccept->setObjectName(QStringLiteral("redbeamReviewAccept"));
+    reviewAccept->setAccessibleName(i18n("Accept selected proposed change"));
+    QToolButton *reviewReject = RedbeamDesign::textButton(i18n("Reject"), reviewSection);
+    reviewReject->setObjectName(QStringLiteral("redbeamReviewReject"));
+    reviewReject->setAccessibleName(i18n("Reject selected proposed change"));
+    QToolButton *reviewRevise = RedbeamDesign::textButton(i18n("Revise"), reviewSection);
+    reviewRevise->setObjectName(QStringLiteral("redbeamReviewRevise"));
+    reviewRevise->setAccessibleName(i18n("Request revision of selected proposed change"));
+    reviewActions->addWidget(reviewAccept);
+    reviewActions->addWidget(reviewReject);
+    reviewActions->addWidget(reviewRevise);
+    reviewActions->addStretch();
+    reviewLayout->addLayout(reviewActions);
+    reviewSection->hide();
+    estimateListLayout->addWidget(reviewSection);
+    connect(reviewAccept, &QToolButton::clicked, this, &RedbeamRightWorkspace::acceptReview);
+    connect(reviewReject, &QToolButton::clicked, this, &RedbeamRightWorkspace::rejectReview);
+    connect(reviewRevise, &QToolButton::clicked, this, &RedbeamRightWorkspace::requestReviewRevision);
+
     m_estimateEmptyState = new QWidget(m_estimateListPage);
     m_estimateEmptyState->setObjectName(QStringLiteral("redbeamEstimateEmptyState"));
     auto *emptyLayout = new QVBoxLayout(m_estimateEmptyState);
@@ -4443,6 +4480,9 @@ void RedbeamRightWorkspace::refreshReviews()
         item->setData(Qt::UserRole + 1, report.value(QStringLiteral("state")).toString());
         item->setData(Qt::UserRole + 4, QStringLiteral("legacy_import"));
         item->setData(Qt::UserRole + 5, QString::fromUtf8(QJsonDocument(details).toJson(QJsonDocument::Indented)));
+    }
+    if (QWidget *section = m_reviewList->parentWidget()) {
+        section->setVisible(m_reviewList->count() > 0);
     }
 }
 
