@@ -306,7 +306,11 @@ if ($mobileAssets.Count) {
     throw "Mobile assets reached the desktop package stage: $($mobileAssets.FullName -join ', ')"
 }
 $forbiddenFeatureArtifacts = @(Get-ChildItem -LiteralPath $stageRoot -File -Recurse -Force | Where-Object {
-    $_.Name -match '^(Qt6Qml|Qt6Quick|Qt6TextToSpeech|KF6Purpose|phonon4qt6).*\.dll$' -or
+    # Qt6TextToSpeech.dll itself stays allowed: x64 KF6TextWidgets hard-links
+    # it at load time even with the speech feature disabled, so removing it
+    # prevents okularpart from loading at all. The speech PLUGINS and the QML
+    # variant remain forbidden.
+    ($_.Name -match '^(Qt6Qml|Qt6Quick|Qt6TextToSpeech|KF6Purpose|phonon4qt6).*\.dll$' -and $_.Name -ine 'Qt6TextToSpeech.dll') -or
     $_.FullName -match '[\\/](qml|phonon4qt6_backend|texttospeech)[\\/]'
 })
 if ($forbiddenFeatureArtifacts.Count) {
