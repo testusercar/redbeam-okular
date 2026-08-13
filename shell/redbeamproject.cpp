@@ -11,6 +11,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutex>
@@ -764,6 +765,47 @@ bool RedbeamProjectStore::migrateDatabase(QString *error)
                     labelFix.addBindValue(labelScan.value(0).toString());
                     labelFix.exec();
                 }
+            }
+        }
+    }
+
+    // Remediation plan WS2.2 backfill: scopes created before the scope-default
+    // orientation vector lived on the scope get it copied from their existing
+    // scope-default markup, so cross-document pages unblock on old projects.
+    {
+        QSqlQuery scopeScan(m_database);
+        if (scopeScan.exec(QStringLiteral("SELECT id, specifications_json FROM scopes"))) {
+            while (scopeScan.next()) {
+                const QString scopeRowId = scopeScan.value(0).toString();
+                QJsonObject specifications = QJsonDocument::fromJson(scopeScan.value(1).toString().toUtf8()).object();
+                if (specifications.contains(QStringLiteral("scopeDefaultDirection"))) {
+                    continue;
+                }
+                QSqlQuery markup(m_database);
+                markup.prepare(QStringLiteral(
+                    "SELECT m.geometry_json, p.page_number FROM markups m JOIN pages p ON p.id=m.page_id "
+                    "WHERE m.scope_id=? AND m.kind='pattern_direction' AND m.deleted_at IS NULL AND m.content_json LIKE '%-default-scope-%' LIMIT 1"));
+                markup.addBindValue(scopeRowId);
+                if (!markup.exec() || !markup.next()) {
+                    continue;
+                }
+                const QJsonArray points = QJsonDocument::fromJson(markup.value(0).toString().toUtf8()).object().value(QStringLiteral("points")).toArray();
+                if (points.size() < 2) {
+                    continue;
+                }
+                const QJsonObject first = points.at(0).toObject();
+                const QJsonObject second = points.at(1).toObject();
+                specifications.insert(QStringLiteral("scopeDefaultDirection"),
+                                      QJsonObject{{QStringLiteral("x1"), first.value(QStringLiteral("x")).toDouble()},
+                                                  {QStringLiteral("y1"), first.value(QStringLiteral("y")).toDouble()},
+                                                  {QStringLiteral("x2"), second.value(QStringLiteral("x")).toDouble()},
+                                                  {QStringLiteral("y2"), second.value(QStringLiteral("y")).toDouble()},
+                                                  {QStringLiteral("sourcePage"), markup.value(1).toInt()}});
+                QSqlQuery scopeFix(m_database);
+                scopeFix.prepare(QStringLiteral("UPDATE scopes SET specifications_json=? WHERE id=?"));
+                scopeFix.addBindValue(QString::fromUtf8(QJsonDocument(specifications).toJson(QJsonDocument::Compact)));
+                scopeFix.addBindValue(scopeRowId);
+                scopeFix.exec();
             }
         }
     }

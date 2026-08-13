@@ -35,13 +35,14 @@ async function main() {
   if (scopes.ok === false) throw new Error('document never hydrated');
 
   const page = 0;
-  const st = await raw('get_state', {});
-  const W = st.calibration.pageWidthPdfPoints;
-  const H = st.calibration.pageHeightPdfPoints;
 
-  // Baseline scope with calibration + orientation + one v1 area.
-  await raw('set_scale', { page, points: [{ x: 0.2, y: 0.03 }, { x: 0.7, y: 0.03 }], realFeet: 100 });
-  const fppp = 100 / (0.5 * W);
+  // Baseline scope with calibration + orientation + one v1 area. Dimensions
+  // and calibration come from the set_scale response for the calibrated page —
+  // get_state reports the currently visible page, which may differ.
+  const scaleResult = await raw('set_scale', { page, points: [{ x: 0.2, y: 0.03 }, { x: 0.7, y: 0.03 }], realFeet: 100 });
+  const W = scaleResult.calibration.pageWidthPdfPoints;
+  const H = scaleResult.calibration.pageHeightPdfPoints;
+  const fppp = scaleResult.calibration.feetPerPdfPoint;
   const scope = await raw('create_scope', {
     label: `Materialization E2E ${Date.now()}`, type: 'Panels',
     parameters: { panelWidth: '2', panelWidthUnit: 'ft', panelLength: '4', panelLengthUnit: 'ft' },

@@ -31,6 +31,7 @@ namespace Okular
 class Annotation;
 class Document;
 }
+class QPainterPath;
 
 struct RedbeamScopeDefinition {
     QString id;
@@ -38,6 +39,11 @@ struct RedbeamScopeDefinition {
     QString type;
     QJsonObject parameters;
 };
+
+/// Material area of a boolean-composed path in PDF points squared, with
+/// openings removed by nesting-depth classification. Shared with the
+/// automation bridge's cross-document quantity aggregation.
+double redbeamScopePathAreaPdfPointsSquared(const QPainterPath &path);
 
 class OKULARPART_EXPORT RedbeamScopeStore : public QObject
 {

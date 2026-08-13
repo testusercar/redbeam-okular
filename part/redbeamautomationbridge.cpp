@@ -41,6 +41,8 @@
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QPainterPath>
+#include <QPolygonF>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QImage>
@@ -2719,6 +2721,137 @@ QJsonObject RedbeamAutomationBridge::createScope(const QJsonObject &params)
     return object;
 }
 
+// Remediation plan WS2.3 (Round 3 defect #02): the desktop calculation is
+// focused-document-only, so a scope spanning several PDFs reported a different
+// "complete" total per focused document and the true project total existed
+// nowhere. This walks the ACCEPTED project markups of every document and
+// aggregates net area with per-document readiness. Slice math mirrors the
+// layout engine (union of areas, cutouts clipped by intersection, material
+// area by nesting depth), so a document's slice equals its focused-document
+// total. Layout-derived piece counts (panels, stock, connectors) remain
+// focused-document values on the top-level quantities block.
+static bool redbeamScopeDefaultDirectionIsUsable(const RedbeamScopeDefinition &scope)
+{
+    const QJsonObject vector = scope.parameters.value(QStringLiteral("scopeDefaultDirection")).toObject();
+    if (vector.isEmpty()) {
+        return false;
+    }
+    const double dx = vector.value(QStringLiteral("x2")).toDouble() - vector.value(QStringLiteral("x1")).toDouble();
+    const double dy = vector.value(QStringLiteral("y2")).toDouble() - vector.value(QStringLiteral("y1")).toDouble();
+    return dx != 0.0 || dy != 0.0;
+}
+
+static QJsonObject redbeamProjectCalculationSummary(RedbeamProjectSession *session, const RedbeamScopeDefinition &scope)
+{
+    QJsonObject summary;
+    const bool specDirection = redbeamScopeDefaultDirectionIsUsable(scope);
+    const RedbeamQueryResult documentsResult = session->queries()->execute({RedbeamQueryType::Documents, {}});
+    if (!documentsResult.ok) {
+        return summary;
+    }
+    QJsonArray documentArray;
+    double totalSquareFeet = 0.0;
+    int markedPages = 0;
+    int readyPages = 0;
+    for (const QJsonValue &documentValue : documentsResult.data.value(QStringLiteral("documents")).toArray()) {
+        const QJsonObject documentRecord = documentValue.toObject();
+        const QString documentId = documentRecord.value(QStringLiteral("id")).toString();
+        const RedbeamQueryResult navResult = session->queries()->execute({RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), documentId}}});
+        if (!navResult.ok) {
+            continue;
+        }
+        double documentSquareFeet = 0.0;
+        int documentMarked = 0;
+        int documentReady = 0;
+        QJsonArray blockers;
+        for (const QJsonValue &pageValue : navResult.data.value(QStringLiteral("pages")).toArray()) {
+            const QJsonObject pageRecord = pageValue.toObject();
+            const RedbeamQueryResult markupResult = session->queries()->execute(
+                {RedbeamQueryType::PageMarkupProjection, {{QStringLiteral("pageId"), pageRecord.value(QStringLiteral("id")).toString()}}});
+            if (!markupResult.ok) {
+                continue;
+            }
+            const double pageWidth = pageRecord.value(QStringLiteral("widthPdfPoints")).toDouble();
+            const double pageHeight = pageRecord.value(QStringLiteral("heightPdfPoints")).toDouble();
+            const auto polygonPath = [pageWidth, pageHeight](const QJsonObject &geometry) {
+                QPolygonF polygon;
+                for (const QJsonValue &pointValue : geometry.value(QStringLiteral("points")).toArray()) {
+                    const QJsonObject point = pointValue.toObject();
+                    polygon.append(QPointF(point.value(QStringLiteral("x")).toDouble() * pageWidth, point.value(QStringLiteral("y")).toDouble() * pageHeight));
+                }
+                QPainterPath path;
+                if (polygon.size() >= 3) {
+                    path.addPolygon(polygon);
+                    path.closeSubpath();
+                }
+                return path;
+            };
+            QPainterPath areasPath;
+            QList<QPainterPath> cutoutPaths;
+            bool pageHasOrientation = false;
+            for (const QJsonValue &markupValue : markupResult.data.value(QStringLiteral("markups")).toArray()) {
+                const QJsonObject markup = markupValue.toObject();
+                if (markup.value(QStringLiteral("scopeId")).toString() != scope.id) {
+                    continue;
+                }
+                const QString kind = markup.value(QStringLiteral("kind")).toString();
+                if (kind == QLatin1String("area")) {
+                    const QPainterPath areaPath = polygonPath(markup.value(QStringLiteral("geometry")).toObject());
+                    areasPath = areasPath.isEmpty() ? areaPath : areasPath.united(areaPath);
+                } else if (kind == QLatin1String("cutout")) {
+                    cutoutPaths.append(polygonPath(markup.value(QStringLiteral("geometry")).toObject()));
+                } else if (kind == QLatin1String("pattern_direction")) {
+                    pageHasOrientation = true;
+                }
+            }
+            if (areasPath.isEmpty()) {
+                continue;
+            }
+            ++documentMarked;
+            ++markedPages;
+            const double feetPerPdfPoint = pageRecord.value(QStringLiteral("feetPerPdfPoint")).toDouble();
+            QString blocker;
+            if (feetPerPdfPoint <= 0.0) {
+                blocker = QStringLiteral("set scale/calibration");
+            } else if (!specDirection && !pageHasOrientation) {
+                blocker = QStringLiteral("add an Area, Page, or Scope Default Orientation");
+            }
+            if (!blocker.isEmpty()) {
+                blockers.append(QJsonObject{{QStringLiteral("pageNumber"), pageRecord.value(QStringLiteral("pageNumber")).toInt()},
+                                            {QStringLiteral("pageLabel"), pageRecord.value(QStringLiteral("label")).toString()},
+                                            {QStringLiteral("blocker"), blocker}});
+                continue;
+            }
+            ++documentReady;
+            ++readyPages;
+            QPainterPath netPath = areasPath;
+            for (const QPainterPath &cutoutPath : std::as_const(cutoutPaths)) {
+                if (netPath.intersects(cutoutPath) || cutoutPath.contains(netPath.boundingRect().center())) {
+                    netPath = netPath.subtracted(cutoutPath);
+                }
+            }
+            documentSquareFeet += redbeamScopePathAreaPdfPointsSquared(netPath) * feetPerPdfPoint * feetPerPdfPoint;
+        }
+        if (documentMarked > 0) {
+            documentArray.append(QJsonObject{{QStringLiteral("documentId"), documentId},
+                                             {QStringLiteral("relativePath"), documentRecord.value(QStringLiteral("relativePath")).toString()},
+                                             {QStringLiteral("markedPages"), documentMarked},
+                                             {QStringLiteral("readyPages"), documentReady},
+                                             {QStringLiteral("netSquareFeet"), documentSquareFeet},
+                                             {QStringLiteral("complete"), documentMarked == documentReady},
+                                             {QStringLiteral("blockers"), blockers}});
+            totalSquareFeet += documentSquareFeet;
+        }
+    }
+    summary.insert(QStringLiteral("documents"), documentArray);
+    summary.insert(QStringLiteral("markedPages"), markedPages);
+    summary.insert(QStringLiteral("readyPages"), readyPages);
+    summary.insert(QStringLiteral("complete"), markedPages > 0 && markedPages == readyPages);
+    summary.insert(QStringLiteral("totalSquareFeet"), totalSquareFeet);
+    summary.insert(QStringLiteral("basis"), QStringLiteral("accepted project markups; union of areas minus intersecting cutouts per page"));
+    return summary;
+}
+
 QJsonObject RedbeamAutomationBridge::getScopeCalculation(const QJsonObject &params) const
 {
     if (!m_part || !m_part->m_redbeamScopeStore || !m_part->m_redbeamScopePanel) {
@@ -2733,7 +2866,11 @@ QJsonObject RedbeamAutomationBridge::getScopeCalculation(const QJsonObject &para
         return failure;
     }
 
-    return m_part->m_redbeamScopePanel->scopeCalculationStatus(scope.id);
+    QJsonObject status = m_part->m_redbeamScopePanel->scopeCalculationStatus(scope.id);
+    if (m_part->m_redbeamProjectSession) {
+        status[QStringLiteral("project")] = redbeamProjectCalculationSummary(m_part->m_redbeamProjectSession, scope);
+    }
+    return status;
 }
 
 QJsonObject RedbeamAutomationBridge::updateScope(const QJsonObject &params)
@@ -3155,6 +3292,24 @@ QJsonObject RedbeamAutomationBridge::createPatternDirection(const QJsonObject &p
         m_part->m_document->removePageAnnotation(existingDirection.page, existingDirection.annotation);
     }
     m_part->m_document->addPageAnnotation(pageIndex, annotation);
+
+    if (scopeDirection) {
+        // Remediation plan WS2.2: scopes are project-owned, but the scope
+        // default orientation lived only as an annotation in one document, so
+        // every other document's pages stayed blocked (Round 3 defect #02).
+        // Persist the direction vector on the scope itself; the layout engine
+        // falls back to it when no orientation annotation exists in-document.
+        RedbeamScopeDefinition updated = m_part->m_redbeamScopeStore->scopeById(scope.id);
+        if (!updated.id.isEmpty()) {
+            updated.parameters[QStringLiteral("scopeDefaultDirection")] =
+                QJsonObject{{QStringLiteral("x1"), points.at(0).x},
+                            {QStringLiteral("y1"), points.at(0).y},
+                            {QStringLiteral("x2"), points.at(1).x},
+                            {QStringLiteral("y2"), points.at(1).y},
+                            {QStringLiteral("sourcePage"), pageIndex}};
+            m_part->m_redbeamScopeStore->updateScope(updated);
+        }
+    }
 
     QJsonObject object;
     object[QStringLiteral("ok")] = true;

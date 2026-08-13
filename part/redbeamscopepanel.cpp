@@ -940,6 +940,25 @@ static bool redbeamDirectionIsScopeDefault(const Okular::Annotation *annotation)
     return annotation && annotation->uniqueName().startsWith(QStringLiteral("redbeam-pattern-direction-default-scope-"));
 }
 
+// Remediation plan WS2.2: scopes are project-owned, but the Scope Default
+// Orientation historically lived only as an annotation inside one document, so
+// a scope spanning several PDFs stayed blocked everywhere else (Round 3 defect
+// #02). The direction vector is now also persisted on the scope itself
+// (specifications key "scopeDefaultDirection"); these helpers let the layout
+// engine and the preflight blocker fall back to it when no orientation
+// annotation exists in the focused document.
+static QLineF redbeamScopeDefaultDirectionFromSpecifications(const RedbeamScopeDefinition &scope)
+{
+    const QJsonObject vector = scope.parameters.value(QStringLiteral("scopeDefaultDirection")).toObject();
+    if (vector.isEmpty()) {
+        return QLineF();
+    }
+    return QLineF(vector.value(QStringLiteral("x1")).toDouble(),
+                  vector.value(QStringLiteral("y1")).toDouble(),
+                  vector.value(QStringLiteral("x2")).toDouble(),
+                  vector.value(QStringLiteral("y2")).toDouble());
+}
+
 static QLineF redbeamDirectionLineForTargetPage(Okular::Document *document,
                                                 const ScopedAnnotationRef &directionRef,
                                                 double targetPageWidth,
@@ -3053,6 +3072,20 @@ static bool redbeamComputeLayoutForScope(Okular::Document *document, const QStri
             scopeDefaultDirectionRef = &ref;
         }
     }
+    QScopedPointer<Okular::LineAnnotation> syntheticScopeDefault;
+    ScopedAnnotationRef syntheticScopeDefaultHolder;
+    if (!scopeDefaultDirectionRef) {
+        const QLineF specDirection = redbeamScopeDefaultDirectionFromSpecifications(scope);
+        if (specDirection.length() > 0.0) {
+            syntheticScopeDefault.reset(new Okular::LineAnnotation());
+            syntheticScopeDefault->setUniqueName(QStringLiteral("redbeam-pattern-direction-default-scope-%1-specification").arg(scopeId));
+            syntheticScopeDefault->setLinePoints({Okular::NormalizedPoint(specDirection.x1(), specDirection.y1()),
+                                                  Okular::NormalizedPoint(specDirection.x2(), specDirection.y2())});
+            syntheticScopeDefaultHolder.page = targetPage;
+            syntheticScopeDefaultHolder.annotation = syntheticScopeDefault.data();
+            scopeDefaultDirectionRef = &syntheticScopeDefaultHolder;
+        }
+    }
     const ScopedAnnotationRef *pageDefaultDirectionRef = nullptr;
     for (const ScopedAnnotationRef &ref : directionRefs) {
         if (ref.page != targetPage || redbeamDirectionIsScopeDefault(ref.annotation) || !redbeamDirectionShapeKey(ref.annotation).isEmpty()) {
@@ -3353,6 +3386,9 @@ static QString redbeamLayoutPreflightBlockerForPage(Okular::Document *document, 
     }
     if (scopeDefaultDirectionCount > 1) {
         return i18n("multiple Scope Default Orientations are present; keep one Scope Default Orientation");
+    }
+    if (scopeDefaultDirectionCount <= 0 && redbeamScopeDefaultDirectionFromSpecifications(scope).length() > 0.0) {
+        scopeDefaultDirectionCount = 1;
     }
     if (pageDirectionRefs.isEmpty() && scopeDefaultDirectionCount <= 0) {
         return i18n("add an Area, Page, or Scope Default Orientation");
@@ -8750,4 +8786,9 @@ void RedbeamScopePanel::activateScopeTool(const QString &scopeId, int tool)
             m_pageView->displayMessage(i18n("Redbeam tool active."), detail, PageViewMessage::Info, 2500);
         }
     }
+}
+
+double redbeamScopePathAreaPdfPointsSquared(const QPainterPath &path)
+{
+    return redbeamPathAreaPdfPointsSquared(path);
 }

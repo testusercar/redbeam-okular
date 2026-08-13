@@ -2566,8 +2566,14 @@ void Part::redbeamSynchronizeProjectPages()
         RedbeamPageDescriptor descriptor;
         descriptor.pageNumber = static_cast<int>(index);
         descriptor.label = page->label();
-        descriptor.widthPdfPoints = page->width();
-        descriptor.heightPdfPoints = page->height();
+        // Okular::Page::width() is a device-dependent unit (72 dpi times the
+        // display ratio), which poisoned every consumer that combined stored
+        // dimensions with feet-per-PDF-point calibrations (the cross-document
+        // aggregate came out 5.53x high on this machine). Store true PDF
+        // points; rows refresh on the next open via the upsert.
+        const Redbeam::ScaleContext scaleContext = Redbeam::scaleContextForPage(m_document, static_cast<int>(index));
+        descriptor.widthPdfPoints = scaleContext.isValid() ? scaleContext.pageWidthPdfPoints : page->width();
+        descriptor.heightPdfPoints = scaleContext.isValid() ? scaleContext.pageHeightPdfPoints : page->height();
         descriptor.rotation = static_cast<int>(page->orientation());
         descriptor.nativeTextAvailable = page->hasTextPage() && !page->text().trimmed().isEmpty();
         descriptors.append(descriptor);
