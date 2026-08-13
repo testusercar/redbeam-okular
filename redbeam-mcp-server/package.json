@@ -20,6 +20,7 @@
     "e2e:adversarial": "node e2e/adversarial.e2e.js",
     "e2e:materialization": "node e2e/materialization.e2e.js",
     "e2e:crossdoc": "node e2e/cross-document.e2e.js",
+    "e2e:export": "node e2e/export.e2e.js",
     "ui:state": "node ui-driver.js state",
     "ui:cycle": "node ui-driver.js cycle",
     "test": "node test.js && node protocol.test.js && node calculation-regression.test.js && node deletion-lifecycle-regression.test.js",
