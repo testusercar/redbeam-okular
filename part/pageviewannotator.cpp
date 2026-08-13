@@ -1430,6 +1430,12 @@ public:
         return QList<Okular::Annotation *>() << ann;
     }
 
+public:
+    bool creationInProgress() const override
+    {
+        return clicked;
+    }
+
 protected:
     bool clicked;
     bool m_block;
@@ -2063,6 +2069,12 @@ public:
         return QList<Okular::Annotation *>() << ann;
     }
 
+public:
+    bool creationInProgress() const override
+    {
+        return pressActive || !points.isEmpty();
+    }
+
 private:
     QList<Okular::NormalizedPoint> points;
     Okular::NormalizedPoint newPoint;
@@ -2445,6 +2457,11 @@ bool PageViewAnnotator::annotating() const
     return active() && m_lockedItem;
 }
 
+bool PageViewAnnotator::annotationInProgress() const
+{
+    return m_engine && m_lockedItem && m_engine->creationInProgress();
+}
+
 QCursor PageViewAnnotator::cursor() const
 {
     return m_engine ? m_engine->cursor() : Qt::CrossCursor;
@@ -2644,12 +2661,16 @@ QRect PageViewAnnotator::performRouteMouseOrTabletEvent(const AnnotatorEngine::E
 
 QRect PageViewAnnotator::routeMouseEvent(QMouseEvent *e, PageViewItem *item)
 {
-    redbeamSnapLog(QStringLiteral("route-mouse-event type=%1 button=%2 item=%3 active=%4 engine=%5")
-                       .arg(int(e->type()))
-                       .arg(int(e->button()))
-                       .arg(item ? QStringLiteral("yes") : QStringLiteral("no"))
-                       .arg(active() ? QStringLiteral("true") : QStringLiteral("false"))
-                       .arg(m_engine ? QStringLiteral("set") : QStringLiteral("null")));
+    // Move events arrive at cursor rate; logging (and flushing) each one
+    // stalls drawing. Only presses/releases carry diagnostic value.
+    if (e->type() != QEvent::MouseMove) {
+        redbeamSnapLog(QStringLiteral("route-mouse-event type=%1 button=%2 item=%3 active=%4 engine=%5")
+                           .arg(int(e->type()))
+                           .arg(int(e->button()))
+                           .arg(item ? QStringLiteral("yes") : QStringLiteral("no"))
+                           .arg(active() ? QStringLiteral("true") : QStringLiteral("false"))
+                           .arg(m_engine ? QStringLiteral("set") : QStringLiteral("null")));
+    }
     AnnotatorEngine::EventType eventType;
     AnnotatorEngine::Button button;
     AnnotatorEngine::Modifiers modifiers;

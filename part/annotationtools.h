@@ -61,6 +61,14 @@ public:
         return m_creationCompleted;
     }
 
+    /// Whether the user has started, but not yet finished, drawing this
+    /// annotation (at least one committed vertex or an active press-drag).
+    /// The page view edge-pans the viewport while this is true.
+    virtual bool creationInProgress() const
+    {
+        return false;
+    }
+
     void setItem(PageViewItem *item)
     {
         m_item = item;
@@ -118,6 +126,11 @@ public:
     // These are two alternative ways to get the resulting path. Don't call them both!
     QList<Okular::Annotation *> end() override;
     SmoothPath endSmoothPath();
+
+    bool creationInProgress() const override
+    {
+        return !points.isEmpty();
+    }
 
 private:
     // data

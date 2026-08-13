@@ -3554,9 +3554,13 @@ void Document::modifyPageAnnotationProperties(int page, Annotation *annotation)
         return;
     }
     QDomNode prevProps = d->m_prevPropsOfAnnotBeingModified;
+    // Clear the pending snapshot before pushing: the undo stack executes the
+    // command synchronously, and its change notifications can re-enter code
+    // that legitimately starts a new prepare/modify pair (e.g. Redbeam
+    // measurement labels refreshing in response to the annotation change).
+    d->m_prevPropsOfAnnotBeingModified.clear();
     QUndoCommand *uc = new Okular::ModifyAnnotationPropertiesCommand(d, annotation, page, prevProps, annotation->getAnnotationPropertiesDomNode());
     d->m_undoStack->push(uc);
-    d->m_prevPropsOfAnnotBeingModified.clear();
 }
 
 void Document::translatePageAnnotation(int page, Annotation *annotation, const NormalizedPoint &delta)

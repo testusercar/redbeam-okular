@@ -27,6 +27,7 @@
     <file alias="crosshair.svg">icons/free-line/crosshair.svg</file>
     <file alias="direction.svg">icons/free-line/direction.svg</file>
     <file alias="move.svg">icons/free-line/move.svg</file>
+    <file alias="hand.svg">icons/free-line/hand.svg</file>
     <file alias="pencil.svg">icons/free-line/pencil.svg</file>
     <file alias="highlighter.svg">icons/free-line/highlighter.svg</file>
     <file alias="comment.svg">icons/free-line/comment.svg</file>

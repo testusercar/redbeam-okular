@@ -195,6 +195,9 @@ public:
 
 public Q_SLOTS: // dbus
     Q_SCRIPTABLE Q_NOREPLY void goToPage(uint page) override;
+    // Centers the viewport on a normalized page rect (0-based page index);
+    // used by the shell's markup-row navigation and the automation bridge.
+    Q_SCRIPTABLE Q_NOREPLY void redbeamCenterOnRect(int pageIndex, double left, double top, double right, double bottom);
     Q_SCRIPTABLE Q_NOREPLY void openDocument(const QString &doc);
     Q_SCRIPTABLE uint pages();
     Q_SCRIPTABLE uint currentPage();
@@ -464,6 +467,7 @@ private:
     QTimer *m_redbeamTextIndexTimer = nullptr;
     QString m_redbeamTextIndexJobId;
     int m_redbeamTextIndexTotal = 0;
+    bool m_redbeamPageSyncRetryPending = false;
 
     // document watcher (and reloader) variables
     KDirWatch *m_watcher;

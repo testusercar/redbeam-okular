@@ -22,7 +22,7 @@ void RedbeamTakeoffRenderProfileTest::protectsSharePointCacheDestinations()
     QVERIFY(RedbeamTakeoffRenderService::isProtectedSharePointPath(
         QStringLiteral("c:\\users\\aaron\\maxxit group\\MAXXiT Systems Team Site - Ramp")));
     QVERIFY(!RedbeamTakeoffRenderService::isProtectedSharePointPath(
-        QStringLiteral("C:/Users/aaron/Dev Projects/260415 - REDBEAM/REDBEAM TAKEOFF TRAINING DATASET/cache")));
+        QStringLiteral("C:/Users/aaron/Dev Projects/260807 - REDBEAM ML Training/REDBEAM TAKEOFF TRAINING DATASET/cache")));
 }
 
 void RedbeamTakeoffRenderProfileTest::contentAddressedCacheKeyIsStable()

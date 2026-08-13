@@ -68,6 +68,9 @@ public:
     bool active() const;
     // @return Are we currently annotating (using the selected tool)?
     bool annotating() const;
+    // @return Is a drawing actually in progress (dragging, or mid-polygon
+    // with at least one committed vertex)? Drives edge auto-panning.
+    bool annotationInProgress() const;
 
     void setSignatureMode(bool enabled);
     bool signatureMode() const;

@@ -2568,8 +2568,18 @@ void Part::redbeamSynchronizeProjectPages()
     QString error;
     if (!m_redbeamProjectSession->synchronizeDocumentPages(m_redbeamProjectDocumentId, descriptors, nullptr, &error)) {
         qWarning() << "REDBEAM could not synchronize project pages:" << error;
+        // Transient SQLite contention (another window or a background job held
+        // the write lock): retry once after the writer has had time to finish.
+        if (error.contains(QLatin1String("locked"), Qt::CaseInsensitive) && !m_redbeamPageSyncRetryPending) {
+            m_redbeamPageSyncRetryPending = true;
+            QTimer::singleShot(1500, this, [this] {
+                m_redbeamPageSyncRetryPending = false;
+                redbeamSynchronizeProjectPages();
+            });
+        }
         return;
     }
+    m_redbeamPageSyncRetryPending = false;
     if (!m_redbeamTextIndexTimer) {
         m_redbeamTextIndexTimer = new QTimer(this);
         m_redbeamTextIndexTimer->setInterval(0);
@@ -3383,6 +3393,18 @@ void Part::goToPage(uint page)
     }
 }
 
+void Part::redbeamCenterOnRect(int pageIndex, double left, double top, double right, double bottom)
+{
+    if (!m_document || !m_pageView || pageIndex < 0 || pageIndex >= static_cast<int>(m_document->pages())) {
+        return;
+    }
+    QRectF rect(QPointF(left, top), QPointF(right, bottom));
+    if (rect.isNull() || rect.isEmpty()) {
+        rect = QRectF(0.45, 0.45, 0.1, 0.1);
+    }
+    m_pageView->redbeamAutomationCenterOn(pageIndex, rect, 0.0);
+}
+
 void Part::openDocument(const QString &doc)
 {
     openUrl(QUrl::fromUserInput(doc));
@@ -3997,6 +4019,21 @@ bool Part::closeUrl(bool promptToSave)
     }
 
     redbeamDisarmAutosave(QStringLiteral("close"));
+
+    // A text-index job left "running" after its document closes would keep
+    // the title-bar status chip stuck on "Indexing N%" forever.
+    if (m_redbeamTextIndexTimer) {
+        m_redbeamTextIndexTimer->stop();
+    }
+    m_redbeamTextIndexQueue.clear();
+    if (m_redbeamProjectSession && !m_redbeamTextIndexJobId.isEmpty()) {
+        m_redbeamProjectSession->jobs()->update(m_redbeamTextIndexJobId,
+                                                QStringLiteral("cancelled"),
+                                                0.0,
+                                                {{QStringLiteral("reason"), QStringLiteral("document-closed")}});
+        m_redbeamTextIndexJobId.clear();
+        m_redbeamTextIndexTotal = 0;
+    }
 
     m_document->setHistoryClean(true);
 

@@ -14,6 +14,7 @@
 #include <QWidget>
 
 class QFileSystemModel;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QModelIndex;
@@ -42,6 +43,7 @@ Q_SIGNALS:
 private Q_SLOTS:
     void applyFilter(const QString &text);
     void openIndex(const QModelIndex &index);
+    void handleDoubleClick(const QModelIndex &index);
     void showContextMenu(const QPoint &position);
     void saveExpandedState();
     void restoreExpandedState();
@@ -49,12 +51,21 @@ private Q_SLOTS:
 private:
     QString pathForIndex(const QModelIndex &index) const;
     QString expansionSettingsKey() const;
+    // Folder drill-in: sets the tree root to a folder inside the project and
+    // swaps the caps title for a clickable breadcrumb back up the path.
+    void drillInto(const QString &absolutePath);
+    void rebuildBreadcrumb();
+    void applyRootIndex();
 
     QString m_rootPath;
+    QString m_drillPath;
     QString m_lastOpenedPath;
     QElapsedTimer m_lastOpenElapsed;
+    QElapsedTimer m_lastDrillElapsed;
     int m_documentCount = 0;
     bool m_filterActive = false;
+    QWidget *m_breadcrumbRow = nullptr;
+    QHBoxLayout *m_breadcrumbLayout = nullptr;
     QLabel *m_projectNameLabel = nullptr;
     QLabel *m_projectPathLabel = nullptr;
     QLabel *m_statusLabel = nullptr;

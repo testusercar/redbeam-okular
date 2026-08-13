@@ -1898,6 +1898,31 @@ void Shell::setupRedbeamWorkspace()
                 break;
             }
         });
+        connect(m_redbeamRightWorkspace, &RedbeamRightWorkspace::documentNavigationRequested, this, [this](const QString &relativePath) {
+            if (relativePath.isEmpty() || m_projectRoot.isEmpty()) return;
+            openProjectDocument(QUrl::fromLocalFile(QDir(m_projectRoot).filePath(relativePath)));
+        });
+        connect(m_redbeamRightWorkspace,
+                &RedbeamRightWorkspace::markupNavigationRequested,
+                this,
+                [this](const QString &relativePath, int pageNumber, const QRectF &bounds) {
+                    if (relativePath.isEmpty() || m_projectRoot.isEmpty()) return;
+                    openProjectDocument(QUrl::fromLocalFile(QDir(m_projectRoot).filePath(relativePath)));
+                    // Navigate after the tab switch settles so the target part
+                    // is current and its viewport exists.
+                    QTimer::singleShot(0, this, [this, pageNumber, bounds] {
+                        if (!m_tabWidget || m_tabWidget->currentIndex() < 0) return;
+                        KParts::ReadWritePart *part = m_tabs.at(m_tabWidget->currentIndex()).part;
+                        QMetaObject::invokeMethod(part, "goToPage", Q_ARG(uint, static_cast<uint>(pageNumber + 1)));
+                        QMetaObject::invokeMethod(part,
+                                                  "redbeamCenterOnRect",
+                                                  Q_ARG(int, pageNumber),
+                                                  Q_ARG(double, bounds.left()),
+                                                  Q_ARG(double, bounds.top()),
+                                                  Q_ARG(double, bounds.right()),
+                                                  Q_ARG(double, bounds.bottom()));
+                    });
+                });
         m_redbeamRightDock->setWidget(m_redbeamRightWorkspace);
         m_redbeamRightDock->setMinimumWidth(380);
         m_redbeamRightDock->setMaximumWidth(380);
@@ -1928,6 +1953,15 @@ void Shell::setupRedbeamWorkspace()
             if (m_redbeamContextWindow) m_redbeamContextWindow->setLinkedScopeId(scopeId);
         });
         connect(m_redbeamScopeDock, &RedbeamScopeDock::popOutRequested, this, &Shell::popOutRedbeamScopeWorkspace);
+        connect(m_redbeamScopeDock, &RedbeamScopeDock::scopeCreationRequested, this, [this] {
+            // "New scope" in the dock's picker: reveal the estimates panel and
+            // start the inline scope-creation editor there.
+            if (m_redbeamRightDock) {
+                m_redbeamRightDrawerOpened = true;
+                m_redbeamRightDock->show();
+            }
+            if (m_redbeamRightWorkspace) m_redbeamRightWorkspace->beginScopeCreation();
+        });
     }
     m_redbeamScopeDock->setSession(m_projectSession.get());
     m_redbeamScopeDockHost->show();
@@ -2193,7 +2227,13 @@ void Shell::setCaption(const QString &caption)
             }
         }
 
-        m_tabWidget->setTabText(activeTab, tabCaption);
+        // Caption updates can arrive while the active tab's document is still
+        // loading (url not set yet). Blanking the tab text here made the top
+        // document strip treat the tab as an untitled placeholder, collapse it
+        // out of view, and re-route the selection back to another tab.
+        if (!tabCaption.isEmpty()) {
+            m_tabWidget->setTabText(activeTab, tabCaption);
+        }
     }
 
     if (m_projectSession) {

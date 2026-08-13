@@ -64,9 +64,6 @@ QString redbeamTocDocumentFingerprint(const QString &documentPath)
 
 constexpr int RedbeamTocSeriesBandHeight = 22;
 constexpr int RedbeamTocMarkupDotDiameter = 5;
-constexpr int RedbeamTocScopeDotDiameter = 8;
-constexpr int RedbeamTocScopeDotGap = 3;
-constexpr int RedbeamTocMaxVisibleScopeMarkers = 5;
 
 // Sheet-code series for an outline entry: the leading token up to the first
 // separator, with the trailing sheet number reduced to its first digit, so
@@ -106,106 +103,12 @@ QString redbeamTocMiddleSegment(const QString &entryText)
     return parts.size() >= 2 ? parts.at(1).trimmed() : QString();
 }
 
-struct RedbeamTocScopeMarker {
-    QString slug;
-    QString label;
-    QColor color;
-    int overflowCount = 0;
-};
-
-struct RedbeamTocScopeConfig {
-    bool loaded = false;
-    QString documentPath;
-    QSet<QString> scopeIds;
-    QHash<QString, QString> labels;
-    QHash<QString, QColor> colors;
-};
-
-// Mirrors redbeamDelegateScopeSlugFromUniqueName in part/pageitemdelegate.cpp.
-QString redbeamTocScopeSlugFromUniqueName(const QString &uniqueName)
-{
-    if (!uniqueName.startsWith(QStringLiteral("redbeam-")) || uniqueName.startsWith(QStringLiteral("redbeam-payload-")) || uniqueName.startsWith(QStringLiteral("redbeam-layout-preview-"))
-        || uniqueName.startsWith(QStringLiteral("redbeam-calibration"))) {
-        return QString();
-    }
-
-    static const QRegularExpression scopedUuidRe(QStringLiteral("-scope-(.+)-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"));
-    const QRegularExpressionMatch match = scopedUuidRe.match(uniqueName);
-    return match.hasMatch() ? match.captured(1).toLower() : QString();
-}
-
 // True for annotations that count as Redbeam markups on a sheet (excludes the
 // internal payload/preview/calibration bookkeeping annotations).
 bool redbeamTocIsMarkupAnnotation(const QString &uniqueName)
 {
     return uniqueName.startsWith(QStringLiteral("redbeam-")) && !uniqueName.startsWith(QStringLiteral("redbeam-payload-")) && !uniqueName.startsWith(QStringLiteral("redbeam-layout-preview-"))
         && !uniqueName.startsWith(QStringLiteral("redbeam-calibration"));
-}
-
-RedbeamTocScopeConfig redbeamTocScopeConfigForDocument(Okular::Document *document)
-{
-    RedbeamTocScopeConfig config;
-    config.loaded = true;
-    if (!document) {
-        return config;
-    }
-
-    config.documentPath = document->currentDocument().toDisplayString(QUrl::PreferLocalFile);
-    QSettings settings;
-    const QByteArray raw = settings.value(QStringLiteral("Redbeam/ScopeSidebar/%1/scopes").arg(redbeamTocDocumentFingerprint(config.documentPath))).toByteArray();
-    const QJsonArray scopes = QJsonDocument::fromJson(raw).array();
-    for (const QJsonValue &value : scopes) {
-        const QJsonObject object = value.toObject();
-        const QString slug = redbeamTocScopeSlug(object.value(QStringLiteral("id")).toString());
-        if (slug.isEmpty()) {
-            continue;
-        }
-
-        config.scopeIds.insert(slug);
-
-        const QString label = object.value(QStringLiteral("label")).toString();
-        if (!label.isEmpty()) {
-            config.labels.insert(slug, label);
-        }
-
-        const QString colorValue = object.value(QStringLiteral("parameters")).toObject().value(QStringLiteral("scopeColor")).toString();
-        QColor color(colorValue.isEmpty() ? QStringLiteral("#2d9cdb") : colorValue);
-        if (!color.isValid()) {
-            color = QColor(QStringLiteral("#2d9cdb"));
-        }
-        config.colors.insert(slug, color);
-    }
-    return config;
-}
-
-QVector<RedbeamTocScopeMarker> redbeamTocVisibleScopeMarkers(QVector<RedbeamTocScopeMarker> markers)
-{
-    if (markers.size() <= RedbeamTocMaxVisibleScopeMarkers) {
-        return markers;
-    }
-
-    const int visibleScopeCount = RedbeamTocMaxVisibleScopeMarkers - 1;
-    const int overflowCount = markers.size() - visibleScopeCount;
-    markers.resize(visibleScopeCount);
-    markers.append({QString(), QStringLiteral("+%1").arg(overflowCount), QColor(QStringLiteral("#6b7280")), overflowCount});
-    return markers;
-}
-
-QVector<QRectF> redbeamTocScopeDotRects(const QRect &rect, Qt::LayoutDirection direction, int count)
-{
-    QVector<QRectF> rects;
-    if (count <= 0) {
-        return rects;
-    }
-    const int dotStep = RedbeamTocScopeDotDiameter + RedbeamTocScopeDotGap;
-    const int totalWidth = RedbeamTocScopeDotDiameter + (count - 1) * dotStep;
-    int x = direction == Qt::RightToLeft ? rect.left() + 3 + totalWidth - RedbeamTocScopeDotDiameter : rect.right() - totalWidth - 3;
-    const int y = rect.top() + (rect.height() - RedbeamTocScopeDotDiameter) / 2;
-    for (int i = 0; i < count; ++i) {
-        rects.append(QRectF(x, y, RedbeamTocScopeDotDiameter, RedbeamTocScopeDotDiameter));
-        x += direction == Qt::RightToLeft ? -dotStep : dotStep;
-    }
-    return rects;
 }
 }
 
@@ -226,13 +129,10 @@ public:
     void clearRedbeamCaches(int page = -1)
     {
         clearScopeMarkerCache(page);
-        m_scopeConfig = RedbeamTocScopeConfig();
         m_seriesHeaderCache.clear();
         if (page < 0) {
-            m_markerCache.clear();
             m_markupCache.clear();
         } else {
-            m_markerCache.remove(page);
             m_markupCache.remove(page);
         }
     }
@@ -283,56 +183,33 @@ protected:
         pageFont.setFamily(QStringLiteral("IBM Plex Mono"));
         const QFontMetrics pageMetrics(pageFont);
         const QFontMetrics textMetrics(option.font);
-        const int dotColumnWidth = RedbeamTocMarkupDotDiameter + 4;
-        const int pageWidth = pageMetrics.horizontalAdvance(page) + 8;
-        const QVector<RedbeamTocScopeMarker> markers = pageOk ? scopeMarkersForPage(pageIndex) : QVector<RedbeamTocScopeMarker>();
-        const int markerWidth = markers.isEmpty() ? 0 : RedbeamTocScopeDotDiameter + (markers.size() - 1) * (RedbeamTocScopeDotDiameter + RedbeamTocScopeDotGap) + 8;
+        // A single clean markup dot sits immediately LEFT of the page number;
+        // the old per-scope dot cluster is intentionally retired.
+        const bool hasMarkup = pageOk && pageHasRedbeamMarkup(pageIndex);
+        const int dotColumnWidth = RedbeamTocMarkupDotDiameter + 5;
+        const int pageWidth = pageMetrics.horizontalAdvance(page) + 6;
 
         painter->save();
         painter->setClipRect(rect);
 
-        const QRect textRect = rect.adjusted(0, 0, -(dotColumnWidth + pageWidth + markerWidth), 0);
+        const QRect textRect = rect.adjusted(0, 0, -(dotColumnWidth + pageWidth + 2), 0);
         painter->setPen(option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Text));
         painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine, textMetrics.elidedText(text.simplified(), Qt::ElideRight, qMax(0, textRect.width())));
 
-        const QRect markerRect = rect.adjusted(0, 0, -(dotColumnWidth + pageWidth), 0);
-        const QVector<QRectF> dotRects = redbeamTocScopeDotRects(markerRect, option.direction, markers.size());
-        const QColor outlineColor = option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Base);
         const QFont normalFont = painter->font();
-        for (int i = 0; i < markers.size() && i < dotRects.size(); ++i) {
-            const RedbeamTocScopeMarker &marker = markers.at(i);
-            QColor fill = marker.color;
-            fill.setAlpha(230);
-            painter->setPen(outlineColor);
-            painter->setBrush(fill);
-            painter->drawEllipse(dotRects.at(i));
-
-            if (marker.overflowCount > 0) {
-                QFont overflowFont = painter->font();
-                overflowFont.setBold(true);
-                if (overflowFont.pointSize() > 0) {
-                    overflowFont.setPointSize(qMax(6, overflowFont.pointSize() - 3));
-                }
-                painter->setFont(overflowFont);
-                painter->setPen(fill.lightnessF() < 0.45 ? QColor(Qt::white) : QColor(Qt::black));
-                painter->drawText(dotRects.at(i).toRect(), Qt::AlignCenter, QStringLiteral("+%1").arg(marker.overflowCount));
-                painter->setFont(normalFont);
-            }
-        }
-
-        painter->setFont(pageFont);
-        painter->setPen(option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::PlaceholderText));
-        painter->drawText(QRect(rect.right() - dotColumnWidth - pageWidth, rect.top(), pageWidth, rect.height()), Qt::AlignRight | Qt::AlignVCenter, page);
-        painter->setFont(normalFont);
-
-        if (pageOk && pageHasRedbeamMarkup(pageIndex)) {
+        if (hasMarkup) {
             const qreal diameter = RedbeamTocMarkupDotDiameter;
-            const QRectF dot(rect.right() - diameter - 2.0, rect.top() + (rect.height() - diameter) / 2.0, diameter, diameter);
+            const QRectF dot(rect.right() - pageWidth - diameter - 3.0, rect.top() + (rect.height() - diameter) / 2.0, diameter, diameter);
             painter->setRenderHint(QPainter::Antialiasing, true);
             painter->setPen(Qt::NoPen);
             painter->setBrush(QColor(QStringLiteral("#4BC7D8")));
             painter->drawEllipse(dot);
         }
+
+        painter->setFont(pageFont);
+        painter->setPen(option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::PlaceholderText));
+        painter->drawText(QRect(rect.right() - pageWidth - 2, rect.top(), pageWidth, rect.height()), Qt::AlignRight | Qt::AlignVCenter, page);
+        painter->setFont(normalFont);
 
         painter->restore();
     }
@@ -423,52 +300,6 @@ private:
         painter->restore();
     }
 
-    QVector<RedbeamTocScopeMarker> scopeMarkersForPage(int pageIndex) const
-    {
-        QVector<RedbeamTocScopeMarker> markers;
-        if (!m_document || pageIndex < 0 || pageIndex >= static_cast<int>(m_document->pages())) {
-            return markers;
-        }
-        ensureScopeConfig();
-
-        const auto cached = m_markerCache.constFind(pageIndex);
-        if (cached != m_markerCache.cend()) {
-            return cached.value();
-        }
-
-        const Okular::Page *page = m_document->page(pageIndex);
-        if (!page) {
-            return markers;
-        }
-
-        QSet<QString> seenScopes;
-        for (const Okular::Annotation *annotation : page->annotations()) {
-            if (!annotation) {
-                continue;
-            }
-
-            const QString scope = redbeamTocScopeSlugFromUniqueName(annotation->uniqueName());
-            if (scope.isEmpty() || seenScopes.contains(scope)) {
-                continue;
-            }
-            seenScopes.insert(scope);
-
-            QColor color = m_scopeConfig.colors.value(scope);
-            if (!m_scopeConfig.scopeIds.contains(scope)) {
-                color = annotation->style().color();
-            }
-            if (!color.isValid()) {
-                color = QColor(QStringLiteral("#2d9cdb"));
-            }
-
-            markers.append({scope, m_scopeConfig.labels.value(scope, scope), color});
-        }
-
-        markers = redbeamTocVisibleScopeMarkers(markers);
-        m_markerCache.insert(pageIndex, markers);
-        return markers;
-    }
-
     bool pageHasRedbeamMarkup(int pageIndex) const
     {
         if (!m_document || pageIndex < 0 || pageIndex >= static_cast<int>(m_document->pages())) {
@@ -493,20 +324,9 @@ private:
         return hasMarkup;
     }
 
-    void ensureScopeConfig() const
-    {
-        const QString documentPath = m_document ? m_document->currentDocument().toDisplayString(QUrl::PreferLocalFile) : QString();
-        if (!m_scopeConfig.loaded || m_scopeConfig.documentPath != documentPath) {
-            m_scopeConfig = redbeamTocScopeConfigForDocument(m_document);
-            m_markerCache.clear();
-        }
-    }
-
     QTreeView *m_view = nullptr;
     Okular::Document *m_document = nullptr;
     mutable QModelIndex m_paintIndex;
-    mutable RedbeamTocScopeConfig m_scopeConfig;
-    mutable QHash<int, QVector<RedbeamTocScopeMarker>> m_markerCache;
     mutable QHash<int, bool> m_markupCache;
     mutable QHash<QString, QString> m_seriesHeaderCache;
 };

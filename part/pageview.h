@@ -263,6 +263,10 @@ private:
     QMenu *createProcessLinkMenu(PageViewItem *item, const QPoint eventPos);
     // used when selecting stuff, makes the view scroll as necessary to keep the mouse inside the view
     void scrollPosIntoView(const QPoint pos);
+    // Figma-style edge panning: while a Redbeam markup drawing is in progress
+    // (dragging or mid-polygon) and the cursor nears a viewport edge, keep the
+    // view scrolling toward that edge so large takeoffs never need a re-grip.
+    void updateAnnotatorEdgePan();
     QPoint viewportToContentArea(const Okular::DocumentViewport &vp) const;
 
     // called from slots to turn off trim modes mutually exclusive to id
@@ -305,6 +309,9 @@ private Q_SLOTS:
     void slotAutoScroll();
     // activated by the dragScroll timer
     void slotDragScroll();
+    // activated by the annotator edge-pan timer while a markup drawing is in
+    // progress and the cursor sits near or beyond a viewport edge
+    void slotAnnotatorEdgePan();
     // show the welcome message
     void slotShowWelcome();
     // activated by left click timer

@@ -289,64 +289,28 @@ QSize PageItemDelegate::sizeHint(const QStyleOptionViewItem &option, const QMode
 
 bool PageItemDelegate::helpEvent(QHelpEvent *event, QAbstractItemView *view, const QStyleOptionViewItem &option, const QModelIndex &index)
 {
-    if (event && event->type() == QEvent::ToolTip && redbeamContentsSingleLineMode(this)) {
-        const QVector<RedbeamScopeMarker> markers = redbeamScopeMarkersForPage(d, index);
-        const QVector<QRectF> dotRects = redbeamScopeDotRects(option.rect, option.direction, markers.size());
-        for (int i = qMin(markers.size(), dotRects.size()) - 1; i >= 0; --i) {
-            if (dotRects.at(i).contains(event->pos())) {
-                QToolTip::showText(event->globalPos(), markers.at(i).label, view);
-                return true;
-            }
-        }
-        QToolTip::hideText();
-    }
     return QItemDelegate::helpEvent(event, view, option, index);
 }
 
 void PageItemDelegate::drawDisplay(QPainter *painter, const QStyleOptionViewItem &option, const QRect &rect, const QString &text) const
 {
     if (redbeamContentsSingleLineMode(this)) {
-        QVector<RedbeamScopeMarker> markers = redbeamScopeMarkersForPage(d, d->index);
         // Contents already provides the authoritative entry title. Some PDFs
         // put the full sheet title in the page-label field, which previously
         // rendered as a dim duplicate beside every entry. Reserve the trailing
-        // metadata column for the compact numeric PDF page instead.
+        // metadata column for the compact numeric PDF page instead. The old
+        // per-scope dot cluster is retired: the sheet outline delegate draws
+        // one small clean markup dot beside the page number instead.
         const QString page = d->index.data(TOCModel::PageRole).toString();
         const QFontMetrics metrics(option.font);
         const int pageWidth = metrics.horizontalAdvance(page) + 8;
-        const int markerWidth = markers.isEmpty() ? 0 : RedbeamContentsDotDiameter + (markers.size() - 1) * (RedbeamContentsDotDiameter + RedbeamContentsDotGap) + 8;
-        QRect textRect = rect.adjusted(0, 0, -(pageWidth + markerWidth), 0);
+        QRect textRect = rect.adjusted(0, 0, -pageWidth, 0);
         const QString elided = metrics.elidedText(text.simplified(), Qt::ElideRight, qMax(0, textRect.width()));
 
         painter->save();
         painter->setClipRect(rect);
         painter->setPen(option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Text));
         painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine, elided);
-
-        QRect markerRect = rect.adjusted(0, 0, -pageWidth, 0);
-        const QVector<QRectF> dotRects = redbeamScopeDotRects(markerRect, option.direction, markers.size());
-        const QColor outlineColor = option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Base);
-        const QFont normalFont = painter->font();
-        for (int i = 0; i < markers.size() && i < dotRects.size(); ++i) {
-            const RedbeamScopeMarker &marker = markers.at(i);
-            QColor fill = marker.color;
-            fill.setAlpha(230);
-            painter->setPen(outlineColor);
-            painter->setBrush(fill);
-            painter->drawEllipse(dotRects.at(i));
-
-            if (marker.overflowCount > 0) {
-                QFont overflowFont = painter->font();
-                overflowFont.setBold(true);
-                if (overflowFont.pointSize() > 0) {
-                    overflowFont.setPointSize(qMax(6, overflowFont.pointSize() - 3));
-                }
-                painter->setFont(overflowFont);
-                painter->setPen(fill.lightnessF() < 0.45 ? QColor(Qt::white) : QColor(Qt::black));
-                painter->drawText(dotRects.at(i).toRect(), Qt::AlignCenter, QStringLiteral("+%1").arg(marker.overflowCount));
-                painter->setFont(normalFont);
-            }
-        }
         painter->setPen(option.palette.color((option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::PlaceholderText));
         painter->drawText(QRect(rect.right() - pageWidth, rect.top(), pageWidth, rect.height()), Qt::AlignRight | Qt::AlignVCenter, page);
         painter->restore();

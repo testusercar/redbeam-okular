@@ -735,6 +735,239 @@ void addFloatingShadow(QWidget *widget, int blurRadius = 12, int verticalOffset 
     widget->setGraphicsEffect(shadow);
 }
 
+// Item-D scope picker: a design-native popup replacing the naked QMenu scope
+// switcher. Anchored above the scope pill; supports Up/Down/Enter/Escape.
+class RedbeamScopePickerPopup final : public QFrame
+{
+public:
+    struct ScopeEntry {
+        QString id;
+        QString label;
+        QString meta;
+        QColor color;
+        bool active = false;
+    };
+
+    RedbeamScopePickerPopup(const QString &estimateName,
+                            const QList<ScopeEntry> &entries,
+                            QWidget *anchor,
+                            std::function<void(const QString &)> onScopeChosen,
+                            std::function<void()> onNewScope)
+        : QFrame(anchor ? anchor->window() : nullptr, Qt::Popup | Qt::FramelessWindowHint)
+        , m_onScopeChosen(std::move(onScopeChosen))
+        , m_onNewScope(std::move(onNewScope))
+    {
+        setObjectName(QStringLiteral("redbeamScopePickerPopup"));
+        setAttribute(Qt::WA_DeleteOnClose);
+        setAttribute(Qt::WA_TranslucentBackground);
+        const bool dark = redbeamDarkThemeActive(anchor);
+        auto *outer = new QVBoxLayout(this);
+        outer->setContentsMargins(14, 14, 14, 14);
+        auto *surface = new QFrame(this);
+        surface->setObjectName(QStringLiteral("redbeamScopePickerSurface"));
+        surface->setStyleSheet(QStringLiteral(
+                                   "QFrame#redbeamScopePickerSurface { background:%1; border:1px solid %2; border-radius:10px; }"
+                                   "QFrame#redbeamScopePickerSurface QLabel { background:transparent; border:0; }")
+                                   .arg(dark ? QStringLiteral("#1D2025") : QStringLiteral("#FFFFFF"),
+                                        dark ? QStringLiteral("#32363E") : QStringLiteral("#D2D5DB")));
+        addFloatingShadowForPicker(surface);
+        outer->addWidget(surface);
+        auto *layout = new QVBoxLayout(surface);
+        layout->setContentsMargins(6, 8, 6, 6);
+        layout->setSpacing(1);
+
+        auto *header = new QLabel(estimateName.isEmpty() ? i18n("SCOPES") : estimateName.toUpper(), surface);
+        header->setObjectName(QStringLiteral("redbeamScopePickerHeader"));
+        QFont headerFont = header->font();
+        headerFont.setPixelSize(10);
+        headerFont.setWeight(QFont::DemiBold);
+        headerFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
+        header->setFont(headerFont);
+        header->setStyleSheet(QStringLiteral("color:%1; padding:0 8px 4px 8px;").arg(dark ? QStringLiteral("#7E848E") : QStringLiteral("#7B818B")));
+        layout->addWidget(header);
+
+        const QString rowStyle = QStringLiteral(
+                                     "QFrame[pickerRow=\"true\"] { background:transparent; border:0; border-radius:6px; }"
+                                     "QFrame[pickerRow=\"true\"]:hover, QFrame[pickerRow=\"true\"][kbCurrent=\"true\"] { background:%1; }"
+                                     "QFrame[pickerRow=\"true\"] QLabel { color:%2; }"
+                                     "QFrame[pickerRow=\"true\"] QLabel[secondary=\"true\"] { color:%3; }")
+                                     .arg(dark ? QStringLiteral("#22252B") : QStringLiteral("#E9EAEE"),
+                                          dark ? QStringLiteral("#E8EAED") : QStringLiteral("#1B1D22"),
+                                          dark ? QStringLiteral("#7E848E") : QStringLiteral("#7B818B"));
+
+        int rowIndex = 0;
+        for (const ScopeEntry &entry : entries) {
+            auto *row = new QFrame(surface);
+            row->setObjectName(QStringLiteral("redbeamScopePickerRow_%1").arg(rowIndex++));
+            row->setProperty("pickerRow", true);
+            row->setProperty("scopeId", entry.id);
+            row->setCursor(Qt::PointingHandCursor);
+            row->setStyleSheet(rowStyle);
+            row->setMinimumWidth(252);
+            auto *rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(8, 6, 8, 6);
+            rowLayout->setSpacing(8);
+            auto *dot = new QLabel(row);
+            dot->setFixedSize(9, 9);
+            dot->setStyleSheet(QStringLiteral("background:%1; border-radius:4px;").arg((entry.color.isValid() ? entry.color : QColor(QStringLiteral("#6F7785"))).name(QColor::HexRgb)));
+            rowLayout->addWidget(dot);
+            auto *copy = new QWidget(row);
+            auto *copyLayout = new QVBoxLayout(copy);
+            copyLayout->setContentsMargins(0, 0, 0, 0);
+            copyLayout->setSpacing(0);
+            auto *name = new QLabel(entry.label, copy);
+            QFont nameFont = name->font();
+            nameFont.setPixelSize(12);
+            if (entry.active) nameFont.setWeight(QFont::DemiBold);
+            name->setFont(nameFont);
+            copyLayout->addWidget(name);
+            if (!entry.meta.isEmpty()) {
+                auto *meta = new QLabel(entry.meta, copy);
+                meta->setProperty("secondary", true);
+                QFont metaFont = meta->font();
+                metaFont.setPixelSize(10);
+                meta->setFont(metaFont);
+                copyLayout->addWidget(meta);
+            }
+            rowLayout->addWidget(copy, 1);
+            if (entry.active) {
+                auto *check = new QLabel(row);
+                check->setPixmap(RedbeamIcons::icon(QStringLiteral("check"), RedbeamIcons::Role::Selected).pixmap(14, 14));
+                rowLayout->addWidget(check);
+            }
+            row->installEventFilter(this);
+            layout->addWidget(row);
+            m_rows.append(row);
+        }
+
+        auto *divider = new QFrame(surface);
+        divider->setFixedHeight(1);
+        divider->setStyleSheet(QStringLiteral("background:%1; border:0; margin:0 4px;").arg(dark ? QStringLiteral("#2A2E35") : QStringLiteral("#E4E6EA")));
+        layout->addWidget(divider);
+
+        auto *newScopeRow = new QFrame(surface);
+        newScopeRow->setObjectName(QStringLiteral("redbeamScopePickerNewScope"));
+        newScopeRow->setProperty("pickerRow", true);
+        newScopeRow->setProperty("newScopeRow", true);
+        newScopeRow->setCursor(Qt::PointingHandCursor);
+        newScopeRow->setStyleSheet(rowStyle);
+        auto *newScopeLayout = new QHBoxLayout(newScopeRow);
+        newScopeLayout->setContentsMargins(8, 6, 8, 6);
+        newScopeLayout->setSpacing(8);
+        auto *plus = new QLabel(newScopeRow);
+        plus->setPixmap(RedbeamIcons::icon(QStringLiteral("plus"), RedbeamIcons::Role::Muted).pixmap(14, 14));
+        newScopeLayout->addWidget(plus);
+        auto *newScopeLabel = new QLabel(i18n("New scope"), newScopeRow);
+        QFont newScopeFont = newScopeLabel->font();
+        newScopeFont.setPixelSize(12);
+        newScopeLabel->setFont(newScopeFont);
+        newScopeLayout->addWidget(newScopeLabel, 1);
+        newScopeRow->installEventFilter(this);
+        layout->addWidget(newScopeRow);
+        m_rows.append(newScopeRow);
+
+        // Preselect the active scope for keyboard navigation.
+        for (int index = 0; index < m_rows.size(); ++index) {
+            if (m_rows.at(index)->property("scopeId").toString().isEmpty()) continue;
+            if (entries.value(index).active) {
+                setKeyboardRow(index);
+                break;
+            }
+        }
+        setFocusPolicy(Qt::StrongFocus);
+    }
+
+    void openAboveAnchor(QWidget *anchor)
+    {
+        adjustSize();
+        if (anchor) {
+            const QPoint anchorTopLeft = anchor->mapToGlobal(QPoint(0, 0));
+            // Shadow margins are part of the widget; overlap them so the
+            // visible surface sits 6 px above the pill, left-aligned to it.
+            move(anchorTopLeft.x() - 14, anchorTopLeft.y() - height() + 8);
+        }
+        show();
+        setFocus(Qt::PopupFocusReason);
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::MouseButtonRelease) {
+            if (auto *row = qobject_cast<QFrame *>(watched); row && row->property("pickerRow").toBool()) {
+                activateRow(row);
+                return true;
+            }
+        }
+        return QFrame::eventFilter(watched, event);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (event->key() == Qt::Key_Escape) {
+            close();
+            return;
+        }
+        if (event->key() == Qt::Key_Down || event->key() == Qt::Key_Up) {
+            if (m_rows.isEmpty()) return;
+            const int delta = event->key() == Qt::Key_Down ? 1 : -1;
+            int next = m_keyboardRow;
+            next = next < 0 ? (delta > 0 ? 0 : m_rows.size() - 1) : (next + delta + m_rows.size()) % m_rows.size();
+            setKeyboardRow(next);
+            return;
+        }
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            if (m_keyboardRow >= 0 && m_keyboardRow < m_rows.size()) {
+                activateRow(m_rows.at(m_keyboardRow));
+            }
+            return;
+        }
+        QFrame::keyPressEvent(event);
+    }
+
+private:
+    static void addFloatingShadowForPicker(QWidget *widget)
+    {
+        auto *shadow = new QGraphicsDropShadowEffect(widget);
+        shadow->setBlurRadius(22);
+        shadow->setOffset(0, 4);
+        shadow->setColor(QColor(0, 0, 0, 130));
+        widget->setGraphicsEffect(shadow);
+    }
+
+    void setKeyboardRow(int index)
+    {
+        if (m_keyboardRow >= 0 && m_keyboardRow < m_rows.size()) {
+            m_rows.at(m_keyboardRow)->setProperty("kbCurrent", false);
+            m_rows.at(m_keyboardRow)->style()->unpolish(m_rows.at(m_keyboardRow));
+            m_rows.at(m_keyboardRow)->style()->polish(m_rows.at(m_keyboardRow));
+        }
+        m_keyboardRow = index;
+        if (m_keyboardRow >= 0 && m_keyboardRow < m_rows.size()) {
+            m_rows.at(m_keyboardRow)->setProperty("kbCurrent", true);
+            m_rows.at(m_keyboardRow)->style()->unpolish(m_rows.at(m_keyboardRow));
+            m_rows.at(m_keyboardRow)->style()->polish(m_rows.at(m_keyboardRow));
+        }
+    }
+
+    void activateRow(QFrame *row)
+    {
+        const QString scopeId = row->property("scopeId").toString();
+        const bool isNewScope = row->property("newScopeRow").toBool();
+        close();
+        if (isNewScope) {
+            if (m_onNewScope) m_onNewScope();
+        } else if (!scopeId.isEmpty() && m_onScopeChosen) {
+            m_onScopeChosen(scopeId);
+        }
+    }
+
+    QList<QFrame *> m_rows;
+    int m_keyboardRow = -1;
+    std::function<void(const QString &)> m_onScopeChosen;
+    std::function<void()> m_onNewScope;
+};
+
 QString messageText(const QJsonValue &content)
 {
     if (content.isString()) {
@@ -972,6 +1205,7 @@ RedbeamWorkspaceTopBar::RedbeamWorkspaceTopBar(QWidget *parent)
     m_contextAction->setVisible(false);
 
     m_rightWorkspaceButton = RedbeamDesign::iconButton(QStringLiteral("right-sidebar"), i18n("Toggle estimates panel"), this);
+    m_rightWorkspaceButton->setObjectName(QStringLiteral("redbeamRightWorkspaceToggle"));
     connect(m_rightWorkspaceButton, &QToolButton::clicked, this, &RedbeamWorkspaceTopBar::rightWorkspaceRequested);
     m_rightWorkspaceAction = addWidget(m_rightWorkspaceButton);
     m_rightWorkspaceAction->setVisible(false);
@@ -1023,7 +1257,21 @@ void RedbeamWorkspaceTopBar::resizeEvent(QResizeEvent *event)
 
 void RedbeamWorkspaceTopBar::setSession(RedbeamProjectSession *session)
 {
+    if (m_session == session) {
+        refreshState();
+        return;
+    }
+    if (m_session) {
+        disconnect(m_session, nullptr, this, nullptr);
+    }
     m_session = session;
+    m_summaryDirty = true;
+    m_summaryAge.invalidate();
+    m_cachedSummary = QJsonObject();
+    if (m_session) {
+        connect(m_session, &RedbeamProjectSession::projectChanged, this, [this](const QString &, const QString &) { m_summaryDirty = true; });
+        connect(m_session, &RedbeamProjectSession::activeEstimateChanged, this, [this] { m_summaryDirty = true; });
+    }
     refreshState();
 }
 
@@ -1152,49 +1400,43 @@ void RedbeamWorkspaceTopBar::refreshState()
     m_zoomInAction->setVisible(false);
 
     int unscoped = 0;
-    double feetPerPdfPoint = 0.0;
     QJsonObject backgroundJob;
-    bool ocrRecommended = false;
-    int ocrCandidatePages = 0;
     if (m_session) {
-        const RedbeamQueryResult summary = m_session->queries()->execute({RedbeamQueryType::ProjectSummary, {}});
-        if (summary.ok) {
-            m_projectTitle = summary.data.value(QStringLiteral("name")).toString();
-            unscoped = summary.data.value(QStringLiteral("unscopedMarkupCount")).toInt();
-            backgroundJob = summary.data.value(QStringLiteral("backgroundJob")).toObject();
-            ocrRecommended = summary.data.value(QStringLiteral("ocrRecommended")).toBool();
-            ocrCandidatePages = summary.data.value(QStringLiteral("ocrCandidatePageCount")).toInt();
-        }
-        if (auto *viewer = m_part ? qobject_cast<RedbeamViewerInterface *>(m_part.data()) : nullptr) {
-            const RedbeamQueryResult navigation = m_session->queries()->execute(
-                {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), viewer->redbeamDocumentId()}}});
-            for (const QJsonValue &value : navigation.data.value(QStringLiteral("pages")).toArray()) {
-                const QJsonObject page = value.toObject();
-                if (page.value(QStringLiteral("pageNumber")).toInt(-1) == static_cast<int>(currentPage) - 1) {
-                    feetPerPdfPoint = page.value(QStringLiteral("feetPerPdfPoint")).toDouble();
-                    break;
-                }
+        // Cache the summary: re-query only after project changes, with a slow
+        // fallback so background-job progress still advances. The old
+        // per-tick query (plus a DocumentNavigation query for a hidden scale
+        // label) kept SQLite busy enough to starve markup writes.
+        const bool stale = !m_summaryAge.isValid() || m_summaryAge.elapsed() > 2000;
+        if (m_summaryDirty || stale) {
+            const RedbeamQueryResult summary = m_session->queries()->execute({RedbeamQueryType::ProjectSummary, {}});
+            if (summary.ok) {
+                m_cachedSummary = summary.data;
+                m_summaryDirty = false;
+                m_summaryAge.start();
             }
         }
+        m_projectTitle = m_cachedSummary.value(QStringLiteral("name")).toString();
+        unscoped = m_cachedSummary.value(QStringLiteral("unscopedMarkupCount")).toInt();
+        backgroundJob = m_cachedSummary.value(QStringLiteral("backgroundJob")).toObject();
     }
     m_unscopedButton->setText(unscoped > 0 ? i18n("Unscoped %1", unscoped) : i18n("Unscoped"));
     m_unscopedButton->setProperty("redbeamAttention", unscoped > 0);
-    m_backgroundButton->setVisible(!backgroundJob.isEmpty() || ocrRecommended);
-    if (!backgroundJob.isEmpty()) {
+    // Background job state renders inside the single status chip (with the
+    // save state); the separate "Working" pill is retired.
+    m_backgroundJobActive = !backgroundJob.isEmpty() && !m_settingsMode;
+    if (m_backgroundJobActive) {
         const int percent = qBound(0, qRound(backgroundJob.value(QStringLiteral("progress")).toDouble() * 100.0), 100);
-        m_backgroundButton->setText(i18n("Working %1%", percent));
-        m_backgroundButton->setToolTip(i18n("%1 is %2% complete.", backgroundJob.value(QStringLiteral("kind")).toString(), percent));
-    } else if (ocrRecommended) {
-        m_backgroundButton->setText(i18n("OCR suggested"));
-        m_backgroundButton->setIcon(RedbeamIcons::icon(QStringLiteral("document-preview")));
-        m_backgroundButton->setToolTip(i18n("%1 project pages have no usable native PDF text, so text search may miss them.", ocrCandidatePages));
+        m_statusChipText = i18n("Indexing %1%", percent);
+        QString kind = backgroundJob.value(QStringLiteral("kind")).toString();
+        kind.replace(QLatin1Char('_'), QLatin1Char(' '));
+        m_statusChipToolTip = i18n("REDBEAM is running a background job (%1), %2% complete. Editing stays available while it runs.", kind, percent);
+    } else {
+        m_statusChipText.clear();
+        m_statusChipToolTip.clear();
     }
-    m_scaleLabel->setText(feetPerPdfPoint > 0.0 ? i18n("Scale %1 ft/pt", QString::number(feetPerPdfPoint, 'g', 5)) : i18n("Scale unset"));
-    // Long-running indexing/OCR jobs need a visible progress affordance;
-    // the remaining title-strip extras stay retired.
-    const bool showBackgroundStatus = !backgroundJob.isEmpty();
-    m_backgroundButton->setVisible(showBackgroundStatus);
-    m_backgroundAction->setVisible(showBackgroundStatus);
+    applyStatusChip();
+    m_backgroundButton->setVisible(false);
+    m_backgroundAction->setVisible(false);
     m_unscopedButton->setVisible(false);
     m_contextButton->setVisible(false);
     // The estimates-panel toggle lives in the title bar now that the panel
@@ -1229,12 +1471,76 @@ void RedbeamWorkspaceTopBar::rebuildProjectMenu()
     if (!m_projectMenu) return;
     m_projectMenu->clear();
 
+    // Design-native popup: raised surface, hairline border, 10 px radius, and
+    // custom rows carrying a folder glyph, the project name, and its path.
+    const bool dark = redbeamDarkThemeActive(this);
+    m_projectMenu->setObjectName(QStringLiteral("redbeamProjectMenu"));
+    m_projectMenu->setAttribute(Qt::WA_TranslucentBackground);
+    m_projectMenu->setWindowFlag(Qt::FramelessWindowHint, true);
+    m_projectMenu->setStyleSheet(QStringLiteral(
+        "QMenu#redbeamProjectMenu { background:%1; border:1px solid %2; border-radius:10px; padding:6px; }"
+        "QMenu#redbeamProjectMenu::separator { height:1px; background:%2; margin:5px 8px; }"
+        "QMenu#redbeamProjectMenu::item { border-radius:6px; padding:6px 12px; color:%3; }"
+        "QMenu#redbeamProjectMenu::item:selected { background:%4; }")
+                                     .arg(dark ? QStringLiteral("#1D2025") : QStringLiteral("#FFFFFF"),
+                                          dark ? QStringLiteral("#32363E") : QStringLiteral("#D2D5DB"),
+                                          dark ? QStringLiteral("#E8EAED") : QStringLiteral("#1B1D22"),
+                                          dark ? QStringLiteral("#22252B") : QStringLiteral("#E9EAEE")));
+
+    const auto addProjectRow = [this, dark](const QString &name, const QString &path, bool isCurrent, const std::function<void()> &activate) {
+        auto *rowAction = new QWidgetAction(m_projectMenu);
+        auto *row = new QFrame(m_projectMenu);
+        row->setObjectName(QStringLiteral("redbeamProjectMenuRow"));
+        row->setCursor(activate ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        row->setStyleSheet(QStringLiteral(
+            "QFrame#redbeamProjectMenuRow { background:transparent; border:0; border-radius:6px; }"
+            "QFrame#redbeamProjectMenuRow:hover { background:%1; }"
+            "QFrame#redbeamProjectMenuRow QLabel { background:transparent; border:0; color:%2; }"
+            "QFrame#redbeamProjectMenuRow QLabel[secondary=\"true\"] { color:%3; }")
+                               .arg(dark ? QStringLiteral("#22252B") : QStringLiteral("#E9EAEE"),
+                                    dark ? QStringLiteral("#E8EAED") : QStringLiteral("#1B1D22"),
+                                    dark ? QStringLiteral("#7E848E") : QStringLiteral("#7B818B")));
+        auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(10, 6, 10, 6);
+        layout->setSpacing(9);
+        auto *icon = new QLabel(row);
+        icon->setPixmap(RedbeamIcons::icon(QStringLiteral("folder"), isCurrent ? RedbeamIcons::Role::Selected : RedbeamIcons::Role::Muted).pixmap(16, 16));
+        layout->addWidget(icon);
+        auto *copy = new QWidget(row);
+        auto *copyLayout = new QVBoxLayout(copy);
+        copyLayout->setContentsMargins(0, 0, 0, 0);
+        copyLayout->setSpacing(1);
+        auto *nameLabel = new QLabel(name, copy);
+        QFont nameFont = nameLabel->font();
+        nameFont.setPixelSize(13);
+        if (isCurrent) nameFont.setWeight(QFont::DemiBold);
+        nameLabel->setFont(nameFont);
+        copyLayout->addWidget(nameLabel);
+        auto *pathLabel = new QLabel(row->fontMetrics().elidedText(QDir::toNativeSeparators(path), Qt::ElideMiddle, 300), copy);
+        pathLabel->setProperty("secondary", true);
+        QFont pathFont = pathLabel->font();
+        pathFont.setPixelSize(11);
+        pathLabel->setFont(pathFont);
+        copyLayout->addWidget(pathLabel);
+        layout->addWidget(copy, 1);
+        if (isCurrent) {
+            auto *check = new QLabel(row);
+            check->setPixmap(RedbeamIcons::icon(QStringLiteral("check"), RedbeamIcons::Role::Selected).pixmap(15, 15));
+            layout->addWidget(check);
+        }
+        row->setMinimumWidth(320);
+        row->setToolTip(QDir::toNativeSeparators(path));
+        rowAction->setDefaultWidget(row);
+        if (activate) {
+            connect(rowAction, &QAction::triggered, this, [activate] { activate(); });
+            row->installEventFilter(this);
+            row->setProperty("redbeamMenuRowAction", QVariant::fromValue<void *>(rowAction));
+        }
+        m_projectMenu->addAction(rowAction);
+    };
+
     if (!m_currentProjectRoot.isEmpty()) {
-        const QString currentName = QFileInfo(m_currentProjectRoot).fileName();
-        QAction *current = m_projectMenu->addAction(RedbeamIcons::icon(QStringLiteral("folder-documents")),
-                                                    i18n("Current: %1", currentName));
-        current->setEnabled(false);
-        current->setToolTip(QDir::toNativeSeparators(m_currentProjectRoot));
+        addProjectRow(QFileInfo(m_currentProjectRoot).fileName(), m_currentProjectRoot, true, {});
     }
 
     int added = 0;
@@ -1248,15 +1554,12 @@ void RedbeamWorkspaceTopBar::rebuildProjectMenu()
 #endif
         if (path.isEmpty() || isCurrent) continue;
         if (added == 0 && !m_projectMenu->isEmpty()) m_projectMenu->addSeparator();
-        QAction *recent = m_projectMenu->addAction(RedbeamIcons::icon(QStringLiteral("folder")), QFileInfo(path).fileName());
-        recent->setToolTip(QDir::toNativeSeparators(path));
-        connect(recent, &QAction::triggered, this, [this, projectUrl] { Q_EMIT projectRequested(projectUrl); });
+        addProjectRow(QFileInfo(path).fileName(), path, false, [this, projectUrl] { Q_EMIT projectRequested(projectUrl); });
         if (++added >= 8) break;
     }
 
     if (!m_projectMenu->isEmpty()) m_projectMenu->addSeparator();
     QAction *openProject = m_projectMenu->addAction(RedbeamIcons::icon(QStringLiteral("folder-open")), i18n("Add or open project…"));
-    m_projectMenu->addSeparator();
     QAction *designLibrary = m_projectMenu->addAction(RedbeamIcons::icon(QStringLiteral("preferences-desktop-theme")), i18n("Design Library"));
     connect(openProject, &QAction::triggered, this, &RedbeamWorkspaceTopBar::openProjectRequested);
     connect(designLibrary, &QAction::triggered, this, &RedbeamWorkspaceTopBar::designLibraryRequested);
@@ -1264,6 +1567,17 @@ void RedbeamWorkspaceTopBar::rebuildProjectMenu()
 
 bool RedbeamWorkspaceTopBar::eventFilter(QObject *watched, QEvent *event)
 {
+    // Custom project-menu rows: QWidgetAction widgets swallow clicks, so route
+    // a release back to the action and close the popup ourselves.
+    if (event->type() == QEvent::MouseButtonRelease) {
+        if (auto *row = qobject_cast<QWidget *>(watched); row && row->property("redbeamMenuRowAction").isValid()) {
+            if (auto *action = static_cast<QAction *>(row->property("redbeamMenuRowAction").value<void *>())) {
+                if (m_projectMenu) m_projectMenu->close();
+                action->trigger();
+                return true;
+            }
+        }
+    }
     if (watched == m_documentTabs) {
         if (event->type() == QEvent::MouseMove) {
             updateDocumentTabHover(static_cast<QMouseEvent *>(event)->position().toPoint());
@@ -1335,9 +1649,16 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
     };
     QList<VisibleTab> visibleTabs;
     for (int index = 0; index < m_sourceDocumentTabs->count(); ++index) {
-        const QString text = m_sourceDocumentTabs->tabText(index).trimmed();
+        QString text = m_sourceDocumentTabs->tabText(index).trimmed();
+        const QString toolTip = m_sourceDocumentTabs->tabToolTip(index);
+        if (text.isEmpty() && !toolTip.trimmed().isEmpty()) {
+            // A loading document can transiently blank its tab text; the
+            // tooltip still carries the path. Keep the tab visible instead of
+            // collapsing it into the neighbouring one.
+            text = QFileInfo(toolTip.trimmed()).fileName();
+        }
         if (!text.isEmpty()) {
-            visibleTabs.append({index, text, m_sourceDocumentTabs->tabToolTip(index)});
+            visibleTabs.append({index, text, toolTip});
         }
     }
 
@@ -1355,7 +1676,10 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
             tabActions->setObjectName(QStringLiteral("redbeamDocumentTabActions"));
             // Constant width: the pop-out button reserves its slot even while
             // hidden, so hovering never resizes the tab underneath the cursor.
-            tabActions->setFixedSize(52, 44);
+            // Height must not exceed the 42 px bar: a taller container gets
+            // centered with a negative offset, shifting the close button's
+            // clickable area below its visual.
+            tabActions->setFixedSize(52, 40);
             auto *tabActionLayout = new QHBoxLayout(tabActions);
             tabActionLayout->setContentsMargins(0, 0, 4, 0);
             tabActionLayout->setSpacing(0);
@@ -1412,13 +1736,19 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
         }
     }
     if (displayIndex < 0 && m_documentTabs->count() > 0) {
-        // The source landed on a hidden placeholder tab (typically after a
-        // close). Route it to the nearest visible document so the canvas never
-        // shows an orphaned empty state behind a selected-looking tab.
-        displayIndex = qBound(0, m_documentTabs->currentIndex(), m_documentTabs->count() - 1);
-        const int fallbackSource = m_documentTabs->tabData(displayIndex).toInt();
-        if (fallbackSource >= 0 && fallbackSource < m_sourceDocumentTabs->count()) {
-            m_sourceDocumentTabs->setCurrentIndex(fallbackSource);
+        // The source landed on a tab that has no display twin. Only re-route
+        // it when that tab really is an untitled placeholder — a transiently
+        // caption-less document must keep its selection or opening a second
+        // document appears to "swap back" to the previous one.
+        const int sourceCurrent = m_sourceDocumentTabs->currentIndex();
+        const bool placeholder = sourceCurrent >= 0 && m_sourceDocumentTabs->tabText(sourceCurrent).trimmed().isEmpty()
+            && m_sourceDocumentTabs->tabToolTip(sourceCurrent).trimmed().isEmpty();
+        if (placeholder) {
+            displayIndex = qBound(0, m_documentTabs->currentIndex(), m_documentTabs->count() - 1);
+            const int fallbackSource = m_documentTabs->tabData(displayIndex).toInt();
+            if (fallbackSource >= 0 && fallbackSource < m_sourceDocumentTabs->count()) {
+                m_sourceDocumentTabs->setCurrentIndex(fallbackSource);
+            }
         }
     }
     if (displayIndex >= 0 && m_documentTabs->currentIndex() != displayIndex) {
@@ -1426,6 +1756,15 @@ void RedbeamWorkspaceTopBar::refreshDocumentTabs()
     }
     m_syncingDocumentTabs = false;
     m_documentTabs->setVisible(!visibleTabs.isEmpty());
+    if (needsRebuild) {
+        // A tab-count change alters the bar's size hint; without an explicit
+        // relayout the toolbar can keep the old width and paint the new tab
+        // on top of the previous one.
+        m_documentTabs->updateGeometry();
+        if (QWidget *bar = m_documentTabs->parentWidget()) {
+            if (bar->layout()) bar->layout()->activate();
+        }
+    }
     updateDocumentTabHover(m_documentTabs->mapFromGlobal(QCursor::pos()));
     const int overflowProbeWidth = m_documentTabs->width();
     if (needsRebuild || overflowProbeWidth != m_lastDocumentTabsWidth) {
@@ -1458,10 +1797,27 @@ void RedbeamWorkspaceTopBar::noteProjectActivity()
 
 void RedbeamWorkspaceTopBar::setSaveState(bool saving)
 {
-    if (m_saveStateLabel) m_saveStateLabel->setText(saving ? i18n("Saving\u2026") : i18n("Saved"));
-    if (m_saveStateDot) {
-        m_saveStateDot->setStyleSheet(saving ? QStringLiteral("background:#F2B33D;border-radius:3px;")
-                                             : QStringLiteral("background:#3ECF8E;border-radius:3px;"));
+    m_saving = saving;
+    applyStatusChip();
+}
+
+void RedbeamWorkspaceTopBar::applyStatusChip()
+{
+    if (!m_saveStateLabel || !m_saveStateDot) return;
+    // One status cluster: an active background job takes the slot with its
+    // progress; otherwise the chip shows the save state.
+    if (m_backgroundJobActive && !m_statusChipText.isEmpty()) {
+        m_saveStateLabel->setText(m_statusChipText);
+        m_saveStateDot->setStyleSheet(QStringLiteral("background:#5A9CFF;border-radius:3px;"));
+        if (m_saveStateWidget) m_saveStateWidget->setToolTip(m_statusChipToolTip);
+        return;
+    }
+    m_saveStateLabel->setText(m_saving ? i18n("Saving\u2026") : i18n("Saved"));
+    m_saveStateDot->setStyleSheet(m_saving ? QStringLiteral("background:#F2B33D;border-radius:3px;")
+                                           : QStringLiteral("background:#3ECF8E;border-radius:3px;"));
+    if (m_saveStateWidget) {
+        m_saveStateWidget->setToolTip(m_saving ? i18n("Changes are being written to the project database.")
+                                               : i18n("All changes are saved to this project."));
     }
 }
 
@@ -1525,7 +1881,7 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
     auto *panLayout = new QHBoxLayout(m_panShelf);
     panLayout->setContentsMargins(0, 0, 0, 0);
     panLayout->setSpacing(0);
-    m_panButton = RedbeamDesign::iconButton(QStringLiteral("move"), i18n("Pan"), m_panShelf);
+    m_panButton = RedbeamDesign::iconButton(QStringLiteral("hand"), i18n("Pan"), m_panShelf);
     m_panButton->setObjectName(QStringLiteral("redbeamPanButton"));
     m_panButton->setProperty("scopeTool", true);
     m_panButton->setFixedSize(28, 28);
@@ -1592,6 +1948,9 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
     m_overflowButton->setVisible(false);
     connect(m_overflowButton, &QToolButton::clicked, this, &RedbeamScopeDock::openOverflowMenu);
 
+    // The Add Scope button is retired: scopes are created from the estimates
+    // sidebar or the scope picker's "New scope" row. The rail only hosts the
+    // (hidden) pop-out and workbench toggles kept for compatibility.
     m_scopeActions = new QWidget(m_floatingControls);
     m_scopeActions->setObjectName(QStringLiteral("redbeamScopeActions"));
     m_scopeActions->setFixedHeight(32);
@@ -1599,13 +1958,6 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
     scopeActions->setContentsMargins(6, 0, 0, 0);
     scopeActions->setSpacing(0);
     addRailDivider(scopeActions, m_scopeActions);
-
-    m_addScopeButton = RedbeamDesign::iconButton(QStringLiteral("list-add"), i18n("Add scope"), m_scopeActions);
-    m_addScopeButton->setObjectName(QStringLiteral("redbeamAddScopeButton"));
-    m_addScopeButton->setProperty("scopeTool", true);
-    m_addScopeButton->setFixedSize(28, 28);
-    connect(m_addScopeButton, &QToolButton::clicked, this, &RedbeamScopeDock::createScope);
-    scopeActions->addWidget(m_addScopeButton);
 
     m_popOutButton = RedbeamDesign::iconButton(QStringLiteral("window-new"), i18n("Open scope workspace in a separate window"), m_scopeActions);
     connect(m_popOutButton, &QToolButton::clicked, this, &RedbeamScopeDock::popOutRequested);
@@ -1618,9 +1970,25 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
     });
     scopeActions->addWidget(m_stateButton);
     m_stateButton->hide();
-    // Sits directly after the scope selector rail so creating a scope lives
-    // next to switching one.
     floating->insertWidget(1, m_scopeActions);
+    m_scopeActions->hide();
+
+    // Takeoff entry point: outside takeoff mode the dock collapses to a single
+    // primary action that opens the scope picker.
+    m_beginTakeoffButton = new QToolButton(m_floatingControls);
+    m_beginTakeoffButton->setObjectName(QStringLiteral("redbeamBeginTakeoffButton"));
+    m_beginTakeoffButton->setText(i18n("Begin takeoff"));
+    m_beginTakeoffButton->setIcon(RedbeamIcons::icon(QStringLiteral("crosshair"), QColor(QStringLiteral("#FFFFFF"))));
+    m_beginTakeoffButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_beginTakeoffButton->setCursor(Qt::PointingHandCursor);
+    m_beginTakeoffButton->setAccessibleName(i18n("Begin takeoff"));
+    m_beginTakeoffButton->setToolTip(i18n("Choose a scope and start measuring"));
+    m_beginTakeoffButton->setStyleSheet(QStringLiteral(
+        "QToolButton { color:#ffffff; border:0; background:#F0464F; border-radius:8px; padding:0 14px; min-height:30px; max-height:30px; font-size:12px; font-weight:600; }"
+        "QToolButton:hover { background:#FF5A63; color:#ffffff; }"
+        "QToolButton:pressed { background:#D93B44; color:#ffffff; }"));
+    connect(m_beginTakeoffButton, &QToolButton::clicked, this, &RedbeamScopeDock::openOverflowMenu);
+    floating->insertWidget(0, m_beginTakeoffButton);
 
     m_documentControls = new QWidget(m_floatingControls);
     m_documentControls->setObjectName(QStringLiteral("redbeamDocumentControlRail"));
@@ -1791,8 +2159,13 @@ void RedbeamScopeDock::setSession(RedbeamProjectSession *session)
         disconnect(m_session, nullptr, this, nullptr);
     }
     m_session = session;
+    m_navigationDirty = true;
+    m_navigationAge.invalidate();
+    m_cachedNavigationDocumentId.clear();
+    m_cachedNavigationPages = QJsonArray();
     if (m_session) {
         connect(m_session, &RedbeamProjectSession::projectChanged, this, [this](const QString &entityType, const QString &) {
+            m_navigationDirty = true;
             if (entityType == QLatin1String("scope") || entityType == QLatin1String("markup") || entityType == QLatin1String("change_set")) refreshScopes();
         });
         connect(m_session, &RedbeamProjectSession::activeEstimateChanged, this, [this] { refreshScopes(); });
@@ -1847,7 +2220,7 @@ void RedbeamScopeDock::startTakeoff(const QString &scopeId)
     if (scopeId.isEmpty()) {
         return;
     }
-    activateScope(scopeId);
+    activateScope(scopeId, true);
     setState(State::Shelf);
     // Arm the area tool so the click has an immediate, visible effect: the
     // cursor is ready to draw the scope's first measurement.
@@ -1877,18 +2250,36 @@ void RedbeamScopeDock::resizeEvent(QResizeEvent *event)
     rebuildVisibleChips();
 }
 
+bool RedbeamScopeDock::takeoffToolsVisible() const
+{
+    return m_takeoffMode && !m_activeScopeId.isEmpty() && !m_scopes.isEmpty();
+}
+
+void RedbeamScopeDock::updateTakeoffPresentation()
+{
+    const bool toolsVisible = takeoffToolsVisible();
+    if (m_beginTakeoffButton) m_beginTakeoffButton->setVisible(!toolsVisible);
+    if (m_activeScopeGroup) m_activeScopeGroup->setVisible(toolsVisible);
+    if (m_panShelf) m_panShelf->setVisible(toolsVisible);
+    if (m_toolShelf) m_toolShelf->setVisible(toolsVisible);
+    if (m_markupShelf) m_markupShelf->setVisible(toolsVisible);
+    if (m_scopeActions) m_scopeActions->setVisible(false);
+}
+
 void RedbeamScopeDock::applyResponsiveLayout()
 {
     if (!m_floatingControls || !m_scopeRow) {
         return;
     }
-    // Narrow windows cannot hold every rail; restore them all, then drop the
-    // lowest-priority rails until the floating controls fit the row instead of
-    // letting fixed-size controls overlap and clip.
-    const QList<QWidget *> optionalRails = {m_markupShelf, m_panShelf, m_zoomControls, m_scopeActions};
-    for (QWidget *rail : optionalRails) {
-        if (rail) rail->setVisible(true);
-    }
+    // Narrow windows cannot hold every rail; restore the ones the current
+    // takeoff state allows, then drop the lowest-priority rails until the
+    // floating controls fit the row instead of overlapping and clipping.
+    const bool toolsVisible = takeoffToolsVisible();
+    const QList<QWidget *> optionalRails = {m_markupShelf, m_panShelf, m_zoomControls};
+    if (m_markupShelf) m_markupShelf->setVisible(toolsVisible);
+    if (m_panShelf) m_panShelf->setVisible(toolsVisible);
+    if (m_zoomControls) m_zoomControls->setVisible(true);
+    if (m_scopeActions) m_scopeActions->setVisible(false);
     const int available = m_scopeRow->width() - 8;
     if (available <= 0) {
         return;
@@ -1990,18 +2381,14 @@ void RedbeamScopeDock::rebuildVisibleChips()
         delete item;
     }
     if (m_scopes.isEmpty()) {
-        auto *empty = RedbeamDesign::textButton(i18n("No scope"), m_activeScopeGroup);
-        empty->setProperty("scopeChip", true);
-        empty->setProperty("activeToolScope", true);
-        empty->setEnabled(false);
-        empty->setToolTip(i18n("Create a scope to enable markup and measuring tools"));
-        m_activeScopeLayout->addWidget(empty);
         for (QToolButton *button : std::as_const(m_toolButtons)) {
             button->setEnabled(false);
             button->setChecked(false);
         }
         m_overflowButton->setVisible(false);
+        m_takeoffMode = false;
         updateToolColors();
+        updateTakeoffPresentation();
         applyResponsiveLayout();
         return;
     }
@@ -2026,14 +2413,16 @@ void RedbeamScopeDock::rebuildVisibleChips()
     for (QToolButton *button : std::as_const(m_toolButtons)) button->setEnabled(!activeScope.isEmpty());
     m_overflowButton->setVisible(false);
     updateToolColors();
+    updateTakeoffPresentation();
     applyResponsiveLayout();
 }
 
-void RedbeamScopeDock::activateScope(const QString &scopeId)
+void RedbeamScopeDock::activateScope(const QString &scopeId, bool enterTakeoff)
 {
     if (scopeId.isEmpty()) return;
     const bool changed = scopeId != m_activeScopeId;
     m_activeScopeId = scopeId;
+    if (enterTakeoff) m_takeoffMode = true;
     if (auto *viewer = m_part ? qobject_cast<RedbeamViewerInterface *>(m_part.data()) : nullptr) viewer->setRedbeamActiveScope(scopeId);
     rebuildVisibleChips();
     refreshScopeWorkspace();
@@ -2052,30 +2441,36 @@ void RedbeamScopeDock::activateTool(const QString &toolId)
 
 void RedbeamScopeDock::openOverflowMenu()
 {
-    auto *menu = new QMenu(m_activeScopeGroup);
-    menu->setAttribute(Qt::WA_DeleteOnClose);
-    auto *searchAction = new QWidgetAction(menu);
-    auto *search = new QLineEdit(menu);
-    search->setPlaceholderText(i18n("Find a scope"));
-    search->setClearButtonEnabled(true);
-    searchAction->setDefaultWidget(search);
-    menu->addAction(searchAction);
-    menu->addSeparator();
-    QList<QAction *> scopeActions;
+    // Item-D scope picker: estimate header, scope rows, and a "New scope" row
+    // that hands off to the estimates sidebar's inline scope editor.
+    QString estimateName;
+    if (m_session && !m_session->activeEstimateId().isEmpty()) {
+        const RedbeamQueryResult estimate = m_session->queries()->execute(
+            {RedbeamQueryType::Estimate, {{QStringLiteral("estimateId"), m_session->activeEstimateId()}}});
+        if (estimate.ok) {
+            estimateName = estimate.data.value(QStringLiteral("estimate")).toObject().value(QStringLiteral("name")).toString();
+        }
+    }
+
+    QList<RedbeamScopePickerPopup::ScopeEntry> entries;
     for (const QJsonValue &value : m_scopes) {
         const QJsonObject scope = value.toObject();
-        QAction *action = menu->addAction(scopeColorIcon(scope.value(QStringLiteral("color")).toString()), scope.value(QStringLiteral("label")).toString());
-        action->setCheckable(true);
-        action->setChecked(scope.value(QStringLiteral("id")).toString() == m_activeScopeId);
-        const QString id = scope.value(QStringLiteral("id")).toString();
-        connect(action, &QAction::triggered, this, [this, id] { activateScope(id); });
-        scopeActions.append(action);
+        RedbeamScopePickerPopup::ScopeEntry entry;
+        entry.id = scope.value(QStringLiteral("id")).toString();
+        entry.label = scope.value(QStringLiteral("label")).toString();
+        entry.meta = humanizedLabel(scope.value(QStringLiteral("scopeType")).toString());
+        entry.color = QColor(scope.value(QStringLiteral("color")).toString());
+        entry.active = entry.id == m_activeScopeId;
+        entries.append(entry);
     }
-    connect(search, &QLineEdit::textChanged, menu, [scopeActions](const QString &text) {
-        for (QAction *action : scopeActions) action->setVisible(action->text().contains(text, Qt::CaseInsensitive));
-    });
-    menu->popup(m_activeScopeGroup->mapToGlobal(QPoint(0, m_activeScopeGroup->height() + 4)));
-    search->setFocus();
+
+    QWidget *anchor = m_activeScopeGroup && m_activeScopeGroup->isVisible() ? m_activeScopeGroup : static_cast<QWidget *>(m_beginTakeoffButton);
+    auto *popup = new RedbeamScopePickerPopup(estimateName,
+                                              entries,
+                                              anchor,
+                                              [this](const QString &scopeId) { activateScope(scopeId, true); },
+                                              [this] { Q_EMIT scopeCreationRequested(); });
+    popup->openAboveAnchor(anchor);
 }
 
 void RedbeamScopeDock::updateToolColors()
@@ -2141,9 +2536,22 @@ void RedbeamScopeDock::refreshDocumentControls()
     if (hasDocument) {
         if (auto *viewer = qobject_cast<RedbeamViewerInterface *>(m_part.data())) {
             if (m_session) {
-                const RedbeamQueryResult navigation = m_session->queries()->execute(
-                    {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), viewer->redbeamDocumentId()}}});
-                for (const QJsonValue &value : navigation.data.value(QStringLiteral("pages")).toArray()) {
+                // Cache the navigation rows; the 350 ms poller only re-queries
+                // after project changes (or a slow 2 s fallback) so it stops
+                // competing with markup writes for the SQLite lock.
+                const QString documentId = viewer->redbeamDocumentId();
+                const bool stale = !m_navigationAge.isValid() || m_navigationAge.elapsed() > 2000;
+                if (m_navigationDirty || stale || documentId != m_cachedNavigationDocumentId) {
+                    const RedbeamQueryResult navigation = m_session->queries()->execute(
+                        {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), documentId}}});
+                    if (navigation.ok) {
+                        m_cachedNavigationPages = navigation.data.value(QStringLiteral("pages")).toArray();
+                        m_cachedNavigationDocumentId = documentId;
+                        m_navigationDirty = false;
+                        m_navigationAge.start();
+                    }
+                }
+                for (const QJsonValue &value : std::as_const(m_cachedNavigationPages)) {
                     const QJsonObject page = value.toObject();
                     if (page.value(QStringLiteral("pageNumber")).toInt(-1) == static_cast<int>(currentPage) - 1) {
                         feetPerPdfPoint = page.value(QStringLiteral("feetPerPdfPoint")).toDouble();
@@ -2169,76 +2577,6 @@ void RedbeamScopeDock::refreshDocumentControls()
         m_scaleButton->style()->polish(m_scaleButton);
     }
     m_scaleButton->setText(redbeamScaleDisplayLabel(feetPerPdfPoint));
-}
-
-void RedbeamScopeDock::createScope()
-{
-    if (!m_session) return;
-    if (m_session->activeEstimateId().isEmpty()) {
-        QMessageBox::information(this,
-                                 i18n("Create an estimate first"),
-                                 i18n("Open Estimates in the right sidebar and create an estimate before adding scopes."));
-        return;
-    }
-
-    bool accepted = false;
-    const QString label = namedTextPrompt(this,
-                                          QStringLiteral("redbeamWorkbenchNewScopeDialog"),
-                                          i18n("Add scope"),
-                                          i18n("Scope name"),
-                                          QString(),
-                                          &accepted);
-    if (!accepted || label.isEmpty()) return;
-
-    const QStringList typeLabels = {
-        i18n("Baffle"),
-        i18n("Baffle Cassette"),
-        i18n("Panels"),
-        i18n("Planks"),
-        i18n("Custom Assembly"),
-    };
-    const QStringList typeIds = {
-        QStringLiteral("baffle"),
-        QStringLiteral("baffle_cassette"),
-        QStringLiteral("panels"),
-        QStringLiteral("planks"),
-        QStringLiteral("custom_assembly"),
-    };
-    const QString selectedType = namedItemPrompt(this,
-                                                  QStringLiteral("redbeamWorkbenchScopeTypeDialog"),
-                                                  i18n("Scope type"),
-                                                  i18n("Type"),
-                                                  typeLabels,
-                                                  &accepted);
-    if (!accepted) return;
-
-    const int selectedIndex = typeLabels.indexOf(selectedType);
-    const QString typeId = typeIds.value(qMax(0, selectedIndex));
-    if (auto *viewer = m_part ? qobject_cast<RedbeamViewerInterface *>(m_part.data()) : nullptr) {
-        const QString createdScopeId = viewer->createRedbeamScope(label, typeId);
-        if (!createdScopeId.isEmpty()) {
-            refreshScopes();
-            activateScope(createdScopeId);
-            return;
-        }
-    }
-    const RedbeamCommandResult result = m_session->commands()->execute(
-        {RedbeamCommandType::CreateScope,
-         {{QStringLiteral("label"), label},
-           {QStringLiteral("estimateId"), m_session->activeEstimateId()},
-           {QStringLiteral("scopeType"), typeId},
-          {QStringLiteral("specifications"), QJsonObject{}}},
-         RedbeamCommandOrigin::Manual,
-         QStringLiteral("desktop-user"),
-         {}});
-    if (!result.ok) {
-        QMessageBox::warning(this, i18n("Scope could not be created"), result.errorMessage);
-        return;
-    }
-
-    refreshScopes();
-    setActiveScopeId(result.data.value(QStringLiteral("entityId")).toString());
-    setState(State::Workbench);
 }
 
 RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
@@ -2775,6 +3113,27 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
             if (auto *row = dynamic_cast<EstimateScopeRow *>(m_estimateScopeList->itemWidget(current))) row->setKeyboardCurrent(true);
         }
     });
+    // Rows navigate: markup rows jump the canvas to the markup, file rows open
+    // the document. Cursor feedback comes from the row widgets themselves.
+    connect(m_estimateFileList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        if (!item || !(item->flags() & Qt::ItemIsEnabled)) return;
+        const QString relativePath = item->data(Qt::UserRole + 1).toString();
+        if (!relativePath.isEmpty()) Q_EMIT documentNavigationRequested(relativePath);
+    });
+    connect(m_scopeMarkupList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        if (!item || !(item->flags() & Qt::ItemIsEnabled)) return;
+        const QString relativePath = item->data(Qt::UserRole + 1).toString();
+        if (relativePath.isEmpty()) return;
+        Q_EMIT markupNavigationRequested(relativePath, item->data(Qt::UserRole + 2).toInt(), item->data(Qt::UserRole + 3).toRectF());
+    });
+    // The right panel never scrolls horizontally: every list elides instead.
+    const QList<QListWidget *> rightPanelLists = {m_estimateList, m_estimateFileList, m_estimateScopeList, m_scopeQuantityList, m_scopeMarkupList, m_artifactList};
+    for (QListWidget *list : rightPanelLists) {
+        if (!list) continue;
+        list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        list->setTextElideMode(Qt::ElideMiddle);
+        list->setWordWrap(false);
+    }
     m_tabs->addTab(estimates, RedbeamIcons::icon(QStringLiteral("layers")), i18n("Estimates"));
     m_tabs->setTabIcon(0, RedbeamIcons::icon(QStringLiteral("comment")));
     m_tabs->setCurrentIndex(1);
@@ -3110,9 +3469,11 @@ void RedbeamRightWorkspace::refreshEstimate()
                                          displayName.isEmpty() ? QFileInfo(relativePath).fileName() : displayName,
                                          m_estimateFileList);
         item->setData(Qt::UserRole, document.value(QStringLiteral("id")).toString());
-        item->setToolTip(i18n("%1\n%2", QDir::toNativeSeparators(relativePath), i18np("%1 markup", "%1 markups", markupCount)));
-        item->setSizeHint(QSize(item->sizeHint().width(), 34));
+        item->setData(Qt::UserRole + 1, relativePath);
+        item->setToolTip(i18n("%1\n%2 · Click to open", QDir::toNativeSeparators(relativePath), i18np("%1 markup", "%1 markups", markupCount)));
+        item->setSizeHint(QSize(10, 34));
     }
+    m_estimateFileList->setCursor(documents.isEmpty() ? Qt::ArrowCursor : Qt::PointingHandCursor);
     if (documents.isEmpty()) {
         addInactiveListItem(m_estimateFileList, i18n("Files appear here when estimate markups are added"));
     }
@@ -3721,21 +4082,37 @@ void RedbeamRightWorkspace::rebuildScopeMarkupList()
         const int pageNumber = markup.value(QStringLiteral("pageNumber")).toInt() + 1;
         const QString key = grouping == QLatin1String("type")
             ? type
-            : i18n("Page %1 · %2", pageNumber, QFileInfo(relativePath).fileName());
+            : i18n("Page %1 · %2", pageNumber, QFileInfo(relativePath).completeBaseName().toUpper());
         groups[key].append(markup);
     }
 
     const bool darkMarkups = redbeamDarkThemeActive(this);
+    const QColor secondaryColor(darkMarkups ? QStringLiteral("#9BA1AA") : QStringLiteral("#5A6069"));
+    const QColor mutedColor(darkMarkups ? QStringLiteral("#7E848E") : QStringLiteral("#7B818B"));
+    const QColor primaryColor(darkMarkups ? QStringLiteral("#E8EAED") : QStringLiteral("#1B1D22"));
     for (auto it = groups.constBegin(); it != groups.constEnd(); ++it) {
-        auto *heading = new QListWidgetItem(i18np("%2  —  %1 markup", "%2  —  %1 markups", it.value().size(), it.key()),
-                                            m_scopeMarkupList);
-        heading->setFlags(Qt::ItemIsEnabled);
-        QFont headingFont = heading->font();
+        // Group heading: 11 px DemiBold secondary label plus a small mono count.
+        auto *headingItem = new QListWidgetItem(m_scopeMarkupList);
+        headingItem->setFlags(Qt::NoItemFlags);
+        headingItem->setSizeHint(QSize(10, 26));
+        auto *heading = new QWidget(m_scopeMarkupList);
+        auto *headingLayout = new QHBoxLayout(heading);
+        headingLayout->setContentsMargins(6, 6, 8, 2);
+        headingLayout->setSpacing(6);
+        auto *headingLabel = new MiddleElideLabel(it.key(), heading);
+        QFont headingFont = headingLabel->font();
         headingFont.setPixelSize(11);
         headingFont.setWeight(QFont::DemiBold);
-        heading->setFont(headingFont);
-        heading->setForeground(QColor(darkMarkups ? QStringLiteral("#9BA1AA") : QStringLiteral("#5A6069")));
-        heading->setSizeHint(QSize(heading->sizeHint().width(), 26));
+        headingLabel->setFont(headingFont);
+        headingLabel->setStyleSheet(QStringLiteral("color:%1; background:transparent; border:0;").arg(secondaryColor.name(QColor::HexRgb)));
+        headingLayout->addWidget(headingLabel, 1);
+        auto *headingCount = new QLabel(QString::number(it.value().size()), heading);
+        QFont headingCountFont = redbeamMonoFont();
+        headingCountFont.setPixelSize(10);
+        headingCount->setFont(headingCountFont);
+        headingCount->setStyleSheet(QStringLiteral("color:%1; background:transparent; border:0;").arg(mutedColor.name(QColor::HexRgb)));
+        headingLayout->addWidget(headingCount);
+        m_scopeMarkupList->setItemWidget(headingItem, heading);
 
         for (const QJsonObject &markup : it.value()) {
             const QString relativePath = markup.value(QStringLiteral("relativePath")).toString();
@@ -3764,11 +4141,57 @@ void RedbeamRightWorkspace::rebuildScopeMarkupList()
                     }
                 }
             }
-            const QString rowText = measurement.isEmpty() ? label : i18n("%1  \u00b7  %2", label, measurement);
-            auto *item = new QListWidgetItem(RedbeamIcons::icon(iconName), rowText, m_scopeMarkupList);
+            const QString rawContents = content.value(QStringLiteral("contents")).toString();
+            const bool needsDirection = rawContents.contains(QStringLiteral("\u26a0"));
+
+            auto *item = new QListWidgetItem(m_scopeMarkupList);
             item->setData(Qt::UserRole, markup.value(QStringLiteral("id")).toString());
-            item->setToolTip(QDir::toNativeSeparators(relativePath));
-            item->setSizeHint(QSize(item->sizeHint().width(), 28));
+            item->setData(Qt::UserRole + 1, relativePath);
+            item->setData(Qt::UserRole + 2, pageNumber - 1);
+            const QJsonObject bounds = markup.value(QStringLiteral("geometry")).toObject().value(QStringLiteral("bounds")).toObject();
+            item->setData(Qt::UserRole + 3,
+                          QRectF(QPointF(bounds.value(QStringLiteral("left")).toDouble(), bounds.value(QStringLiteral("top")).toDouble()),
+                                 QPointF(bounds.value(QStringLiteral("right")).toDouble(), bounds.value(QStringLiteral("bottom")).toDouble())));
+            item->setToolTip(i18n("%1\nClick to show this markup on the canvas", QDir::toNativeSeparators(relativePath)));
+            item->setSizeHint(QSize(10, 27));
+
+            auto *row = new QWidget(m_scopeMarkupList);
+            row->setCursor(Qt::PointingHandCursor);
+            auto *rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(8, 0, 8, 0);
+            rowLayout->setSpacing(8);
+            auto *icon = new QLabel(row);
+            icon->setPixmap(RedbeamIcons::icon(iconName, RedbeamIcons::Role::Muted).pixmap(13, 13));
+            rowLayout->addWidget(icon);
+            auto *nameLabel = new MiddleElideLabel(label, row);
+            QFont nameFont = nameLabel->font();
+            nameFont.setPixelSize(12);
+            nameLabel->setFont(nameFont);
+            nameLabel->setStyleSheet(QStringLiteral("color:%1; background:transparent; border:0;").arg(primaryColor.name(QColor::HexRgb)));
+            rowLayout->addWidget(nameLabel, 1);
+            if (needsDirection) {
+                auto *warn = new QLabel(QStringLiteral("!"), row);
+                warn->setObjectName(QStringLiteral("redbeamMarkupDirectionWarning"));
+                warn->setAlignment(Qt::AlignCenter);
+                warn->setFixedSize(13, 13);
+                QFont warnFont = warn->font();
+                warnFont.setPixelSize(10);
+                warnFont.setBold(true);
+                warn->setFont(warnFont);
+                warn->setStyleSheet(QStringLiteral("color:#3A2A00; background:#F2B33D; border-radius:6px;"));
+                warn->setToolTip(i18n("This area needs a pattern direction before panels or planks can be laid out."));
+                rowLayout->addWidget(warn);
+            }
+            if (!measurement.isEmpty()) {
+                auto *meta = new QLabel(measurement, row);
+                QFont metaFont = redbeamMonoFont();
+                metaFont.setPixelSize(10);
+                meta->setFont(metaFont);
+                meta->setStyleSheet(QStringLiteral("color:%1; background:transparent; border:0;").arg(mutedColor.name(QColor::HexRgb)));
+                meta->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                rowLayout->addWidget(meta);
+            }
+            m_scopeMarkupList->setItemWidget(item, row);
         }
     }
     fitDetailList(m_scopeMarkupList, 1080);
@@ -3890,6 +4313,25 @@ void RedbeamRightWorkspace::copyEstimate()
     m_session->setActiveEstimateId(estimateId);
     refreshEstimates();
     openEstimate(estimateId);
+}
+
+void RedbeamRightWorkspace::beginScopeCreation()
+{
+    if (!m_session) return;
+    // Land on the active estimate's overview (creating one is a prerequisite
+    // the estimates panel itself communicates), then open the inline editor.
+    if (m_openEstimateId.isEmpty()) {
+        const QString activeEstimateId = m_session->activeEstimateId();
+        if (activeEstimateId.isEmpty()) {
+            showEstimateList();
+            createEstimate();
+            return;
+        }
+        openEstimate(activeEstimateId);
+    } else if (m_estimateStack && m_estimateOverviewPage && m_estimateStack->currentWidget() != m_estimateOverviewPage) {
+        showEstimateOverview();
+    }
+    createEstimateScope();
 }
 
 void RedbeamRightWorkspace::createEstimateScope()

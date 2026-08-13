@@ -126,6 +126,14 @@ RedbeamProjectNavigation::RedbeamProjectNavigation(QWidget *parent)
     projectFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
     m_projectNameLabel->setFont(projectFont);
     header->addWidget(m_projectNameLabel);
+    // Breadcrumb replaces the caps title while drilled into a folder.
+    m_breadcrumbRow = new QWidget(this);
+    m_breadcrumbRow->setObjectName(QStringLiteral("redbeamProjectBreadcrumb"));
+    m_breadcrumbLayout = new QHBoxLayout(m_breadcrumbRow);
+    m_breadcrumbLayout->setContentsMargins(0, 0, 0, 0);
+    m_breadcrumbLayout->setSpacing(1);
+    m_breadcrumbRow->hide();
+    header->addWidget(m_breadcrumbRow, 1);
     header->addStretch();
     m_searchButton = new QToolButton(this);
     m_searchButton->setObjectName(QStringLiteral("redbeamProjectSearchButton"));
@@ -212,13 +220,15 @@ RedbeamProjectNavigation::RedbeamProjectNavigation(QWidget *parent)
     connect(m_searchEdit, &QLineEdit::textChanged, this, &RedbeamProjectNavigation::applyFilter);
     connect(m_searchButton, &QToolButton::clicked, this, &RedbeamProjectNavigation::focusSearch);
     connect(m_refreshButton, &QToolButton::clicked, this, &RedbeamProjectNavigation::refreshRequested);
-    connect(m_tree, &QTreeView::clicked, this, [this](const QModelIndex &index) {
-        const QModelIndex sourceIndex = m_proxyModel->mapToSource(index);
-        if (sourceIndex.isValid() && !m_fileSystemModel->isDir(sourceIndex)) {
-            openIndex(index);
-        }
+    // Single click opens files AND toggles folders; double-click drills in.
+    connect(m_tree, &QTreeView::clicked, this, &RedbeamProjectNavigation::openIndex);
+    connect(m_tree, &QTreeView::doubleClicked, this, &RedbeamProjectNavigation::handleDoubleClick);
+    // Keyboard activation (Enter) mirrors the single-click behavior.
+    connect(m_tree, &QTreeView::activated, this, [this](const QModelIndex &index) {
+        // On Windows "activated" also fires for double-clicks, which
+        // handleDoubleClick already covers; only act on keyboard activation.
+        if (QApplication::mouseButtons() == Qt::NoButton) openIndex(index);
     });
-    connect(m_tree, &QTreeView::activated, this, &RedbeamProjectNavigation::openIndex);
     connect(m_tree, &QTreeView::customContextMenuRequested, this, &RedbeamProjectNavigation::showContextMenu);
     connect(m_tree, &QTreeView::expanded, this, [this](const QModelIndex &index) {
         Q_EMIT m_proxyModel->dataChanged(index, index, {Qt::DecorationRole});
@@ -239,16 +249,123 @@ RedbeamProjectNavigation::RedbeamProjectNavigation(QWidget *parent)
 void RedbeamProjectNavigation::setProject(const QString &rootPath, const QString &projectName, const QString &storageModeName)
 {
     m_rootPath = QDir::cleanPath(QDir::fromNativeSeparators(rootPath));
+    m_drillPath.clear();
     m_projectNameLabel->setText(i18n("Project files").toUpper());
     m_projectNameLabel->setToolTip(QStringLiteral("%1\n%2\n%3").arg(projectName, QDir::toNativeSeparators(m_rootPath), storageModeName));
     m_projectPathLabel->setText(QDir::toNativeSeparators(m_rootPath));
     m_projectPathLabel->setToolTip(i18n("Project storage: %1", storageModeName));
 
-    const QModelIndex sourceRoot = m_fileSystemModel->setRootPath(m_rootPath);
-    m_tree->setRootIndex(m_proxyModel->mapFromSource(sourceRoot));
+    m_fileSystemModel->setRootPath(m_rootPath);
+    applyRootIndex();
+    rebuildBreadcrumb();
     m_tree->sortByColumn(0, Qt::AscendingOrder);
     QTimer::singleShot(0, this, &RedbeamProjectNavigation::restoreExpandedState);
     QTimer::singleShot(250, this, &RedbeamProjectNavigation::restoreExpandedState);
+}
+
+void RedbeamProjectNavigation::applyRootIndex()
+{
+    const QString rootPath = m_drillPath.isEmpty() ? m_rootPath : m_drillPath;
+    const QModelIndex sourceRoot = m_fileSystemModel->index(rootPath);
+    m_tree->setRootIndex(m_proxyModel->mapFromSource(sourceRoot));
+}
+
+void RedbeamProjectNavigation::drillInto(const QString &absolutePath)
+{
+    QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(absolutePath));
+    if (m_rootPath.isEmpty()) {
+        return;
+    }
+    // Only folders inside the project can become the root; the project root
+    // itself clears the drill.
+    if (cleaned.compare(m_rootPath, Qt::CaseInsensitive) == 0) {
+        cleaned.clear();
+    } else if (!cleaned.startsWith(m_rootPath + QLatin1Char('/'), Qt::CaseInsensitive) || !QFileInfo(cleaned).isDir()) {
+        return;
+    }
+    if (m_drillPath == cleaned) {
+        return;
+    }
+    m_drillPath = cleaned;
+    m_lastDrillElapsed.restart();
+    applyRootIndex();
+    rebuildBreadcrumb();
+    if (!m_filterActive) {
+        restoreExpandedState();
+    }
+}
+
+void RedbeamProjectNavigation::rebuildBreadcrumb()
+{
+    if (!m_breadcrumbRow || !m_breadcrumbLayout) {
+        return;
+    }
+    while (QLayoutItem *item = m_breadcrumbLayout->takeAt(0)) {
+        if (item->widget()) item->widget()->deleteLater();
+        delete item;
+    }
+    const bool drilled = !m_drillPath.isEmpty();
+    m_projectNameLabel->setVisible(!drilled);
+    m_breadcrumbRow->setVisible(drilled);
+    if (!drilled) {
+        return;
+    }
+
+    // Root name › … › current folder; every segment navigates back up.
+    QStringList segments;
+    QStringList segmentPaths;
+    segments.append(QFileInfo(m_rootPath).fileName());
+    segmentPaths.append(m_rootPath);
+    const QString relative = QDir(m_rootPath).relativeFilePath(m_drillPath);
+    QString runningPath = m_rootPath;
+    const QStringList parts = relative.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        runningPath += QLatin1Char('/') + part;
+        segments.append(part);
+        segmentPaths.append(runningPath);
+    }
+    // Long paths collapse their middle to an ellipsis segment.
+    QList<int> visible;
+    if (segments.size() <= 3) {
+        for (int i = 0; i < segments.size(); ++i) visible.append(i);
+    } else {
+        visible << 0 << -1 << segments.size() - 2 << segments.size() - 1;
+    }
+    for (int position = 0; position < visible.size(); ++position) {
+        const int segmentIndex = visible.at(position);
+        if (position > 0) {
+            auto *separator = new QLabel(QStringLiteral("›"), m_breadcrumbRow);
+            separator->setProperty("secondary", true);
+            m_breadcrumbLayout->addWidget(separator);
+        }
+        if (segmentIndex < 0) {
+            auto *ellipsis = new QLabel(QStringLiteral("…"), m_breadcrumbRow);
+            ellipsis->setProperty("secondary", true);
+            ellipsis->setToolTip(QDir::toNativeSeparators(m_drillPath));
+            m_breadcrumbLayout->addWidget(ellipsis);
+            continue;
+        }
+        auto *segment = new QToolButton(m_breadcrumbRow);
+        segment->setObjectName(QStringLiteral("redbeamProjectCrumb"));
+        segment->setText(m_breadcrumbRow->fontMetrics().elidedText(segments.at(segmentIndex), Qt::ElideMiddle, 120));
+        segment->setToolTip(QDir::toNativeSeparators(segmentPaths.at(segmentIndex)));
+        segment->setAutoRaise(true);
+        segment->setCursor(Qt::PointingHandCursor);
+        const bool isCurrent = segmentIndex == segments.size() - 1;
+        segment->setEnabled(!isCurrent);
+        QFont crumbFont = segment->font();
+        crumbFont.setPixelSize(11);
+        if (isCurrent) crumbFont.setWeight(QFont::DemiBold);
+        segment->setFont(crumbFont);
+        segment->setStyleSheet(QStringLiteral(
+            "QToolButton { border:0; border-radius:4px; padding:2px 4px; background:transparent; }"
+            "QToolButton:hover { background:rgba(127,127,127,0.18); }"
+            "QToolButton:disabled { color:palette(text); }"));
+        const QString targetPath = segmentPaths.at(segmentIndex);
+        connect(segment, &QToolButton::clicked, this, [this, targetPath] { drillInto(targetPath); });
+        m_breadcrumbLayout->addWidget(segment);
+    }
+    m_breadcrumbLayout->addStretch(1);
 }
 
 void RedbeamProjectNavigation::focusSearch()
@@ -313,6 +430,11 @@ void RedbeamProjectNavigation::openIndex(const QModelIndex &index)
     if (!index.isValid()) {
         return;
     }
+    // A drill re-roots the tree mid double-click; the trailing release lands
+    // on whatever moved under the cursor. Swallow it.
+    if (m_lastDrillElapsed.isValid() && m_lastDrillElapsed.elapsed() < 400) {
+        return;
+    }
     const QModelIndex sourceIndex = m_proxyModel->mapToSource(index);
     if (m_fileSystemModel->isDir(sourceIndex)) {
         m_tree->setExpanded(index, !m_tree->isExpanded(index));
@@ -320,13 +442,36 @@ void RedbeamProjectNavigation::openIndex(const QModelIndex &index)
     }
     const QString path = m_fileSystemModel->filePath(sourceIndex);
     if (QFileInfo(path).suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 && QFileInfo::exists(path)) {
-        // A double-click delivers both clicked and activated; open once.
+        // A double-click delivers several click signals; open once.
         if (path == m_lastOpenedPath && m_lastOpenElapsed.isValid() && m_lastOpenElapsed.elapsed() < 400) {
             return;
         }
         m_lastOpenedPath = path;
         m_lastOpenElapsed.restart();
         Q_EMIT documentOpenRequested(QUrl::fromLocalFile(path));
+    }
+}
+
+void RedbeamProjectNavigation::handleDoubleClick(const QModelIndex &index)
+{
+    if (!index.isValid() || m_filterActive) {
+        return;
+    }
+    const QModelIndex sourceIndex = m_proxyModel->mapToSource(index);
+    const QString path = m_fileSystemModel->filePath(sourceIndex);
+    if (m_fileSystemModel->isDir(sourceIndex)) {
+        drillInto(path);
+        return;
+    }
+    // Double-clicking a file opens it (openIndex already ran for the first
+    // click) and drills into its parent folder.
+    if (QFileInfo(path).suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 && QFileInfo::exists(path)) {
+        if (!(m_lastOpenElapsed.isValid() && path == m_lastOpenedPath && m_lastOpenElapsed.elapsed() < 400)) {
+            m_lastOpenedPath = path;
+            m_lastOpenElapsed.restart();
+            Q_EMIT documentOpenRequested(QUrl::fromLocalFile(path));
+        }
+        drillInto(QFileInfo(path).absolutePath());
     }
 }
 
@@ -365,6 +510,22 @@ void RedbeamProjectNavigation::saveExpandedState()
         }
     };
     collect(collect, root);
+    if (!m_drillPath.isEmpty()) {
+        // Only the drilled subtree is visible; keep stored expansions outside
+        // it so leaving the drill restores the full picture.
+        const QString drillRelative = QDir(m_rootPath).relativeFilePath(m_drillPath);
+        const QStringList stored = QSettings().value(expansionSettingsKey()).toStringList();
+        for (const QString &relative : stored) {
+            const bool insideDrill = relative.compare(drillRelative, Qt::CaseInsensitive) == 0
+                || relative.startsWith(drillRelative + QLatin1Char('/'), Qt::CaseInsensitive);
+            if (!insideDrill && !expandedPaths.contains(relative)) {
+                expandedPaths.append(relative);
+            }
+        }
+        if (!expandedPaths.contains(drillRelative)) {
+            expandedPaths.append(drillRelative);
+        }
+    }
     QSettings().setValue(expansionSettingsKey(), expandedPaths);
 }
 
@@ -402,9 +563,15 @@ void RedbeamProjectNavigation::showContextMenu(const QPoint &position)
         QAction *toggle = menu->addAction(RedbeamIcons::icon(m_tree->isExpanded(index) ? QStringLiteral("folder-open") : QStringLiteral("folder")),
                                           m_tree->isExpanded(index) ? i18n("Collapse folder") : i18n("Expand folder"));
         connect(toggle, &QAction::triggered, this, [this, index] { m_tree->setExpanded(index, !m_tree->isExpanded(index)); });
+        QAction *drill = menu->addAction(RedbeamIcons::icon(QStringLiteral("folder-open")), i18n("Focus on this folder"));
+        connect(drill, &QAction::triggered, this, [this, path] { drillInto(path); });
     } else if (info.suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0) {
         QAction *open = menu->addAction(RedbeamIcons::icon(QStringLiteral("document-open")), i18n("Open document"));
         connect(open, &QAction::triggered, this, [this, index] { openIndex(index); });
+    }
+    if (!m_drillPath.isEmpty()) {
+        QAction *backToRoot = menu->addAction(RedbeamIcons::icon(QStringLiteral("arrow-left")), i18n("Back to project root"));
+        connect(backToRoot, &QAction::triggered, this, [this] { drillInto(m_rootPath); });
     }
     menu->addSeparator();
     QAction *copyRelative = menu->addAction(RedbeamIcons::icon(QStringLiteral("copy")), i18n("Copy project path"));

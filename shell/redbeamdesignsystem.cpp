@@ -382,7 +382,7 @@ QString applicationStyleSheet()
             border: 0;
         }
         QTabBar#redbeamTopDocumentTabs::tab {
-            min-width: 168px;
+            min-width: 120px;
             max-width: 240px;
             min-height: 41px;
             max-height: 41px;
@@ -1696,7 +1696,7 @@ void apply(QWidget *root)
     ensureRedbeamSystemFonts();
     if (qApp && qApp->font().family() != QLatin1String("Inter")) {
         QFont interFont(QStringLiteral("Inter"));
-        interFont.setPixelSize(13);
+        interFont.setPointSizeF(9.75);
         qApp->setFont(interFont);
     }
     const RedbeamTheme theme = systemTheme();
@@ -1782,7 +1782,12 @@ QDialog *createComponentGallery(QWidget *parent)
         auto *label = new QLabel(title, page);
         QFont font = label->font();
         font.setBold(true);
-        font.setPointSizeF(font.pointSizeF() * 1.15);
+        // Pixel-sized fonts report pointSizeF() == -1; never derive from it.
+        if (font.pointSizeF() > 0.0) {
+            font.setPointSizeF(font.pointSizeF() * 1.15);
+        } else {
+            font.setPixelSize(qRound(font.pixelSize() * 1.15));
+        }
         label->setFont(font);
         layout->addWidget(label);
     };

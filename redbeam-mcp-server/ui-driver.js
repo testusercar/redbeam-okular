@@ -196,7 +196,7 @@ async function main() {
       const payload = { target, operation };
       if (operation === 'set_index' || operation === 'activate_index') payload.index = Number(value);
       if (operation === 'set_value') payload.value = Number(value);
-      if (operation === 'set_text' || operation === 'activate_text' || operation === 'activate_path') payload.text = value || '';
+      if (operation === 'set_text' || operation === 'activate_text' || operation === 'activate_path' || operation === 'double_click_path') payload.text = value || '';
       print(structured(await client.tool('redbeam_invoke_ui_action', payload)));
     } else if (command === 'scenarios') {
       print({ scenarios: Object.keys(SCENARIOS).sort() });

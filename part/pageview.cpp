@@ -206,6 +206,8 @@ public:
     QTimer *autoScrollTimer = nullptr;
     // annotations
     PageViewAnnotator *annotator = nullptr;
+    // Figma-style edge panning while a markup drawing is in progress
+    QTimer *annotatorEdgePanTimer = nullptr;
     // text annotation dialogs list
     QSet<AnnotWindow *> m_annowindows;
     // other stuff
@@ -805,6 +807,9 @@ void PageView::setupActions(KActionCollection *ac)
 
     d->annotator = new PageViewAnnotator(this, d->document);
     connect(d->annotator, &PageViewAnnotator::toolActive, this, [&](bool selected) {
+        if (d->annotatorEdgePanTimer) {
+            d->annotatorEdgePanTimer->stop();
+        }
         if (selected) {
             QAction *aMouseMode = d->mouseModeActionGroup->checkedAction();
             if (aMouseMode) {
@@ -2443,6 +2448,7 @@ void PageView::mouseMoveEvent(QMouseEvent *e)
         PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
         updateCursor(eventPos);
         d->annotator->routeMouseEvent(e, pageItem);
+        updateAnnotatorEdgePan();
         return;
     }
 
@@ -2816,6 +2822,8 @@ void PageView::mouseReleaseEvent(QMouseEvent *e)
     if (d->annotator && d->annotator->active()) {
         PageViewItem *pageItem = pickItemOnPoint(eventPos.x(), eventPos.y());
         d->annotator->routeMouseEvent(e, pageItem);
+        // A release can finish the drawing; drop the edge pan when it did.
+        updateAnnotatorEdgePan();
         return;
     }
 
@@ -3993,6 +4001,88 @@ void PageView::selectionStart(const QPoint pos, const QColor &color, bool /*abov
         d->scrollIncrement = 0;
         d->autoScrollTimer->stop();
     }
+}
+
+void PageView::updateAnnotatorEdgePan()
+{
+    if (!d->annotator || !d->annotator->annotationInProgress()) {
+        if (d->annotatorEdgePanTimer) {
+            d->annotatorEdgePanTimer->stop();
+        }
+        return;
+    }
+
+    constexpr int panMargin = 24;
+    const QPoint local = viewport()->mapFromGlobal(QCursor::pos());
+    const QRect area = viewport()->rect();
+    const bool nearEdge = local.x() < area.left() + panMargin || local.x() > area.right() - panMargin || local.y() < area.top() + panMargin || local.y() > area.bottom() - panMargin;
+    if (!nearEdge) {
+        if (d->annotatorEdgePanTimer) {
+            d->annotatorEdgePanTimer->stop();
+        }
+        return;
+    }
+    if (!d->annotatorEdgePanTimer) {
+        d->annotatorEdgePanTimer = new QTimer(this);
+        d->annotatorEdgePanTimer->setInterval(1000 / 60);
+        connect(d->annotatorEdgePanTimer, &QTimer::timeout, this, &PageView::slotAnnotatorEdgePan);
+    }
+    if (!d->annotatorEdgePanTimer->isActive()) {
+        d->annotatorEdgePanTimer->start();
+    }
+}
+
+void PageView::slotAnnotatorEdgePan()
+{
+    if (!d->annotator || !d->annotator->annotationInProgress()) {
+        d->annotatorEdgePanTimer->stop();
+        return;
+    }
+
+    // Speed grows with how far the cursor sits into (or beyond) the margin,
+    // clamped so the pan never crawls and never runs away.
+    constexpr int panMargin = 24;
+    const auto panSpeed = [](int overshoot) { return qBound(4, 4 + overshoot / 4, 14); };
+    const QPoint local = viewport()->mapFromGlobal(QCursor::pos());
+    const QRect area = viewport()->rect();
+    int dx = 0;
+    int dy = 0;
+    if (local.x() < area.left() + panMargin) {
+        dx = -panSpeed(area.left() + panMargin - local.x());
+    } else if (local.x() > area.right() - panMargin) {
+        dx = panSpeed(local.x() - (area.right() - panMargin));
+    }
+    if (local.y() < area.top() + panMargin) {
+        dy = -panSpeed(area.top() + panMargin - local.y());
+    } else if (local.y() > area.bottom() - panMargin) {
+        dy = panSpeed(local.y() - (area.bottom() - panMargin));
+    }
+    if (dx < 0 && horizontalScrollBar()->value() <= horizontalScrollBar()->minimum()) {
+        dx = 0;
+    }
+    if (dx > 0 && horizontalScrollBar()->value() >= horizontalScrollBar()->maximum()) {
+        dx = 0;
+    }
+    if (dy < 0 && verticalScrollBar()->value() <= verticalScrollBar()->minimum()) {
+        dy = 0;
+    }
+    if (dy > 0 && verticalScrollBar()->value() >= verticalScrollBar()->maximum()) {
+        dy = 0;
+    }
+    if (dx == 0 && dy == 0) {
+        d->annotatorEdgePanTimer->stop();
+        return;
+    }
+
+    scrollTo(horizontalScrollBar()->value() + dx, verticalScrollBar()->value() + dy);
+
+    // The in-progress geometry is anchored to the document; feed the engine a
+    // synthetic move at the (stationary) cursor so its rubber band keeps
+    // tracking the cursor as the document slides underneath it.
+    const QPoint contentPos = contentAreaPoint(local);
+    PageViewItem *pageItem = pickItemOnPoint(contentPos.x(), contentPos.y());
+    QMouseEvent moveEvent(QEvent::MouseMove, QPointF(local), QPointF(QCursor::pos()), Qt::NoButton, QApplication::mouseButtons(), QApplication::keyboardModifiers());
+    d->annotator->routeMouseEvent(&moveEvent, pageItem);
 }
 
 void PageView::scrollPosIntoView(const QPoint pos)

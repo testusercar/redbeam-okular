@@ -7,11 +7,13 @@
 #ifndef REDBEAMWORKSPACE_H
 #define REDBEAMWORKSPACE_H
 
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QHash>
 #include <QMainWindow>
 #include <QJsonObject>
 #include <QPointer>
+#include <QRectF>
 #include <QToolBar>
 #include <QUrl>
 #include <QVariant>
@@ -90,6 +92,7 @@ private:
     void refreshWindowControls();
     void updateAdaptiveLayout();
     void updateDocumentTabHover(const QPoint &position);
+    void applyStatusChip();
 
     QPointer<RedbeamProjectSession> m_session;
     QPointer<KParts::ReadWritePart> m_part;
@@ -114,6 +117,15 @@ private:
     QLabel *m_saveStateLabel = nullptr;
     QAction *m_saveStateAction = nullptr;
     QTimer *m_saveTimer = nullptr;
+    bool m_saving = false;
+    bool m_backgroundJobActive = false;
+    QString m_statusChipText;
+    QString m_statusChipToolTip;
+    // ProjectSummary polling cache: re-query on projectChanged plus a slow
+    // fallback instead of hammering SQLite from the 350 ms refresh timer.
+    QJsonObject m_cachedSummary;
+    bool m_summaryDirty = true;
+    QElapsedTimer m_summaryAge;
     QLabel *m_documentLabel = nullptr;
     QAction *m_documentLabelAction = nullptr;
     QSpinBox *m_pageField = nullptr;
@@ -167,6 +179,7 @@ Q_SIGNALS:
     void activeScopeChanged(const QString &scopeId);
     void stateChanged();
     void popOutRequested();
+    void scopeCreationRequested();
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -174,7 +187,6 @@ protected:
 private Q_SLOTS:
     void refreshScopes();
     void openOverflowMenu();
-    void createScope();
 
 private:
     void rebuildVisibleChips();
@@ -182,7 +194,9 @@ private:
     void refreshScopeWorkspace();
     void refreshDocumentControls();
     void updateToolColors();
-    void activateScope(const QString &scopeId);
+    void updateTakeoffPresentation();
+    bool takeoffToolsVisible() const;
+    void activateScope(const QString &scopeId, bool enterTakeoff = false);
     void activateTool(const QString &toolId);
     QToolButton *scopeChip(const QJsonObject &scope, bool activeToolHost = false);
 
@@ -206,7 +220,8 @@ private:
     QToolButton *m_panButton = nullptr;
     QToolButton *m_stateButton = nullptr;
     QToolButton *m_overflowButton = nullptr;
-    QToolButton *m_addScopeButton = nullptr;
+    QToolButton *m_beginTakeoffButton = nullptr;
+    bool m_takeoffMode = false;
     QToolButton *m_popOutButton = nullptr;
     QWidget *m_toolShelf = nullptr;
     QSpinBox *m_pageField = nullptr;
@@ -215,6 +230,11 @@ private:
     QMenu *m_scaleMenu = nullptr;
     QLabel *m_zoomLabel = nullptr;
     QTimer *m_controlTimer = nullptr;
+    // DocumentNavigation polling cache (same policy as the top bar summary).
+    QJsonArray m_cachedNavigationPages;
+    QString m_cachedNavigationDocumentId;
+    bool m_navigationDirty = true;
+    QElapsedTimer m_navigationAge;
     QWidget *m_workbenchContainer = nullptr;
     QSplitter *m_workbenchSplitter = nullptr;
     QWidget *m_scopeDetailsHost = nullptr;
@@ -235,11 +255,17 @@ public:
     {
         m_openDocuments = documents;
     }
+    // Reveals the estimates panel on the active estimate and opens the inline
+    // scope-creation editor (used by the dock's scope picker "New scope" row).
+    void beginScopeCreation();
 
 Q_SIGNALS:
     void showChangeOnCanvasRequested(const QString &changeSetId);
     void collapseRequested();
     void takeOffRequested(const QString &scopeId);
+    // Row navigation: jump the canvas to a markup, or open a project document.
+    void markupNavigationRequested(const QString &relativePath, int pageNumber, const QRectF &normalizedBounds);
+    void documentNavigationRequested(const QString &relativePath);
 
 private Q_SLOTS:
     void refresh();
