@@ -29,6 +29,7 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QCoreApplication>
+#include <QProcess>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDialog>
@@ -1688,6 +1689,17 @@ QJsonObject RedbeamAutomationBridge::resumeTakeoffInference(const QJsonObject &p
 void RedbeamAutomationBridge::continueTakeoffRender(const QString &jobId)
 {
     if (!m_takeoffJobContexts.contains(jobId) || !m_part || !m_part->m_document || !m_part->m_redbeamProjectSession) return;
+    // Honor the durable cancellation flag between slices (Round 3 defect #05:
+    // cancel was a no-op because the render loop never checked it).
+    if (m_part->m_redbeamProjectSession->jobs()->cancellationRequested(jobId)) {
+        QJsonObject cancelled = m_takeoffJobContexts.take(jobId);
+        const QString requestId = cancelled.value(QStringLiteral("request")).toObject().value(QStringLiteral("requestId")).toString();
+        m_takeoffRequestJobs.remove(requestId);
+        cancelled.insert(QStringLiteral("stage"), QStringLiteral("cancelled"));
+        persistTakeoffJobContext(jobId, cancelled);
+        m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("cancelled"), 1.0, {{QStringLiteral("requestId"), requestId}});
+        return;
+    }
     QJsonObject context = m_takeoffJobContexts.value(jobId);
     const QJsonArray pages = context.value(QStringLiteral("candidatePages")).toArray();
     const int nextPage = context.value(QStringLiteral("nextPage")).toInt();
@@ -1716,36 +1728,167 @@ void RedbeamAutomationBridge::continueTakeoffRender(const QString &jobId)
 
     const int pageNumber = pages.at(nextPage).toInt();
     const RedbeamTakeoffInferenceRequest request = RedbeamTakeoffInferenceRequest::fromJson(context.value(QStringLiteral("request")).toObject());
-    RedbeamTakeoffRenderService renderer(m_part->m_document);
-    RedbeamTakeoffRenderArtifact artifact;
-    QString error;
-    if (!renderer.renderPage(pageNumber - 1, request.documentSha256, context.value(QStringLiteral("cacheRoot")).toString(), request.renderProfile, &artifact, &error)) {
-        m_takeoffJobContexts.remove(jobId);
-        m_takeoffRequestJobs.remove(request.requestId);
-        m_part->m_redbeamProjectSession->jobs()->update(
-            jobId, QStringLiteral("failed"), 1.0, {{QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_RENDER_FAILED")}, {QStringLiteral("errorMessage"), error}});
+
+    // One render worker at a time. If it is already rendering this job the
+    // process signals drive progression; if it is busy with another job,
+    // check back shortly.
+    if (m_takeoffRenderProcess && m_takeoffRenderProcess->state() != QProcess::NotRunning) {
+        if (m_takeoffRenderJobId != jobId) {
+            QTimer::singleShot(500, this, [this, jobId] { continueTakeoffRender(jobId); });
+        }
         return;
     }
+
+    const QString rendererScript = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("redbeam-takeoff-page-renderer.py"));
+    if (!QFileInfo::exists(rendererScript)) {
+        failTakeoffJob(jobId, request.requestId, QStringLiteral("RB_TAKEOFF_RENDER_FAILED"),
+                       QStringLiteral("The page renderer script is missing: %1").arg(rendererScript));
+        return;
+    }
+    if (!m_takeoffRenderProcess) {
+        m_takeoffRenderProcess = new QProcess(this);
+        m_takeoffRenderProcess->setProcessChannelMode(QProcess::SeparateChannels);
+        connect(m_takeoffRenderProcess, &QProcess::readyReadStandardOutput, this, &RedbeamAutomationBridge::takeoffRenderStdout);
+        connect(m_takeoffRenderProcess, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, &RedbeamAutomationBridge::takeoffRenderFinished);
+    }
+    m_takeoffRenderJobId = jobId;
+    m_takeoffRenderStdout.clear();
+    const QJsonObject payload{{QStringLiteral("pdfPath"), request.documentPath},
+                              {QStringLiteral("pageIndex"), pageNumber - 1},
+                              {QStringLiteral("cacheRoot"), context.value(QStringLiteral("cacheRoot")).toString()},
+                              {QStringLiteral("cacheKey"), RedbeamTakeoffRenderService::cacheKey(request.documentSha256, pageNumber - 1, request.renderProfile)},
+                              {QStringLiteral("profile"), request.renderProfile.toJson()}};
+    m_takeoffRenderProcess->start(redbeamRendererPython(), {rendererScript});
+    if (!m_takeoffRenderProcess->waitForStarted(5000)) {
+        m_takeoffRenderJobId.clear();
+        failTakeoffJob(jobId, request.requestId, QStringLiteral("RB_TAKEOFF_RENDER_FAILED"), QStringLiteral("The page renderer process could not start."));
+        return;
+    }
+    m_takeoffRenderProcess->write(QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_takeoffRenderProcess->closeWriteChannel();
+}
+
+QString RedbeamAutomationBridge::redbeamRendererPython()
+{
+    static QString resolved;
+    if (!resolved.isEmpty()) {
+        return resolved;
+    }
+    QStringList candidates{QStandardPaths::findExecutable(QStringLiteral("python")),
+                           QStringLiteral("C:/Python313/python.exe"),
+                           QStringLiteral("C:/Python312/python.exe")};
+    for (const QString &candidate : std::as_const(candidates)) {
+        if (!candidate.isEmpty() && QFileInfo::exists(candidate)) {
+            resolved = candidate;
+            return resolved;
+        }
+    }
+    resolved = QStringLiteral("python");
+    return resolved;
+}
+
+void RedbeamAutomationBridge::failTakeoffJob(const QString &jobId, const QString &requestId, const QString &code, const QString &message)
+{
+    m_takeoffJobContexts.remove(jobId);
+    m_takeoffRequestJobs.remove(requestId);
+    if (m_part && m_part->m_redbeamProjectSession) {
+        m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("failed"), 1.0,
+                                                        {{QStringLiteral("errorCode"), code}, {QStringLiteral("errorMessage"), message}});
+    }
+}
+
+void RedbeamAutomationBridge::takeoffRenderStdout()
+{
+    if (!m_takeoffRenderProcess) {
+        return;
+    }
+    m_takeoffRenderStdout += m_takeoffRenderProcess->readAllStandardOutput();
+    const QString jobId = m_takeoffRenderJobId;
+    if (jobId.isEmpty() || !m_part || !m_part->m_redbeamProjectSession || !m_takeoffJobContexts.contains(jobId)) {
+        return;
+    }
+    // Kill promptly on a durable cancel; finalization happens in finished().
+    if (m_part->m_redbeamProjectSession->jobs()->cancellationRequested(jobId)) {
+        m_takeoffRenderProcess->kill();
+        return;
+    }
+    const QJsonObject context = m_takeoffJobContexts.value(jobId);
+    const QJsonArray pages = context.value(QStringLiteral("candidatePages")).toArray();
+    const int nextPage = context.value(QStringLiteral("nextPage")).toInt();
+    int newlineIndex = -1;
+    QJsonObject lastProgress;
+    QByteArray remaining = m_takeoffRenderStdout;
+    while ((newlineIndex = remaining.indexOf('\n')) >= 0) {
+        const QJsonObject line = QJsonDocument::fromJson(remaining.left(newlineIndex).trimmed()).object();
+        remaining = remaining.mid(newlineIndex + 1);
+        if (line.contains(QStringLiteral("totalTiles"))) {
+            lastProgress = line;
+        }
+    }
+    if (!lastProgress.isEmpty()) {
+        const double tilesDone = lastProgress.value(QStringLiteral("tilesDone")).toDouble();
+        const double totalTiles = std::max(1.0, lastProgress.value(QStringLiteral("totalTiles")).toDouble());
+        const double pageFraction = (double(nextPage) + tilesDone / totalTiles) / double(std::max<qsizetype>(1, pages.size()));
+        m_part->m_redbeamProjectSession->jobs()->update(m_takeoffRenderJobId, QStringLiteral("running"), 0.05 + 0.60 * pageFraction,
+                                                        {{QStringLiteral("stage"), QStringLiteral("rendering")},
+                                                         {QStringLiteral("tilesDone"), lastProgress.value(QStringLiteral("tilesDone"))},
+                                                         {QStringLiteral("totalTiles"), lastProgress.value(QStringLiteral("totalTiles"))}});
+    }
+}
+
+void RedbeamAutomationBridge::takeoffRenderFinished(int exitCode, QProcess::ExitStatus exitStatus)
+{
+    const QString jobId = m_takeoffRenderJobId;
+    m_takeoffRenderJobId.clear();
+    if (jobId.isEmpty() || !m_part || !m_part->m_redbeamProjectSession) {
+        return;
+    }
+    m_takeoffRenderStdout += m_takeoffRenderProcess ? m_takeoffRenderProcess->readAllStandardOutput() : QByteArray();
+    // Cancelled (either the context is gone or the durable flag is set).
+    if (!m_takeoffJobContexts.contains(jobId) || m_part->m_redbeamProjectSession->jobs()->cancellationRequested(jobId)) {
+        QJsonObject cancelled = m_takeoffJobContexts.take(jobId);
+        if (!cancelled.isEmpty()) {
+            const QString requestId = cancelled.value(QStringLiteral("request")).toObject().value(QStringLiteral("requestId")).toString();
+            m_takeoffRequestJobs.remove(requestId);
+            cancelled.insert(QStringLiteral("stage"), QStringLiteral("cancelled"));
+            persistTakeoffJobContext(jobId, cancelled);
+            m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("cancelled"), 1.0, {});
+        }
+        return;
+    }
+    QJsonObject context = m_takeoffJobContexts.value(jobId);
+    const QString requestId = context.value(QStringLiteral("request")).toObject().value(QStringLiteral("requestId")).toString();
+    QJsonObject finalLine;
+    const QList<QByteArray> lines = m_takeoffRenderStdout.split('\n');
+    for (auto it = lines.crbegin(); it != lines.crend(); ++it) {
+        const QJsonObject parsed = QJsonDocument::fromJson(it->trimmed()).object();
+        if (parsed.contains(QStringLiteral("ok"))) {
+            finalLine = parsed;
+            break;
+        }
+    }
+    if (exitStatus != QProcess::NormalExit || exitCode != 0 || finalLine.value(QStringLiteral("ok")).toBool() != true) {
+        const QString stderrTail = m_takeoffRenderProcess ? QString::fromUtf8(m_takeoffRenderProcess->readAllStandardError().right(400)) : QString();
+        failTakeoffJob(jobId, requestId, QStringLiteral("RB_TAKEOFF_RENDER_FAILED"),
+                       finalLine.value(QStringLiteral("error")).toString(stderrTail.isEmpty() ? QStringLiteral("The page renderer exited abnormally.") : stderrTail));
+        return;
+    }
+    const QJsonArray pages = context.value(QStringLiteral("candidatePages")).toArray();
+    const int nextPage = context.value(QStringLiteral("nextPage")).toInt();
     QJsonArray artifacts = context.value(QStringLiteral("artifacts")).toArray();
-    artifacts.append(takeoffArtifactJson(artifact));
+    artifacts.append(finalLine.value(QStringLiteral("artifact")).toObject());
     context.insert(QStringLiteral("artifacts"), artifacts);
     context.insert(QStringLiteral("nextPage"), nextPage + 1);
     context.insert(QStringLiteral("stage"), QStringLiteral("rendering"));
     m_takeoffJobContexts[jobId] = context;
     QString checkpointError;
     if (!persistTakeoffJobContext(jobId, context, &checkpointError)) {
-        m_takeoffJobContexts.remove(jobId);
-        m_takeoffRequestJobs.remove(request.requestId);
-        m_part->m_redbeamProjectSession->jobs()->update(
-            jobId,
-            QStringLiteral("failed"),
-            1.0,
-            {{QStringLiteral("errorCode"), QStringLiteral("RB_TAKEOFF_CHECKPOINT_FAILED")},
-             {QStringLiteral("errorMessage"), checkpointError}});
+        failTakeoffJob(jobId, requestId, QStringLiteral("RB_TAKEOFF_CHECKPOINT_FAILED"), checkpointError);
         return;
     }
     const double progress = 0.05 + 0.60 * double(nextPage + 1) / double(std::max<qsizetype>(1, pages.size()));
-    m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("running"), progress, {{QStringLiteral("stage"), QStringLiteral("rendering")}, {QStringLiteral("pageNumber"), pageNumber}});
+    m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("running"), progress,
+                                                    {{QStringLiteral("stage"), QStringLiteral("rendering")}, {QStringLiteral("pageNumber"), pages.at(nextPage).toInt()}});
     QTimer::singleShot(0, this, [this, jobId] { continueTakeoffRender(jobId); });
 }
 
@@ -1763,6 +1906,9 @@ QJsonObject RedbeamAutomationBridge::cancelTakeoffInference(const QJsonObject &p
     persistTakeoffJobContext(jobId, context);
     m_part->m_redbeamProjectSession->jobs()->requestCancellation(jobId);
     m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("cancelled"), 1.0, {{QStringLiteral("requestId"), requestId}});
+    if (m_takeoffRenderJobId == jobId && m_takeoffRenderProcess && m_takeoffRenderProcess->state() != QProcess::NotRunning) {
+        m_takeoffRenderProcess->kill();
+    }
     return {{QStringLiteral("ok"), true}, {QStringLiteral("jobId"), jobId}, {QStringLiteral("status"), QStringLiteral("cancelled")}};
 }
 

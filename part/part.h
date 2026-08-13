@@ -464,6 +464,7 @@ private:
     QHash<int, QSet<QString>> m_redbeamKnownMarkupIds;
     bool m_redbeamProjectingMarkups = false;
     QList<int> m_redbeamTextIndexQueue;
+    QHash<int, int> m_redbeamTextIndexRetries;
     QTimer *m_redbeamTextIndexTimer = nullptr;
     QString m_redbeamTextIndexJobId;
     int m_redbeamTextIndexTotal = 0;

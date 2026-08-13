@@ -6,6 +6,8 @@
 
 #include "redbeamtakeoffrenderprofile.h"
 
+#include <QElapsedTimer>
+
 #include "../core/document.h"
 #include "../core/generator.h"
 #include "../core/page.h"
@@ -83,6 +85,10 @@ QString RedbeamTakeoffRenderService::cacheKey(const QString &documentSha256, int
 {
     QJsonObject input{{QStringLiteral("documentSha256"), documentSha256.toUpper()},
                       {QStringLiteral("pageIndex"), zeroBasedPageIndex},
+                      // pdfium-1: pages render out of process from true PDF
+                      // points; caches keyed by the old in-process renderer
+                      // (device-unit dimensions) are intentionally orphaned.
+                      {QStringLiteral("renderer"), QStringLiteral("pdfium-1")},
                       {QStringLiteral("profile"), profile.toJson()}};
     return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(input).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
 }
@@ -183,9 +189,14 @@ bool RedbeamTakeoffRenderService::renderPage(int zeroBasedPageIndex,
                                              const QString &cacheRoot,
                                              const RedbeamTakeoffRenderProfile &profile,
                                              RedbeamTakeoffRenderArtifact *artifact,
-                                             QString *errorMessage)
+                                             QString *errorMessage,
+                                             int timeBudgetMs,
+                                             bool *completed)
 {
     if (errorMessage) errorMessage->clear();
+    if (completed) *completed = true;
+    QElapsedTimer sliceTimer;
+    sliceTimer.start();
     if (!artifact || !m_document || documentSha256.trimmed().isEmpty()) {
         if (errorMessage) *errorMessage = QStringLiteral("A document, document hash, and output artifact are required.");
         return false;
@@ -227,6 +238,15 @@ bool RedbeamTakeoffRenderService::renderPage(int zeroBasedPageIndex,
             const int tileWidth = std::min(profile.tileSizePixels, boundaryWidth - left);
             const QString tilePath = tileDirectory + QStringLiteral("/tile-%1-%2.png").arg(row, 4, 10, QLatin1Char('0')).arg(column, 4, 10, QLatin1Char('0'));
             if (!QFileInfo::exists(tilePath)) {
+                // A whole E-size page is minutes of tiles; rendering it in one
+                // synchronous call starved the UI, the automation bridge, and
+                // its own cancellation (Round 3 defect #05). Honor the caller's
+                // slice budget and let it re-enter: the exists() check above
+                // makes the walk resumable.
+                if (timeBudgetMs >= 0 && sliceTimer.elapsed() >= timeBudgetMs) {
+                    if (completed) *completed = false;
+                    return true;
+                }
                 const QImage tile = renderTile(page, zeroBasedPageIndex, boundaryWidth, boundaryHeight, QRect(left, top, tileWidth, tileHeight), errorMessage);
                 if (tile.isNull() || !saveImageAtomically(tile, tilePath, errorMessage)) return false;
             }

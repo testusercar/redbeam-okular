@@ -196,6 +196,18 @@ bool RedbeamJobManager::requestCancellation(const QString &jobId, QString *error
     return true;
 }
 
+bool RedbeamJobManager::cancellationRequested(const QString &jobId) const
+{
+    QSqlDatabase database = sessionDatabase(m_session);
+    if (!database.isValid() || !database.isOpen() || jobId.isEmpty()) {
+        return false;
+    }
+    QSqlQuery query(database);
+    query.prepare(QStringLiteral("SELECT cancellation_requested FROM jobs WHERE id=?"));
+    query.addBindValue(jobId);
+    return query.exec() && query.next() && query.value(0).toBool();
+}
+
 RedbeamAgentActivityService::RedbeamAgentActivityService(RedbeamProjectSession *session)
     : QObject(session)
     , m_session(session)

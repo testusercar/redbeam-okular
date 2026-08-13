@@ -55,6 +55,9 @@ public:
     QString pageId(const QString &documentId, int pageNumber, QString *error = nullptr) const;
     QString documentIdForPath(const QString &absolutePath, QString *error = nullptr) const;
     bool indexPageText(const QString &documentId, const QString &pageId, const QString &text, QString *error = nullptr);
+    /// Zero-based page numbers of a document that already have indexed text,
+    /// so background indexing can resume instead of re-extracting every page.
+    QSet<int> indexedPageNumbers(const QString &documentId) const;
     QString recordLegacyImportReport(const QString &documentId,
                                      const QString &sourceKind,
                                      const QString &sourceFingerprint,

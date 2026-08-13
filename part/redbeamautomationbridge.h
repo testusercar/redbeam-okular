@@ -9,11 +9,13 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QProcess>
 #include <QPointer>
 #include <QString>
 
 class QLocalServer;
 class QLocalSocket;
+
 class RedbeamTakeoffInferenceClient;
 
 namespace Okular
@@ -28,6 +30,14 @@ class RedbeamAutomationBridge : public QObject
 public:
     explicit RedbeamAutomationBridge(Okular::Part *part);
     ~RedbeamAutomationBridge() override;
+
+    /// True while a takeoff render job is slicing tiles. Background consumers
+    /// of the same document (the text indexer) pause while this holds so the
+    /// generator is never driven from two competing pipelines.
+    bool takeoffRenderActive() const
+    {
+        return !m_takeoffJobContexts.isEmpty();
+    }
 
     /// Re-advertise this bridge in the shared discovery file, e.g. when the
     /// owning part becomes the active document.
@@ -85,7 +95,19 @@ private:
     QString m_token;
     QString m_discoveryPath;
     QHash<QLocalSocket *, QByteArray> m_buffers;
+    static QString redbeamRendererPython();
+    void failTakeoffJob(const QString &jobId, const QString &requestId, const QString &code, const QString &message);
+    void takeoffRenderStdout();
+    void takeoffRenderFinished(int exitCode, QProcess::ExitStatus exitStatus);
+
     RedbeamTakeoffInferenceClient *m_takeoffInferenceClient = nullptr;
+    // Model-input pages render in a separate pypdfium2 process so the
+    // interactive process never blocks and cancellation can kill the worker
+    // outright (remediation plan WS4; the in-process Okular render both
+    // starved the event loop and crashed core's tile bookkeeping when sliced).
+    QProcess *m_takeoffRenderProcess = nullptr;
+    QString m_takeoffRenderJobId;
+    QByteArray m_takeoffRenderStdout;
     QHash<QString, QJsonObject> m_takeoffJobContexts;
     QHash<QString, QString> m_takeoffRequestJobs;
     mutable QString m_lastHydrationGateDiagnostic;

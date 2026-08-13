@@ -1107,6 +1107,15 @@ bool RedbeamProjectSession::indexPageText(const QString &documentId, const QStri
         if (error) *error = removeFts.lastError().text();
         return false;
     }
+    // Keep the catalog's native-text flag in step with what indexing actually
+    // found: the flag is written at page sync from hasTextPage(), which is
+    // false for pages whose text was never requested, so summary metrics
+    // claimed a searchable set had no native text (Round 3 defect #06).
+    QSqlQuery flag(database);
+    flag.prepare(QStringLiteral("UPDATE pages SET native_text_available=? WHERE id=?"));
+    flag.addBindValue(!text.trimmed().isEmpty());
+    flag.addBindValue(pageIdValue);
+    flag.exec();
     QSqlQuery insertFts(database);
     insertFts.prepare(QStringLiteral("INSERT INTO page_text_fts(page_id, document_id, content) VALUES(?, ?, ?)"));
     insertFts.addBindValue(pageIdValue);
@@ -1362,6 +1371,27 @@ static QString redbeamGeneratedChangeSetTitle(RedbeamCommandType type, const QJs
     default:
         return QStringLiteral("Proposed REDBEAM change");
     }
+}
+
+QSet<int> RedbeamProjectSession::indexedPageNumbers(const QString &documentId) const
+{
+    QSet<int> pages;
+    if (!isOpen()) {
+        return pages;
+    }
+    QSqlDatabase database = QSqlDatabase::database(m_store->databaseConnectionName());
+    if (!database.isValid() || !database.isOpen()) {
+        return pages;
+    }
+    QSqlQuery query(database);
+    query.prepare(QStringLiteral("SELECT p.page_number FROM page_text t JOIN pages p ON p.id=t.page_id WHERE t.document_id=?"));
+    query.addBindValue(documentId);
+    if (query.exec()) {
+        while (query.next()) {
+            pages.insert(query.value(0).toInt());
+        }
+    }
+    return pages;
 }
 
 RedbeamCommandResult RedbeamProjectSession::executeCommand(const RedbeamCommand &command)
@@ -1944,6 +1974,13 @@ RedbeamQueryResult RedbeamProjectSession::executeQuery(const RedbeamQuery &reque
             matches.append(match);
         }
         result.data.insert(QStringLiteral("matches"), matches);
+        // Coverage is part of the answer: an empty result over a barely
+        // indexed project must not read as "the text is not in the project".
+        QSqlQuery coverage(database);
+        if (coverage.exec(QStringLiteral("SELECT (SELECT COUNT(*) FROM page_text), (SELECT COUNT(*) FROM pages)")) && coverage.next()) {
+            result.data.insert(QStringLiteral("indexedPageCount"), coverage.value(0).toInt());
+            result.data.insert(QStringLiteral("totalPageCount"), coverage.value(1).toInt());
+        }
         break;
     }
     case RedbeamQueryType::Scopes: {

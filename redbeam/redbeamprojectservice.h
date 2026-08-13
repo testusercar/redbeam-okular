@@ -150,6 +150,9 @@ public:
     QString create(const QString &kind, const QJsonObject &input, QString *error = nullptr);
     bool update(const QString &jobId, const QString &state, double progress, const QJsonObject &result, QString *error = nullptr);
     bool requestCancellation(const QString &jobId, QString *error = nullptr);
+    /// True when a durable cancellation request is pending for the job.
+    /// Cooperative workers poll this between work units.
+    bool cancellationRequested(const QString &jobId) const;
 
 Q_SIGNALS:
     void jobChanged(const QString &jobId, const QString &state, double progress);
