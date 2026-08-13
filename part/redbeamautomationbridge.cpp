@@ -1032,24 +1032,19 @@ void RedbeamAutomationBridge::handleDisconnected()
 
 QJsonObject RedbeamAutomationBridge::handleRequest(const QJsonObject &request)
 {
+    // No try/catch here: KDE frameworks builds compile with -fno-exceptions on
+    // some toolchains (the ARM64 Craft clang), and dispatch() reports every
+    // failure as a structured {ok:false, error} object rather than throwing.
     QJsonObject response;
-    try {
-        const QString method = request.value(QStringLiteral("method")).toString();
-        const QString token = request.value(QStringLiteral("token")).toString();
-        if (method != QLatin1String("hello") && token != m_token) {
-            response[QStringLiteral("ok")] = false;
-            response[QStringLiteral("error")] = QStringLiteral("unauthorized");
-            return response;
-        }
-        response[QStringLiteral("ok")] = true;
-        response[QStringLiteral("result")] = dispatch(method, request.value(QStringLiteral("params")).toObject());
-    } catch (const std::exception &e) {
+    const QString method = request.value(QStringLiteral("method")).toString();
+    const QString token = request.value(QStringLiteral("token")).toString();
+    if (method != QLatin1String("hello") && token != m_token) {
         response[QStringLiteral("ok")] = false;
-        response[QStringLiteral("error")] = QString::fromUtf8(e.what());
-    } catch (...) {
-        response[QStringLiteral("ok")] = false;
-        response[QStringLiteral("error")] = QStringLiteral("unknown bridge error");
+        response[QStringLiteral("error")] = QStringLiteral("unauthorized");
+        return response;
     }
+    response[QStringLiteral("ok")] = true;
+    response[QStringLiteral("result")] = dispatch(method, request.value(QStringLiteral("params")).toObject());
     return response;
 }
 
