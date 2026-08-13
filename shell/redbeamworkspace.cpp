@@ -2762,6 +2762,18 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     m_reviewList->setAccessibleName(i18n("Proposed changes awaiting review"));
     m_reviewList->setWordWrap(true);
     reviewLayout->addWidget(m_reviewList);
+    auto *reviewDetail = new QLabel(reviewSection);
+    reviewDetail->setObjectName(QStringLiteral("redbeamReviewDetail"));
+    reviewDetail->setProperty("secondary", true);
+    reviewDetail->setWordWrap(true);
+    reviewDetail->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    reviewDetail->hide();
+    reviewLayout->addWidget(reviewDetail);
+    connect(m_reviewList, &QListWidget::currentItemChanged, this, [reviewDetail](QListWidgetItem *item, QListWidgetItem *) {
+        const QString detail = item ? item->data(Qt::UserRole + 6).toString() : QString();
+        reviewDetail->setText(detail);
+        reviewDetail->setVisible(!detail.isEmpty());
+    });
     auto *reviewActions = new QHBoxLayout;
     reviewActions->setContentsMargins(0, 0, 0, 0);
     reviewActions->setSpacing(6);
@@ -4469,6 +4481,28 @@ void RedbeamRightWorkspace::refreshReviews()
         item->setData(Qt::UserRole + 2, review.value(QStringLiteral("taskId")).toString());
         item->setData(Qt::UserRole + 3, review.value(QStringLiteral("title")).toString());
         item->setData(Qt::UserRole + 4, QStringLiteral("change_set"));
+        // Per-item command detail for the selected card (WS6.4). One line per
+        // proposed command with the payload facts a reviewer needs.
+        QStringList detailLines;
+        int ordinal = 1;
+        for (const QJsonValue &itemValue : review.value(QStringLiteral("items")).toArray()) {
+            const QJsonObject reviewItem = itemValue.toObject();
+            const QJsonObject payload = reviewItem.value(QStringLiteral("payload")).toObject();
+            QStringList facts;
+            for (const QString &key : {QStringLiteral("name"), QStringLiteral("label"), QStringLiteral("title"), QStringLiteral("kind"), QStringLiteral("scopeType"), QStringLiteral("markupId"), QStringLiteral("scopeId"), QStringLiteral("feetPerPdfPoint")}) {
+                const QJsonValue fact = payload.value(key);
+                if (!fact.isUndefined() && !fact.toString().isEmpty()) {
+                    facts.append(QStringLiteral("%1: %2").arg(key, fact.isDouble() ? QString::number(fact.toDouble()) : fact.toString()));
+                } else if (fact.isDouble()) {
+                    facts.append(QStringLiteral("%1: %2").arg(key, QString::number(fact.toDouble())));
+                }
+            }
+            detailLines.append(QStringLiteral("%1. %2%3").arg(ordinal++).arg(reviewItem.value(QStringLiteral("commandType")).toString(), facts.isEmpty() ? QString() : QStringLiteral(" — ") + facts.join(QStringLiteral(", "))));
+        }
+        if (!lastError.isEmpty()) {
+            detailLines.append(i18n("Last error: %1", lastError.value(QStringLiteral("message")).toString(lastError.value(QStringLiteral("code")).toString())));
+        }
+        item->setData(Qt::UserRole + 6, detailLines.join(QLatin1Char('\n')));
     }
     const RedbeamQueryResult legacy = m_session->queries()->execute(
         {RedbeamQueryType::LegacyImports, {{QStringLiteral("unresolvedOnly"), true}}});
@@ -4829,11 +4863,15 @@ void RedbeamRightWorkspace::acceptReview()
          RedbeamCommandOrigin::Manual,
          QStringLiteral("viewer"),
          {}});
-    if (!result.ok) QMessageBox::warning(this, i18n("Change could not be accepted"), result.errorMessage);
-    else m_session->agents()->recordEvaluation(taskId,
-                                               QStringLiteral("accepted"),
-                                               {{QStringLiteral("changeSetId"), id}},
-                                               QSettings().value(QStringLiteral("Redbeam/Evaluation/optIn"), false).toBool());
+    // Failures surface inline on the review card (change_sets.last_error);
+    // a modal here would hide the reason the moment it was dismissed and
+    // blocked review automation (remediation plan WS6.2).
+    if (result.ok) {
+        m_session->agents()->recordEvaluation(taskId,
+                                              QStringLiteral("accepted"),
+                                              {{QStringLiteral("changeSetId"), id}},
+                                              QSettings().value(QStringLiteral("Redbeam/Evaluation/optIn"), false).toBool());
+    }
     refresh();
 }
 

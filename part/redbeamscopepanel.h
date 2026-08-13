@@ -125,6 +125,14 @@ public Q_SLOTS:
     void refreshScopeViews();
     void exportTakeoffPackage();
 
+public:
+    /// Headless takeoff export (remediation plan WS7.1): runs the same
+    /// completeness gate as the interactive export, then writes the report
+    /// PDF and TSV to the given path without any dialog. Returns false with
+    /// errorMessage on gate failure or write failure. Registering an artifact
+    /// record and any user-facing Save As remain the caller's concern.
+    bool generateTakeoffExport(const QString &pdfPath, QString *tsvPath = nullptr, QString *errorMessage = nullptr);
+
 private Q_SLOTS:
     void addScope();
     void duplicateScope();

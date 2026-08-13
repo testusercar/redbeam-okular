@@ -8198,6 +8198,39 @@ void RedbeamScopePanel::exportTakeoffPackage()
     }
 }
 
+bool RedbeamScopePanel::generateTakeoffExport(const QString &pdfPath, QString *tsvPath, QString *errorMessage)
+{
+    if (!m_store || !m_document) {
+        if (errorMessage) *errorMessage = i18n("Open a document before exporting Redbeam takeoff quantities.");
+        return false;
+    }
+    QStringList incompleteScopes;
+    for (const RedbeamScopeDefinition &scope : m_store->scopes()) {
+        if (scope.id.isEmpty()) {
+            continue;
+        }
+        const RedbeamScopeLayoutResult calculation = redbeamComputeLayoutsForScope(m_document, scope.id, scope, m_store->documentPath());
+        if (calculation.hasAreaPages() && !calculation.isComplete()) {
+            const QString scopeLabel = scope.label.trimmed().isEmpty() ? i18n("Untitled Scope") : scope.label.trimmed();
+            incompleteScopes.append(i18n("%1 — %2", scopeLabel, redbeamLayoutCoverageText(m_document, calculation, true)));
+        }
+    }
+    if (!incompleteScopes.isEmpty()) {
+        if (errorMessage) {
+            *errorMessage = i18n("Export is blocked because one or more scopes have marked pages that are not calculated: %1", incompleteScopes.join(QStringLiteral("; ")));
+        }
+        return false;
+    }
+    const RedbeamTakeoffExport::Package package = redbeamBuildTakeoffExportPackage(m_document, m_store, m_pageView.data());
+    const RedbeamTakeoffExport::WriteResult result = RedbeamTakeoffExport::writePackage(package, pdfPath);
+    if (!result.ok) {
+        if (errorMessage) *errorMessage = result.errorMessage;
+        return false;
+    }
+    if (tsvPath) *tsvPath = result.tsvPath;
+    return true;
+}
+
 void RedbeamScopePanel::refreshMarkupTable(const RedbeamScopeDefinition &scope, QTableWidget *table)
 {
     if (!table) {

@@ -886,6 +886,8 @@ static void initializeAnnotation(Okular::Annotation *annotation, const QString &
 
 } // namespace
 
+QJsonObject redbeamProjectCalculationSummary(RedbeamProjectSession *session, const RedbeamScopeDefinition &scope);
+
 RedbeamAutomationBridge::RedbeamAutomationBridge(Okular::Part *part)
     : QObject(part)
     , m_part(part)
@@ -1083,6 +1085,9 @@ QJsonObject RedbeamAutomationBridge::dispatch(const QString &method, const QJson
     }
     if (method == QLatin1String("cancel_takeoff_inference")) {
         return cancelTakeoffInference(params);
+    }
+    if (method == QLatin1String("generate_takeoff_export")) {
+        return generateTakeoffExport(params);
     }
     if (method == QLatin1String("get_state")) {
         return state();
@@ -1890,6 +1895,90 @@ void RedbeamAutomationBridge::takeoffRenderFinished(int exitCode, QProcess::Exit
     m_part->m_redbeamProjectSession->jobs()->update(jobId, QStringLiteral("running"), progress,
                                                     {{QStringLiteral("stage"), QStringLiteral("rendering")}, {QStringLiteral("pageNumber"), pages.at(nextPage).toInt()}});
     QTimer::singleShot(0, this, [this, jobId] { continueTakeoffRender(jobId); });
+}
+
+// Remediation plan WS7.2 (Round 3 defect #10): export used to be reachable
+// only through a native Save dialog. Automation can now GENERATE the takeoff
+// package into the project-managed drafts area and propose the artifact
+// record for review; delivering the file anywhere outside the project
+// (Save As) remains a manual REDBEAM action.
+QJsonObject RedbeamAutomationBridge::generateTakeoffExport(const QJsonObject &params)
+{
+    if (!m_part || !m_part->m_document || !m_part->m_redbeamScopePanel || !m_part->m_redbeamScopeStore || !m_part->m_redbeamProjectSession) {
+        return redbeamBridgeFailure(QStringLiteral("RB_TAKEOFF_NOT_READY"), QStringLiteral("A hydrated local REDBEAM project document is required."));
+    }
+
+    // WS2 residue: the interactive gate checks the focused document; a scope
+    // incomplete in an UNFOCUSED document must block the export too.
+    QJsonArray aggregateBlockers;
+    for (const RedbeamScopeDefinition &scope : m_part->m_redbeamScopeStore->scopes()) {
+        const QJsonObject summary = redbeamProjectCalculationSummary(m_part->m_redbeamProjectSession, scope);
+        if (summary.value(QStringLiteral("markedPages")).toInt() > 0 && !summary.value(QStringLiteral("complete")).toBool()) {
+            for (const QJsonValue &documentValue : summary.value(QStringLiteral("documents")).toArray()) {
+                const QJsonObject documentSlice = documentValue.toObject();
+                for (const QJsonValue &blockerValue : documentSlice.value(QStringLiteral("blockers")).toArray()) {
+                    QJsonObject blocker = blockerValue.toObject();
+                    blocker.insert(QStringLiteral("scopeLabel"), scope.label);
+                    blocker.insert(QStringLiteral("relativePath"), documentSlice.value(QStringLiteral("relativePath")));
+                    aggregateBlockers.append(blocker);
+                }
+            }
+        }
+    }
+    if (!aggregateBlockers.isEmpty()) {
+        QJsonObject failure = redbeamBridgeFailure(QStringLiteral("RB_EXPORT_INCOMPLETE"),
+                                                   QStringLiteral("Export is blocked: scopes have marked pages that are not ready in at least one project document."));
+        failure[QStringLiteral("blockers")] = aggregateBlockers;
+        return failure;
+    }
+
+    const QString draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString draftDirectory = QDir(m_part->m_redbeamProjectSession->rootPath()).filePath(QStringLiteral(".redbeam/artifacts/drafts/%1").arg(draftId));
+    if (!QDir().mkpath(draftDirectory)) {
+        return redbeamBridgeFailure(QStringLiteral("RB_EXPORT_WRITE_FAILED"), QStringLiteral("The managed drafts directory could not be created."));
+    }
+    const QString baseName = QFileInfo(m_part->realUrl().toLocalFile()).completeBaseName();
+    const QString pdfPath = QDir(draftDirectory).filePath((baseName.isEmpty() ? QStringLiteral("redbeam-takeoff-export") : baseName + QStringLiteral("-redbeam-takeoff-export")) + QStringLiteral(".pdf"));
+
+    QString tsvPath;
+    QString error;
+    if (!m_part->m_redbeamScopePanel->generateTakeoffExport(pdfPath, &tsvPath, &error)) {
+        return redbeamBridgeFailure(QStringLiteral("RB_EXPORT_INCOMPLETE"), error);
+    }
+
+    QString fingerprint;
+    QFile output(pdfPath);
+    if (output.open(QIODevice::ReadOnly)) {
+        fingerprint = QString::fromLatin1(QCryptographicHash::hash(output.readAll(), QCryptographicHash::Sha256).toHex());
+    }
+
+    // Propose the artifact record through the normal review path (Mcp origin).
+    RedbeamCommand artifactCommand;
+    artifactCommand.type = RedbeamCommandType::GenerateArtifact;
+    artifactCommand.payload = QJsonObject{{QStringLiteral("artifactType"), QStringLiteral("quantity_report")},
+                                          {QStringLiteral("title"), QFileInfo(pdfPath).fileName()},
+                                          {QStringLiteral("initialState"), QStringLiteral("accepted_pending_save")},
+                                          {QStringLiteral("managedPath"), pdfPath},
+                                          {QStringLiteral("metadata"),
+                                           QJsonObject{{QStringLiteral("tsvPath"), tsvPath},
+                                                       {QStringLiteral("contentFingerprint"), fingerprint},
+                                                       {QStringLiteral("sourceDocumentPath"), m_part->realUrl().toLocalFile()},
+                                                       {QStringLiteral("formats"), QJsonArray{QStringLiteral("pdf"), QStringLiteral("tsv")}}}}};
+    artifactCommand.origin = RedbeamCommandOrigin::Mcp;
+    artifactCommand.actorId = params.value(QStringLiteral("actorId")).toString(QStringLiteral("mcp"));
+    artifactCommand.idempotencyKey = params.value(QStringLiteral("idempotencyKey")).toString();
+    const RedbeamCommandResult proposal = m_part->m_redbeamProjectSession->commands()->execute(artifactCommand);
+    if (!proposal.ok) {
+        return redbeamBridgeFailure(proposal.errorCode, proposal.errorMessage);
+    }
+
+    return {{QStringLiteral("ok"), true},
+            {QStringLiteral("pdfPath"), pdfPath},
+            {QStringLiteral("tsvPath"), tsvPath},
+            {QStringLiteral("contentFingerprint"), fingerprint},
+            {QStringLiteral("changeSetId"), proposal.changeSetId},
+            {QStringLiteral("artifactState"), QStringLiteral("proposed")},
+            {QStringLiteral("note"), QStringLiteral("Files are project-managed drafts. Accepting the proposal records the artifact; Save As delivery remains a manual REDBEAM action.")}};
 }
 
 QJsonObject RedbeamAutomationBridge::cancelTakeoffInference(const QJsonObject &params)
@@ -2887,7 +2976,7 @@ static bool redbeamScopeDefaultDirectionIsUsable(const RedbeamScopeDefinition &s
     return dx != 0.0 || dy != 0.0;
 }
 
-static QJsonObject redbeamProjectCalculationSummary(RedbeamProjectSession *session, const RedbeamScopeDefinition &scope)
+QJsonObject redbeamProjectCalculationSummary(RedbeamProjectSession *session, const RedbeamScopeDefinition &scope)
 {
     QJsonObject summary;
     const bool specDirection = redbeamScopeDefaultDirectionIsUsable(scope);

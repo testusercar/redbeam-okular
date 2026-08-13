@@ -63,6 +63,7 @@ private:
     QJsonObject startTakeoffInference(const QJsonObject &params);
     QJsonObject resumeTakeoffInference(const QJsonObject &params);
     QJsonObject cancelTakeoffInference(const QJsonObject &params);
+    QJsonObject generateTakeoffExport(const QJsonObject &params);
     void continueTakeoffRender(const QString &jobId);
 
     QJsonObject state() const;

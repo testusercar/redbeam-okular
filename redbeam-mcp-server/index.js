@@ -1905,6 +1905,20 @@ const tools = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: 'redbeam_generate_takeoff_export',
+    description: 'Generate the takeoff report PDF and TSV into the project-managed drafts area and propose the artifact record for review. Blocks with labeled blockers when any scope is incomplete in any project document. Save As delivery of the files remains a manual REDBEAM action.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TARGET_PROPERTIES,
+        idempotencyKey: { type: 'string', minLength: 1, description: 'Replay-safe key for the artifact proposal.' },
+        actorId: { type: 'string', minLength: 1 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
     name: 'redbeam_search_text',
     description: 'Search document text and return page numbers, match text, and normalized bounding rectangles. Falls back to OCR on fit-page viewport screenshots when the PDF text layer does not contain the query.',
     inputSchema: {
@@ -2275,6 +2289,7 @@ async function callTool(name, args) {
     case 'redbeam_start_takeoff_inference': return bridgeToolResult(await bridgeCall('start_takeoff_inference', args));
     case 'redbeam_resume_takeoff_inference': return bridgeToolResult(await bridgeCall('resume_takeoff_inference', args));
     case 'redbeam_cancel_takeoff_inference': return bridgeToolResult(await bridgeCall('cancel_takeoff_inference', args));
+    case 'redbeam_generate_takeoff_export': return bridgeToolResult(await bridgeCall('generate_takeoff_export', args));
     case 'redbeam_search_text': {
       const textResult = await bridgeCall('search_text', args);
       const queryNorm = normalizeSearchText(args?.query, Boolean(args?.caseSensitive));
