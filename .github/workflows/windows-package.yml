@@ -1,7 +1,8 @@
 name: Windows portable packages
 
-# Manual-only: hosted runners cannot run this pipeline right now. Craft's
-# Visual Studio detection fails on the current windows-2022 image, the
+# Manual-only: hosted runners could not run this pipeline as of the
+# v0.2.0-alpha.1 tag run. Craft's Visual Studio detection failed on the
+# then-default x64 image (the windows-2022 pin below is untested), the
 # windows-11-arm job dies sourcing craftenv.ps1, and release packages are
 # built and validated by packaging/windows/package-portable.ps1 on a
 # maintainer machine whose Craft roots carry the audited runtime state
