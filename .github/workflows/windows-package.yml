@@ -28,7 +28,9 @@ jobs:
       matrix:
         include:
           - architecture: x64
-            runner: windows-latest
+            # Pinned: windows-latest migrated to an image where KDE Craft's
+            # Visual Studio detection fails ("Unable to locate Visual Studio").
+            runner: windows-2022
           - architecture: arm64
             runner: windows-11-arm
 
