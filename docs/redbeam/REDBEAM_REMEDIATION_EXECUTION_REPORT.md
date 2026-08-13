@@ -1,13 +1,13 @@
-# REDBEAM Remediation Execution Report — Phases 1–3
+# REDBEAM Remediation Execution Report — Phases 1–4 (+ Phase 5 partial)
 
-Status: Phases 1–3 complete and verified live; Phases 4–5 remain
-Prepared: August 13, 2026
+Status: Phases 1–4 complete and verified live; Phase 5 partially executed, remainder scoped
+Prepared: August 13, 2026 (updated same day with Phases 4–5)
 Plan: `REDBEAM_ROUND3_REMEDIATION_PLAN.md` · Findings input: `REDBEAM_ROUND3_TAKEOFF_SIMULATION_REPORT.md`
 Branch: `codex/redbeam-audit-release` (local, not pushed)
 
 ## 1. Outcome
 
-Three of the plan's five phases are executed, live-verified against the Round 3 disposable project, and committed as reviewable increments. Every Round 3 defect except the Phase 4/5 items is fixed and pinned by a regression suite. The standing gates hold throughout: the Round 3 quantity cross-checks reproduce to the digit, all four suite families are green (contract 71 tools · adversarial 41 · materialization 12 · cross-document 14), and the app survived every kill/restart with zero data loss.
+Four of the plan's five phases are executed, live-verified against the Round 3 disposable project, and committed as reviewable increments; Phase 5 is partially executed with the remainder scoped. **All 18 Round 3 defects are closed** (plus the missing review UI). The standing gates hold throughout: the Round 3 quantity cross-checks reproduce to the digit, all five suite families are green (contract 72 tools · adversarial 41 · materialization 12 · cross-document 14 · export 11), and the app survived every kill/restart with zero data loss.
 
 | Commit | Content |
 |---|---|
@@ -64,7 +64,13 @@ Three Round 3 sub-findings were my own probes reading the wrong response fields,
 - Deploy all four artifacts together (okularpart.dll ×2 locations, redbeamproject.dll, okular.exe, **Okular6Core.dll**): the packaged app carried an Aug-3 core against an Aug-10 toolchain for two days — a live ABI mismatch.
 - The packaged app lacks `redbeam-takeoff-worker.exe`; the typed failure is correct behavior, but Phase 5 packaging should include the worker and the renderer script.
 
-## 7. Remaining work (Phases 4–5)
+## 7. Phase 4 — export & review experience (WS7, WS6 partial)
 
-- **Phase 4:** WS6 rich review card (evidence links, impact preview, inline failure text — the minimal surface works today); WS7 generate/deliver export split with the managed-path export command, artifact Save As/Discard affordances, export e2e, report-fidelity spike; WS2 residue (per-document workbench chips, export gate via the aggregate, cross-document piece pooling).
-- **Phase 5:** scripted cloud-safe / recovery read-only / legacy-import validations; count/callout/highlight bridge+MCP creation paths; packaging of the inference worker and renderer; the ARM64 rebuild-or-retire decision (owner: Aaron).
+**WS7 — the export happy path is finally tested (defect #10 closed).** `RedbeamScopePanel::generateTakeoffExport` runs the interactive gate headlessly; the bridge's `generate_takeoff_export` (MCP: `redbeam_generate_takeoff_export`, server now 72 tools) renders the report PDF + TSV into `.redbeam/artifacts/drafts/<id>/`, fingerprints the PDF, and proposes the artifact record through the normal Mcp-origin review path — acceptance records it `accepted_pending_save`; Save As delivery outside the project remains manual. The gate also consults the cross-document aggregate (WS2 residue): a scope incomplete in an *unfocused* document blocks with blockers labeled by scope and document. Pinned by `npm run e2e:export` — 11 checks: real `%PDF-` magic, TSV rows naming the scopes, record absent before acceptance / recorded after, labeled blocker on an incomplete scope.
+
+**WS6 —** decision failures no longer pop a modal (the reason is durable on the card and a modal both hid it and blocked automation); a selectable `redbeamReviewDetail` pane shows the selected proposal's per-command facts and last error. Deferred with rationale: impact preview, workbench per-document chips, Outputs Save As/Discard buttons, report-fidelity spike, cross-document piece pooling (layout engine per non-focused document).
+
+## 8. Phase 5 — partial
+
+- **Corruption behavior validated (8.3):** launching on a project whose `project.db` was overwritten with garbage produces a clean, diagnosed refusal (`PRAGMA journal_mode = WAL: file is not a database` in the diagnostics log, user-facing error, process exits) — no silent repair, no crash, no source files touched. The full `recoveryReadOnly` state requires staging a cloud-safe snapshot conflict and remains open.
+- **Remaining:** cloud-safe storage validation (8.2), legacy-import validation (8.4), count/callout/highlight bridge+MCP creation paths (8.5), packaging of `redbeam-takeoff-worker.exe` + the page-renderer script (blocked on the broken Craft environment for the CMake rule), and the ARM64 rebuild-or-retire decision (owner: Aaron).
