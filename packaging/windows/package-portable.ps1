@@ -525,11 +525,15 @@ if ($privatePathMatches.Count) {
 
 $componentSizes = @()
 foreach ($component in Get-ChildItem -LiteralPath $stageRoot -Force) {
-    $componentFiles = if ($component.PSIsContainer) {
-        @(Get-ChildItem -LiteralPath $component.FullName -File -Recurse -Force)
+    # Wrap the whole conditional: PowerShell 5.1 unwraps a single-element
+    # array emitted from an if-expression, which left a scalar FileInfo here
+    # for any single-file top-level component and broke .Count under
+    # StrictMode.
+    $componentFiles = @(if ($component.PSIsContainer) {
+        Get-ChildItem -LiteralPath $component.FullName -File -Recurse -Force
     } else {
-        @($component)
-    }
+        $component
+    })
     $componentSizes += [ordered]@{
         component = $component.Name
         files = $componentFiles.Count
