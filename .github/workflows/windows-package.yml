@@ -1,5 +1,13 @@
 name: Windows portable packages
 
+# Manual-only: hosted runners cannot run this pipeline right now. Craft's
+# Visual Studio detection fails on the current windows-2022 image, the
+# windows-11-arm job dies sourcing craftenv.ps1, and release packages are
+# built and validated by packaging/windows/package-portable.ps1 on a
+# maintainer machine whose Craft roots carry the audited runtime state
+# (qmerged fork binaries, pruned feature DLLs, restored Qt dependency
+# closure). Re-enable a tag trigger only once this workflow produces a
+# package that passes the same gates.
 on:
   workflow_dispatch:
     inputs:
@@ -12,9 +20,6 @@ on:
         required: false
         default: "C:\\CraftRoot"
         type: string
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: write
