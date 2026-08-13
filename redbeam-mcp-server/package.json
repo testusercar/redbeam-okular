@@ -17,6 +17,7 @@
     "smoke:v2": "node v2-live-smoke.js",
     "smoke:v2:proposal": "node v2-live-smoke.js --proposal",
     "smoke:e2e": "node live-e2e.js",
+    "e2e:adversarial": "node e2e/adversarial.e2e.js",
     "ui:state": "node ui-driver.js state",
     "ui:cycle": "node ui-driver.js cycle",
     "test": "node test.js && node protocol.test.js && node calculation-regression.test.js && node deletion-lifecycle-regression.test.js",
