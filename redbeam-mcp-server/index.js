@@ -383,7 +383,9 @@ async function ocrFallbackSearch(args, textResult) {
     }
   }
 
+  const candidatesBeforeBudget = uniqueInts(candidatePages).length;
   candidatePages = uniqueInts(candidatePages).slice(0, OCR_MAX_PAGES);
+  const budgetExhausted = candidatesBeforeBudget > candidatePages.length;
   if (!candidatePages.length) {
     return {
       ...textResult,
@@ -442,6 +444,8 @@ async function ocrFallbackSearch(args, textResult) {
       ocrAttempted: true,
       ocrCandidateStrategy: candidateStrategy,
       ocrScannedPages: candidatePages,
+      ocrPageBudget: OCR_MAX_PAGES,
+      ocrBudgetExhausted: budgetExhausted,
       textLayerResults: Array.isArray(textResult?.results) ? textResult.results.length : 0,
     };
   } finally {

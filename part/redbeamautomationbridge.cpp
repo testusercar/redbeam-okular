@@ -587,19 +587,80 @@ static QString redbeamScopeSlug(const QString &value)
     return slug;
 }
 
-static QString redbeamBridgeCanonicalProductType(const QString &type)
+static QString redbeamBridgeCanonicalProductType(const QString &type, bool *recognized = nullptr)
 {
     const QString normalized = type.trimmed().toLower();
+    if (recognized) {
+        *recognized = true;
+    }
     if (normalized == QStringLiteral("panel") || normalized == QStringLiteral("panels")) {
         return QStringLiteral("Panels");
     }
     if (normalized == QStringLiteral("plank") || normalized == QStringLiteral("planks")) {
         return QStringLiteral("Planks");
     }
-    if (normalized == QStringLiteral("baffle cassette") || normalized == QStringLiteral("baffle-cassette") || normalized == QStringLiteral("cassette")) {
+    if (normalized == QStringLiteral("baffle cassette") || normalized == QStringLiteral("baffle-cassette") || normalized == QStringLiteral("baffle_cassette") || normalized == QStringLiteral("cassette")
+        || normalized == QStringLiteral("cassettes") || normalized == QStringLiteral("baffle cassettes")) {
         return QStringLiteral("Baffle Cassette");
     }
+    if (normalized == QStringLiteral("custom assembly") || normalized == QStringLiteral("custom-assembly") || normalized == QStringLiteral("custom_assembly") || normalized == QStringLiteral("custom")) {
+        return QStringLiteral("Custom Assembly");
+    }
+    if (normalized == QStringLiteral("baffle") || normalized == QStringLiteral("baffles")) {
+        return QStringLiteral("Baffle");
+    }
+    // Unrecognized strings historically fell through to Baffle, which silently
+    // calculated the wrong product. Callers that pass recognized reject instead.
+    if (recognized) {
+        *recognized = false;
+    }
     return QStringLiteral("Baffle");
+}
+
+static QJsonObject redbeamBridgeFailure(const QString &code, const QString &message);
+
+// Round 3 defect #08: out-of-range normalized inputs were silently clamped by
+// pointsFromJson, storing different geometry than the caller sent (a -0.5..1.7
+// polygon became a full-page band worth ~30,000 SF). Validate before parsing.
+static QJsonObject redbeamValidateNormalizedGeometry(const QJsonObject &params)
+{
+    QJsonArray offenders;
+    const auto checkValue = [&offenders](const QString &label, double value) {
+        if (!std::isfinite(value) || value < 0.0 || value > 1.0) {
+            offenders.append(QJsonObject{{QStringLiteral("field"), label}, {QStringLiteral("value"), value}});
+        }
+    };
+    const QJsonArray array = params.value(QStringLiteral("points")).toArray();
+    for (int i = 0; i < array.size(); ++i) {
+        const QJsonObject point = array.at(i).toObject();
+        checkValue(QStringLiteral("points[%1].x").arg(i), point.value(QStringLiteral("x")).toDouble());
+        checkValue(QStringLiteral("points[%1].y").arg(i), point.value(QStringLiteral("y")).toDouble());
+    }
+    if (params.contains(QStringLiteral("directionPoints"))) {
+        const QJsonArray direction = params.value(QStringLiteral("directionPoints")).toArray();
+        for (int i = 0; i < direction.size(); ++i) {
+            const QJsonObject point = direction.at(i).toObject();
+            checkValue(QStringLiteral("directionPoints[%1].x").arg(i), point.value(QStringLiteral("x")).toDouble());
+            checkValue(QStringLiteral("directionPoints[%1].y").arg(i), point.value(QStringLiteral("y")).toDouble());
+        }
+    }
+    if (params.contains(QStringLiteral("rect"))) {
+        const QJsonObject rect = params.value(QStringLiteral("rect")).toObject();
+        const auto rectValue = [&rect](const char *key, const char *alias) {
+            return rect.value(QLatin1String(key)).toDouble(rect.value(QLatin1String(alias)).toDouble());
+        };
+        checkValue(QStringLiteral("rect.left"), rectValue("left", "x1"));
+        checkValue(QStringLiteral("rect.top"), rectValue("top", "y1"));
+        checkValue(QStringLiteral("rect.right"), rectValue("right", "x2"));
+        checkValue(QStringLiteral("rect.bottom"), rectValue("bottom", "y2"));
+    }
+    if (offenders.isEmpty()) {
+        return {};
+    }
+    QJsonObject failure = redbeamBridgeFailure(QStringLiteral("coordinates_out_of_range"),
+                                               QStringLiteral("All normalized coordinates must be finite values between 0 and 1. Nothing was created."));
+    failure[QStringLiteral("offendingValues")] = offenders;
+    return failure;
 }
 
 static QString redbeamScopeAnnotationKind(const QString &uniqueName)
@@ -1048,6 +1109,15 @@ QJsonObject RedbeamAutomationBridge::dispatch(const QString &method, const QJson
         const QJsonObject blocker = hydrationBlocker(method);
         if (!blocker.isEmpty()) {
             return blocker;
+        }
+    }
+
+    const bool acceptsNormalizedGeometry = method == QLatin1String("set_scale") || method == QLatin1String("create_area") || method == QLatin1String("create_cutout")
+        || method == QLatin1String("create_pattern_direction") || method == QLatin1String("create_polyline_measurement") || method == QLatin1String("create_dimension");
+    if (acceptsNormalizedGeometry) {
+        const QJsonObject invalid = redbeamValidateNormalizedGeometry(params);
+        if (!invalid.isEmpty()) {
+            return invalid;
         }
     }
 
@@ -2427,7 +2497,14 @@ QJsonObject RedbeamAutomationBridge::setScale(const QJsonObject &params)
         object[QStringLiteral("ok")] = false;
         return object;
     }
-    const int pageIndex = qBound(0, params.value(QStringLiteral("page")).toInt(static_cast<int>(m_part->m_document->currentPage())), static_cast<int>(m_part->m_document->pages()) - 1);
+    // Round 3 defect #04: this used to qBound the page onto the document range,
+    // so set_scale {page: 9999} silently calibrated the last page instead.
+    const int pageCount = static_cast<int>(m_part->m_document->pages());
+    const int pageIndex = params.contains(QStringLiteral("page")) ? params.value(QStringLiteral("page")).toInt(-1) : static_cast<int>(m_part->m_document->currentPage());
+    if (pageIndex < 0 || pageIndex >= pageCount) {
+        return redbeamBridgeFailure(QStringLiteral("page_out_of_range"),
+                                    QStringLiteral("Page %1 is outside the document page range 0-%2.").arg(params.value(QStringLiteral("page")).toInt()).arg(pageCount - 1));
+    }
     const Okular::Page *page = m_part->m_document->page(pageIndex);
     if (!page) {
         object[QStringLiteral("ok")] = false;
@@ -2568,8 +2645,47 @@ QJsonObject RedbeamAutomationBridge::createScope(const QJsonObject &params)
     if (label.isEmpty()) {
         label = QStringLiteral("Scope %1").arg(m_part->m_redbeamScopeStore->scopes().count() + 1);
     }
-    const QString type = redbeamBridgeCanonicalProductType(params.value(QStringLiteral("type")).toString(QStringLiteral("Baffle")));
+    // Round 3 defect #14: unrecognized product types silently became Baffle
+    // scopes and calculated the wrong product. Reject them instead.
+    bool recognizedType = true;
+    const QString type = redbeamBridgeCanonicalProductType(params.value(QStringLiteral("type")).toString(QStringLiteral("Baffle")), &recognizedType);
+    if (!recognizedType) {
+        QJsonObject failure = redbeamBridgeFailure(QStringLiteral("unknown_product_type"),
+                                                   QStringLiteral("Unknown product type \"%1\". Accepted: Panels, Planks, Baffle, Baffle Cassette, Custom Assembly.")
+                                                       .arg(params.value(QStringLiteral("type")).toString()));
+        failure[QStringLiteral("acceptedTypes")] = QJsonArray{QStringLiteral("Panels"), QStringLiteral("Planks"), QStringLiteral("Baffle"), QStringLiteral("Baffle Cassette"), QStringLiteral("Custom Assembly")};
+        return failure;
+    }
+
+    // Round 3 defect #03: with a project session and no active estimate,
+    // addScope failed internally and this method still answered ok:true with an
+    // empty scope. Bootstrap the first estimate for a fresh project; otherwise
+    // require the user to pick one.
+    if (m_part->m_redbeamProjectSession && m_part->m_redbeamProjectSession->activeEstimateId().isEmpty()) {
+        const RedbeamQueryResult existing = m_part->m_redbeamProjectSession->queries()->execute({RedbeamQueryType::Estimates, {}});
+        const bool hasEstimates = existing.ok && !existing.data.value(QStringLiteral("estimates")).toArray().isEmpty();
+        if (hasEstimates) {
+            return redbeamBridgeFailure(QStringLiteral("RB_NO_ACTIVE_ESTIMATE"),
+                                        QStringLiteral("The project has estimates but none is active. Select an estimate in REDBEAM before creating scopes."));
+        }
+        const RedbeamCommandResult bootstrap = m_part->m_redbeamProjectSession->commands()->execute(
+            {RedbeamCommandType::CreateEstimate,
+             {{QStringLiteral("name"), QStringLiteral("Estimate 1")}},
+             RedbeamCommandOrigin::Manual,
+             QStringLiteral("bridge-bootstrap"),
+             {}});
+        if (!bootstrap.ok) {
+            return redbeamBridgeFailure(QStringLiteral("RB_NO_ACTIVE_ESTIMATE"),
+                                        QStringLiteral("No estimate exists and one could not be created: %1").arg(bootstrap.errorMessage));
+        }
+        m_part->m_redbeamProjectSession->setActiveEstimateId(bootstrap.data.value(QStringLiteral("entityId")).toString());
+    }
+
     RedbeamScopeDefinition scope = m_part->m_redbeamScopeStore->addScope(label, type);
+    if (scope.id.isEmpty()) {
+        return redbeamBridgeFailure(QStringLiteral("RB_SCOPE_CREATE_FAILED"),
+                                    QStringLiteral("The scope could not be created in the project database."));
+    }
 
     if (params.contains(QStringLiteral("parameters"))) {
         const QJsonObject parameters = params.value(QStringLiteral("parameters")).toObject();
@@ -2649,7 +2765,16 @@ QJsonObject RedbeamAutomationBridge::updateScope(const QJsonObject &params)
     }
 
     if (params.contains(QStringLiteral("type"))) {
-        const QString newType = redbeamBridgeCanonicalProductType(params.value(QStringLiteral("type")).toString(scope.type));
+        bool recognizedType = true;
+        const QString newType = redbeamBridgeCanonicalProductType(params.value(QStringLiteral("type")).toString(scope.type), &recognizedType);
+        if (!recognizedType) {
+            QJsonObject failure = redbeamBridgeFailure(QStringLiteral("unknown_product_type"),
+                                                       QStringLiteral("Unknown product type \"%1\". Accepted: Panels, Planks, Baffle, Baffle Cassette, Custom Assembly.")
+                                                           .arg(params.value(QStringLiteral("type")).toString()));
+            failure[QStringLiteral("acceptedTypes")] =
+                QJsonArray{QStringLiteral("Panels"), QStringLiteral("Planks"), QStringLiteral("Baffle"), QStringLiteral("Baffle Cassette"), QStringLiteral("Custom Assembly")};
+            return failure;
+        }
         if (newType != scope.type) {
             const QJsonObject previousParameters = scope.parameters;
             scope.type = newType;

@@ -725,12 +725,46 @@ bool RedbeamProjectStore::migrateDatabase(QString *error)
         QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(6, datetime('now'))"),
     };
 
+    QStringList schema7 = {
+        QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(7, datetime('now'))"),
+    };
+    // ALTER TABLE ADD COLUMN is not idempotent, so guard on the live schema.
+    {
+        QSqlQuery columnCheck(m_database);
+        if (columnCheck.exec(QStringLiteral("SELECT COUNT(*) FROM pragma_table_info('change_sets') WHERE name='last_error'")) && columnCheck.next()
+            && columnCheck.value(0).toInt() == 0) {
+            schema7.prepend(QStringLiteral("ALTER TABLE change_sets ADD COLUMN last_error TEXT"));
+        }
+    }
+
     QStringList statements;
-    statements << schema1 << schema2 << schema3 << schema4 << schema5 << schema6;
+    statements << schema1 << schema2 << schema3 << schema4 << schema5 << schema6 << schema7;
     for (const QString &statement : std::as_const(statements)) {
         if (!executeSql(query, statement, error)) {
             m_database.rollback();
             return false;
+        }
+    }
+
+    // Round 3 defect #11 backfill: strip control characters (notably trailing
+    // NULs from PDF page labels) already stored in the catalog. SQLite's
+    // replace() cannot match a NUL needle, so the pass runs in C++.
+    {
+        QSqlQuery labelScan(m_database);
+        if (labelScan.exec(QStringLiteral("SELECT id, label FROM pages"))) {
+            QSqlQuery labelFix(m_database);
+            labelFix.prepare(QStringLiteral("UPDATE pages SET label=? WHERE id=?"));
+            while (labelScan.next()) {
+                const QString original = labelScan.value(1).toString();
+                QString sanitized = original;
+                sanitized.removeIf([](QChar c) { return c.unicode() < 0x20 || c.unicode() == 0x7F; });
+                sanitized = sanitized.trimmed();
+                if (sanitized != original) {
+                    labelFix.addBindValue(sanitized);
+                    labelFix.addBindValue(labelScan.value(0).toString());
+                    labelFix.exec();
+                }
+            }
         }
     }
 

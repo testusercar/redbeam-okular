@@ -4455,11 +4455,15 @@ void RedbeamRightWorkspace::refreshReviews()
     const RedbeamQueryResult result = m_session->queries()->execute({RedbeamQueryType::Reviews, {}});
     for (const QJsonValue &value : result.data.value(QStringLiteral("reviews")).toArray()) {
         const QJsonObject review = value.toObject();
-        auto *item = new QListWidgetItem(QStringLiteral("%1\n%2 · %3 item(s)")
-                                             .arg(review.value(QStringLiteral("title")).toString(),
-                                                  review.value(QStringLiteral("state")).toString())
-                                             .arg(review.value(QStringLiteral("items")).toArray().size()),
-                                         m_reviewList);
+        QString label = QStringLiteral("%1\n%2 · %3 item(s)")
+                            .arg(review.value(QStringLiteral("title")).toString(),
+                                 review.value(QStringLiteral("state")).toString())
+                            .arg(review.value(QStringLiteral("items")).toArray().size());
+        const QJsonObject lastError = review.value(QStringLiteral("lastError")).toObject();
+        if (!lastError.isEmpty() && review.value(QStringLiteral("state")).toString() == QLatin1String("proposed")) {
+            label += QStringLiteral("\n") + i18n("Could not apply: %1", lastError.value(QStringLiteral("message")).toString(lastError.value(QStringLiteral("code")).toString()));
+        }
+        auto *item = new QListWidgetItem(label, m_reviewList);
         item->setData(Qt::UserRole, review.value(QStringLiteral("id")).toString());
         item->setData(Qt::UserRole + 1, review.value(QStringLiteral("state")).toString());
         item->setData(Qt::UserRole + 2, review.value(QStringLiteral("taskId")).toString());

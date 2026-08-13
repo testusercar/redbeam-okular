@@ -6,6 +6,8 @@
 
 #include "redbeamprojectsession.h"
 
+#include <cmath>
+
 #include <QDateTime>
 #include <QCryptographicHash>
 #include <QDir>
@@ -13,6 +15,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QRegularExpression>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -984,7 +987,12 @@ bool RedbeamProjectSession::synchronizeDocumentPages(const QString &documentId,
         upsert.addBindValue(id);
         upsert.addBindValue(documentId);
         upsert.addBindValue(page.pageNumber);
-        upsert.addBindValue(page.label);
+        // PDF page labels arrive with embedded control characters (Round 3
+        // defect #11: every PKG-B label carried a trailing NUL). Strip them
+        // before they reach the catalog, FTS snippets, and JSON responses.
+        QString sanitizedLabel = page.label;
+        sanitizedLabel.removeIf([](QChar c) { return c.unicode() < 0x20 || c.unicode() == 0x7F; });
+        upsert.addBindValue(sanitizedLabel.trimmed());
         upsert.addBindValue(page.widthPdfPoints);
         upsert.addBindValue(page.heightPdfPoints);
         upsert.addBindValue(page.rotation);
@@ -1177,6 +1185,185 @@ QString RedbeamProjectSession::recordLegacyImportReport(const QString &documentI
     return id;
 }
 
+// Round 3 defect #07: proposals referencing entities that do not exist (or
+// carrying impossible values) were created ok:true and only failed at accept
+// time with a generic dialog. Validate the payload while proposing so garbage
+// never enters the review queue. Accept-time validation remains the backstop.
+static bool redbeamProposedRowExists(QSqlDatabase &database, const QString &sql, const QString &id)
+{
+    QSqlQuery query(database);
+    query.prepare(sql);
+    query.addBindValue(id);
+    return query.exec() && query.next();
+}
+
+static bool redbeamValidateProposedCommand(QSqlDatabase &database, RedbeamCommandType type, const QJsonObject &payload, const QString &activeEstimateId, QString *code, QString *message)
+{
+    const auto fail = [&](const QString &failureCode, const QString &failureMessage) {
+        if (code) *code = failureCode;
+        if (message) *message = failureMessage;
+        return false;
+    };
+    const auto requireText = [&](const char *key, const QString &label) {
+        return !payload.value(QLatin1String(key)).toString().trimmed().isEmpty() || fail(QStringLiteral("RB_INVALID_VALUE"), QStringLiteral("%1 is required and must not be empty.").arg(label));
+    };
+    const auto requireEstimate = [&](const QString &estimateId) {
+        if (estimateId.isEmpty()) return true;
+        return redbeamProposedRowExists(database, QStringLiteral("SELECT 1 FROM estimates WHERE id=?"), estimateId)
+            || fail(QStringLiteral("RB_ESTIMATE_NOT_FOUND"), QStringLiteral("Estimate \"%1\" does not exist.").arg(estimateId));
+    };
+    const auto requireScope = [&](const QString &scopeId) {
+        return redbeamProposedRowExists(database, QStringLiteral("SELECT 1 FROM scopes WHERE id=?"), scopeId)
+            || fail(QStringLiteral("RB_SCOPE_NOT_FOUND"), QStringLiteral("Scope \"%1\" does not exist.").arg(scopeId));
+    };
+    const auto requireDocumentPage = [&]() {
+        const QString documentId = payload.value(QStringLiteral("documentId")).toString();
+        const QString pageId = payload.value(QStringLiteral("pageId")).toString();
+        if (!redbeamProposedRowExists(database, QStringLiteral("SELECT 1 FROM documents WHERE id=?"), documentId)) {
+            return fail(QStringLiteral("RB_DOCUMENT_NOT_FOUND"), QStringLiteral("Document \"%1\" does not exist in this project.").arg(documentId));
+        }
+        QSqlQuery page(database);
+        page.prepare(QStringLiteral("SELECT 1 FROM pages WHERE id=? AND document_id=?"));
+        page.addBindValue(pageId);
+        page.addBindValue(documentId);
+        if (!page.exec() || !page.next()) {
+            return fail(QStringLiteral("RB_PAGE_NOT_FOUND"), QStringLiteral("Page \"%1\" does not exist in document \"%2\".").arg(pageId, documentId));
+        }
+        return true;
+    };
+    const auto markupState = [&](const QString &markupId, bool *exists, bool *deleted) {
+        QSqlQuery markup(database);
+        markup.prepare(QStringLiteral("SELECT deleted_at FROM markups WHERE id=?"));
+        markup.addBindValue(markupId);
+        *exists = markup.exec() && markup.next();
+        *deleted = *exists && !markup.value(0).toString().isEmpty();
+    };
+
+    switch (type) {
+    case RedbeamCommandType::CreateEstimate:
+        return requireText("name", QStringLiteral("The estimate name"));
+    case RedbeamCommandType::CopyEstimate:
+        if (!requireText("name", QStringLiteral("The estimate name"))) return false;
+        return redbeamProposedRowExists(database, QStringLiteral("SELECT 1 FROM estimates WHERE id=?"), payload.value(QStringLiteral("sourceEstimateId")).toString())
+            || fail(QStringLiteral("RB_ESTIMATE_NOT_FOUND"), QStringLiteral("Source estimate \"%1\" does not exist.").arg(payload.value(QStringLiteral("sourceEstimateId")).toString()));
+    case RedbeamCommandType::CreateScope: {
+        if (!requireText("label", QStringLiteral("The scope label"))) return false;
+        const QString estimateId = payload.value(QStringLiteral("estimateId")).toString();
+        if (estimateId.isEmpty() && activeEstimateId.isEmpty()) {
+            return fail(QStringLiteral("RB_ESTIMATE_NOT_FOUND"), QStringLiteral("No estimate was named and no estimate is active."));
+        }
+        return requireEstimate(estimateId);
+    }
+    case RedbeamCommandType::UpdateScopeSpecifications:
+    case RedbeamCommandType::ArchiveScope:
+    case RedbeamCommandType::RunScopeCalculation:
+        return requireScope(payload.value(QStringLiteral("scopeId")).toString());
+    case RedbeamCommandType::SetPageCalibration: {
+        const double feetPerPdfPoint = payload.value(QStringLiteral("feetPerPdfPoint")).toDouble();
+        if (!std::isfinite(feetPerPdfPoint) || feetPerPdfPoint <= 0.0) {
+            return fail(QStringLiteral("RB_INVALID_VALUE"), QStringLiteral("feetPerPdfPoint must be a positive number."));
+        }
+        return requireDocumentPage();
+    }
+    case RedbeamCommandType::CreateMarkup: {
+        if (!requireText("kind", QStringLiteral("The markup kind"))) return false;
+        if (!payload.value(QStringLiteral("geometry")).isObject()) {
+            return fail(QStringLiteral("RB_INVALID_VALUE"), QStringLiteral("A geometry object is required."));
+        }
+        const QString scopeId = payload.value(QStringLiteral("scopeId")).toString();
+        if (!scopeId.isEmpty() && !requireScope(scopeId)) return false;
+        return requireDocumentPage();
+    }
+    case RedbeamCommandType::UpdateMarkup: {
+        bool exists = false, deleted = false;
+        markupState(payload.value(QStringLiteral("markupId")).toString(), &exists, &deleted);
+        if (!exists) return fail(QStringLiteral("RB_MARKUP_NOT_FOUND"), QStringLiteral("Markup \"%1\" does not exist.").arg(payload.value(QStringLiteral("markupId")).toString()));
+        if (deleted) return fail(QStringLiteral("RB_MARKUP_DELETED"), QStringLiteral("Deleted markups cannot be edited. Restore the markup first."));
+        return true;
+    }
+    case RedbeamCommandType::AssignMarkup: {
+        bool exists = false, deleted = false;
+        markupState(payload.value(QStringLiteral("markupId")).toString(), &exists, &deleted);
+        if (!exists) return fail(QStringLiteral("RB_MARKUP_NOT_FOUND"), QStringLiteral("Markup \"%1\" does not exist.").arg(payload.value(QStringLiteral("markupId")).toString()));
+        const QString scopeId = payload.value(QStringLiteral("scopeId")).toString();
+        return scopeId.isEmpty() || requireScope(scopeId);
+    }
+    case RedbeamCommandType::DeleteMarkup: {
+        bool exists = false, deleted = false;
+        markupState(payload.value(QStringLiteral("markupId")).toString(), &exists, &deleted);
+        if (!exists) return fail(QStringLiteral("RB_MARKUP_NOT_FOUND"), QStringLiteral("Markup \"%1\" does not exist.").arg(payload.value(QStringLiteral("markupId")).toString()));
+        if (deleted) return fail(QStringLiteral("RB_MARKUP_DELETED"), QStringLiteral("The markup is already deleted."));
+        return true;
+    }
+    case RedbeamCommandType::RestoreMarkup: {
+        bool exists = false, deleted = false;
+        markupState(payload.value(QStringLiteral("markupId")).toString(), &exists, &deleted);
+        if (!exists) return fail(QStringLiteral("RB_MARKUP_NOT_FOUND"), QStringLiteral("Markup \"%1\" does not exist.").arg(payload.value(QStringLiteral("markupId")).toString()));
+        if (!deleted) return fail(QStringLiteral("RB_MARKUP_NOT_DELETED"), QStringLiteral("The markup is not deleted, so it cannot be restored."));
+        return true;
+    }
+    case RedbeamCommandType::FreezeLayout:
+        return redbeamProposedRowExists(database, QStringLiteral("SELECT 1 FROM calculation_runs WHERE id=?"), payload.value(QStringLiteral("calculationId")).toString())
+            || fail(QStringLiteral("RB_CALCULATION_NOT_FOUND"), QStringLiteral("Calculation run \"%1\" does not exist.").arg(payload.value(QStringLiteral("calculationId")).toString()));
+    case RedbeamCommandType::CreateTask:
+        return requireText("title", QStringLiteral("The task title"));
+    case RedbeamCommandType::SubmitTaskMessage:
+        if (payload.value(QStringLiteral("content")).isUndefined() || payload.value(QStringLiteral("content")).isNull()) {
+            return fail(QStringLiteral("RB_INVALID_VALUE"), QStringLiteral("Message content is required."));
+        }
+        return redbeamProposedRowExists(database, QStringLiteral("SELECT 1 FROM tasks WHERE id=?"), payload.value(QStringLiteral("taskId")).toString())
+            || fail(QStringLiteral("RB_TASK_NOT_FOUND"), QStringLiteral("Task \"%1\" does not exist.").arg(payload.value(QStringLiteral("taskId")).toString()));
+    case RedbeamCommandType::GenerateArtifact:
+        return requireText("artifactType", QStringLiteral("The artifact type")) && requireText("title", QStringLiteral("The artifact title"));
+    default:
+        return true;
+    }
+}
+
+// Round 3 defect #18: MCP single-command proposals all carried the generic
+// title "Proposed REDBEAM change", leaving reviewers guessing. Generate a
+// command-specific title when the caller supplies none.
+static QString redbeamGeneratedChangeSetTitle(RedbeamCommandType type, const QJsonObject &payload)
+{
+    const auto text = [&payload](const char *key) { return payload.value(QLatin1String(key)).toString().trimmed(); };
+    switch (type) {
+    case RedbeamCommandType::CreateEstimate:
+        return QStringLiteral("Create estimate “%1”").arg(text("name"));
+    case RedbeamCommandType::CopyEstimate:
+        return QStringLiteral("Copy estimate to “%1”").arg(text("name"));
+    case RedbeamCommandType::CreateScope:
+        return QStringLiteral("Create scope “%1” (%2)").arg(text("label"), text("scopeType"));
+    case RedbeamCommandType::UpdateScopeSpecifications:
+        return QStringLiteral("Update scope specifications");
+    case RedbeamCommandType::ArchiveScope:
+        return payload.value(QStringLiteral("archived")).toBool(true) ? QStringLiteral("Archive scope") : QStringLiteral("Restore scope");
+    case RedbeamCommandType::SetPageCalibration:
+        return QStringLiteral("Set page calibration");
+    case RedbeamCommandType::CreateMarkup:
+        return QStringLiteral("Create %1 markup").arg(text("kind"));
+    case RedbeamCommandType::UpdateMarkup:
+        return QStringLiteral("Update markup");
+    case RedbeamCommandType::AssignMarkup:
+        return text("scopeId").isEmpty() ? QStringLiteral("Unassign markup from its scope") : QStringLiteral("Assign markup to a scope");
+    case RedbeamCommandType::DeleteMarkup:
+        return QStringLiteral("Delete markup");
+    case RedbeamCommandType::RestoreMarkup:
+        return QStringLiteral("Restore markup");
+    case RedbeamCommandType::RunScopeCalculation:
+        return QStringLiteral("Record scope calculation");
+    case RedbeamCommandType::FreezeLayout:
+        return QStringLiteral("Freeze calculation layout");
+    case RedbeamCommandType::CreateTask:
+        return QStringLiteral("Create task “%1”").arg(text("title"));
+    case RedbeamCommandType::SubmitTaskMessage:
+        return QStringLiteral("Add task message");
+    case RedbeamCommandType::GenerateArtifact:
+        return QStringLiteral("Generate artifact “%1”").arg(text("title"));
+    default:
+        return QStringLiteral("Proposed REDBEAM change");
+    }
+}
+
 RedbeamCommandResult RedbeamProjectSession::executeCommand(const RedbeamCommand &command)
 {
     if (!isOpen()) {
@@ -1239,13 +1426,70 @@ RedbeamCommandResult RedbeamProjectSession::executeCommand(const RedbeamCommand 
     if (mustPropose || command.type == RedbeamCommandType::ProposeChangeSet) {
         const QString changeSetId = uuid();
         const QString timestamp = nowUtc();
+
+        // Validate every proposed item (and the referenced task) BEFORE the
+        // change_sets insert: a foreign-key failure there produced the generic
+        // RB_CHANGESET_CREATE_FAILED instead of a diagnosable rejection.
+        const QString taskId = command.payload.value(QStringLiteral("taskId")).toString();
+        if (!taskId.isEmpty() && !redbeamProposedRowExists(database, QStringLiteral("SELECT 1 FROM tasks WHERE id=?"), taskId)) {
+            database.rollback();
+            return commandFailure(QStringLiteral("RB_TASK_NOT_FOUND"), QStringLiteral("Task \"%1\" does not exist.").arg(taskId));
+        }
+        QJsonArray proposedCommands;
+        if (mustPropose) {
+            QJsonObject singleItem;
+            singleItem.insert(QStringLiteral("type"), redbeamCommandTypeName(command.type));
+            singleItem.insert(QStringLiteral("payload"), effectivePayload);
+            proposedCommands.append(singleItem);
+        } else {
+            proposedCommands = command.payload.value(QStringLiteral("commands")).toArray();
+        }
+        if (proposedCommands.isEmpty()) {
+            database.rollback();
+            return commandFailure(QStringLiteral("RB_CHANGESET_EMPTY"), QStringLiteral("A change set must contain at least one command."));
+        }
+        int validationOrdinal = 0;
+        for (const QJsonValue &value : std::as_const(proposedCommands)) {
+            const QJsonObject item = value.toObject();
+            bool validType = false;
+            const RedbeamCommandType itemType = commandTypeFromName(item.value(QStringLiteral("type")).toString(), &validType);
+            if (!validType || !item.value(QStringLiteral("payload")).isObject()) {
+                database.rollback();
+                return commandFailure(QStringLiteral("RB_CHANGESET_ITEM_INVALID"), QStringLiteral("Every change-set item requires a supported type and payload."));
+            }
+            QString validationCode;
+            QString validationMessage;
+            if (!redbeamValidateProposedCommand(database, itemType, item.value(QStringLiteral("payload")).toObject(), m_activeEstimateId, &validationCode, &validationMessage)) {
+                database.rollback();
+                return commandFailure(validationCode,
+                                      proposedCommands.size() > 1
+                                          ? QStringLiteral("Item %1 (%2): %3").arg(validationOrdinal + 1).arg(item.value(QStringLiteral("type")).toString(), validationMessage)
+                                          : validationMessage);
+            }
+            ++validationOrdinal;
+        }
+
         QSqlQuery changeSet(database);
         changeSet.prepare(QStringLiteral(
             "INSERT INTO change_sets(id, task_id, title, state, origin, actor_id, summary_json, created_at) VALUES(?, ?, ?, 'proposed', ?, ?, ?, ?)"));
         changeSet.addBindValue(changeSetId);
-        const QString taskId = command.payload.value(QStringLiteral("taskId")).toString();
         changeSet.addBindValue(taskId.isEmpty() ? QVariant() : QVariant(taskId));
-        changeSet.addBindValue(command.payload.value(QStringLiteral("title")).toString(QStringLiteral("Proposed REDBEAM change")));
+        QString proposalTitle = command.payload.value(QStringLiteral("title")).toString().trimmed();
+        if (proposalTitle.isEmpty()) {
+            if (mustPropose) {
+                proposalTitle = redbeamGeneratedChangeSetTitle(command.type, effectivePayload);
+            } else {
+                const QJsonArray firstCommands = command.payload.value(QStringLiteral("commands")).toArray();
+                const QJsonObject first = firstCommands.isEmpty() ? QJsonObject() : firstCommands.first().toObject();
+                bool knownType = false;
+                const RedbeamCommandType firstType = commandTypeFromName(first.value(QStringLiteral("type")).toString(), &knownType);
+                proposalTitle = knownType ? redbeamGeneratedChangeSetTitle(firstType, first.value(QStringLiteral("payload")).toObject()) : QStringLiteral("Proposed REDBEAM change");
+                if (firstCommands.size() > 1) {
+                    proposalTitle += QStringLiteral(" (+%1 more)").arg(firstCommands.size() - 1);
+                }
+            }
+        }
+        changeSet.addBindValue(proposalTitle);
         changeSet.addBindValue(redbeamCommandOriginName(command.origin));
         changeSet.addBindValue(command.actorId);
         changeSet.addBindValue(jsonText(command.payload.value(QStringLiteral("summary"))));
@@ -1255,29 +1499,9 @@ RedbeamCommandResult RedbeamProjectSession::executeCommand(const RedbeamCommand 
             return commandFailure(QStringLiteral("RB_CHANGESET_CREATE_FAILED"), result.errorMessage);
         }
 
-        QJsonArray proposedCommands;
-        if (mustPropose) {
-            QJsonObject item;
-            item.insert(QStringLiteral("type"), redbeamCommandTypeName(command.type));
-            item.insert(QStringLiteral("payload"), effectivePayload);
-            proposedCommands.append(item);
-        } else {
-            proposedCommands = command.payload.value(QStringLiteral("commands")).toArray();
-        }
-        if (proposedCommands.isEmpty()) {
-            database.rollback();
-            return commandFailure(QStringLiteral("RB_CHANGESET_EMPTY"), QStringLiteral("A change set must contain at least one command."));
-        }
-
         int ordinal = 0;
-        for (const QJsonValue &value : proposedCommands) {
+        for (const QJsonValue &value : std::as_const(proposedCommands)) {
             const QJsonObject item = value.toObject();
-            bool validType = false;
-            commandTypeFromName(item.value(QStringLiteral("type")).toString(), &validType);
-            if (!validType || !item.value(QStringLiteral("payload")).isObject()) {
-                database.rollback();
-                return commandFailure(QStringLiteral("RB_CHANGESET_ITEM_INVALID"), QStringLiteral("Every change-set item requires a supported type and payload."));
-            }
             QSqlQuery insertItem(database);
             insertItem.prepare(QStringLiteral(
                 "INSERT INTO change_set_items(id, change_set_id, ordinal, command_type, payload_json) VALUES(?, ?, ?, ?, ?)"));
@@ -1329,6 +1553,16 @@ RedbeamCommandResult RedbeamProjectSession::executeCommand(const RedbeamCommand 
             const AppliedCommand applied = applyImmediate(database, accepted);
             if (!applied.ok) {
                 database.rollback();
+                // Record why acceptance failed on the change set itself (outside
+                // the rolled-back transaction) so the review surface can show the
+                // reason instead of a dismissed one-shot dialog.
+                QSqlQuery storeError(database);
+                storeError.prepare(QStringLiteral("UPDATE change_sets SET last_error=? WHERE id=?"));
+                storeError.addBindValue(jsonText(QJsonObject{{QStringLiteral("code"), applied.errorCode},
+                                                             {QStringLiteral("message"), applied.errorMessage},
+                                                             {QStringLiteral("at"), nowUtc()}}));
+                storeError.addBindValue(changeSetId);
+                storeError.exec();
                 return commandFailure(applied.errorCode, applied.errorMessage);
             }
             QJsonObject appliedJson = applied.data;
@@ -1346,7 +1580,7 @@ RedbeamCommandResult RedbeamProjectSession::executeCommand(const RedbeamCommand 
             }
         }
         QSqlQuery accept(database);
-        accept.prepare(QStringLiteral("UPDATE change_sets SET state='accepted', decided_at=? WHERE id=?"));
+        accept.prepare(QStringLiteral("UPDATE change_sets SET state='accepted', decided_at=?, last_error=NULL WHERE id=?"));
         accept.addBindValue(nowUtc());
         accept.addBindValue(changeSetId);
         if (!executePrepared(accept, &result.errorMessage)) {
@@ -1520,7 +1754,9 @@ RedbeamQueryResult RedbeamProjectSession::executeQuery(const RedbeamQuery &reque
             {QStringLiteral("documentCount"), QStringLiteral("documents")},
             {QStringLiteral("estimateCount"), QStringLiteral("estimates WHERE state='working'")},
             {QStringLiteral("scopeCount"), QStringLiteral("scopes WHERE archived_at IS NULL")},
-            {QStringLiteral("unscopedMarkupCount"), QStringLiteral("markups WHERE scope_id IS NULL AND deleted_at IS NULL AND review_state='accepted'")},
+            {QStringLiteral("unscopedMarkupCount"),
+             QStringLiteral("markups WHERE scope_id IS NULL AND deleted_at IS NULL AND review_state='accepted' "
+                            "AND kind IN ('area','cutout','polygon','count')")},
             {QStringLiteral("openTaskCount"), QStringLiteral("tasks WHERE state='open'")},
             {QStringLiteral("pendingArtifactCount"), QStringLiteral("artifacts WHERE state IN ('draft','under_review','accepted_pending_save')")},
         };
@@ -1670,16 +1906,28 @@ RedbeamQueryResult RedbeamProjectSession::executeQuery(const RedbeamQuery &reque
         if (text.isEmpty()) {
             return queryFailure(QStringLiteral("RB_SEARCH_EMPTY"), QStringLiteral("Search text is required."));
         }
+        // User text is not FTS5 syntax (Round 3 defect #12: an unbalanced quote
+        // produced a raw fts5 parse error). Quote each whitespace token as a
+        // phrase; FTS5 ANDs the phrases together, preserving word semantics.
+        QStringList quotedTokens;
+        const QStringList tokens = text.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+        for (const QString &token : tokens) {
+            QString escaped = token;
+            escaped.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+            quotedTokens.append(QStringLiteral("\"%1\"").arg(escaped));
+        }
+        const QString ftsQuery = quotedTokens.join(QLatin1Char(' '));
         query.prepare(documentId.isEmpty()
                           ? QStringLiteral(
-                                "SELECT f.page_id, f.document_id, p.page_number, d.relative_path, snippet(page_text_fts, 2, '<b>', '</b>', '…', 24) "
+                                "SELECT f.page_id, f.document_id, p.page_number, d.relative_path, snippet(page_text_fts, 2, '<b>', '</b>', ?, 24) "
                                 "FROM page_text_fts f JOIN pages p ON p.id=f.page_id JOIN documents d ON d.id=f.document_id "
                                 "WHERE page_text_fts MATCH ? ORDER BY p.page_number LIMIT ?")
                           : QStringLiteral(
-                                "SELECT f.page_id, f.document_id, p.page_number, d.relative_path, snippet(page_text_fts, 2, '<b>', '</b>', '…', 24) "
+                                "SELECT f.page_id, f.document_id, p.page_number, d.relative_path, snippet(page_text_fts, 2, '<b>', '</b>', ?, 24) "
                                 "FROM page_text_fts f JOIN pages p ON p.id=f.page_id JOIN documents d ON d.id=f.document_id "
                                 "WHERE page_text_fts MATCH ? AND f.document_id=? ORDER BY p.page_number LIMIT ?"));
-        query.addBindValue(text);
+        query.addBindValue(QStringLiteral("…"));
+        query.addBindValue(ftsQuery);
         if (!documentId.isEmpty()) query.addBindValue(documentId);
         query.addBindValue(qBound(1, request.parameters.value(QStringLiteral("limit")).toInt(100), 500));
         if (!query.exec()) {
@@ -1963,7 +2211,7 @@ RedbeamQueryResult RedbeamProjectSession::executeQuery(const RedbeamQuery &reque
     }
     case RedbeamQueryType::Reviews: {
         query.prepare(QStringLiteral(
-            "SELECT id, task_id, title, state, origin, actor_id, revision_of_id, summary_json, created_at, decided_at "
+            "SELECT id, task_id, title, state, origin, actor_id, revision_of_id, summary_json, created_at, decided_at, last_error "
             "FROM change_sets ORDER BY created_at DESC LIMIT ?"));
         query.addBindValue(qBound(1, request.parameters.value(QStringLiteral("limit")).toInt(200), 1000));
         if (!query.exec()) return queryFailure(QStringLiteral("RB_QUERY_FAILED"), query.lastError().text());
@@ -1981,6 +2229,9 @@ RedbeamQueryResult RedbeamProjectSession::executeQuery(const RedbeamQuery &reque
             review.insert(QStringLiteral("summary"), parsedJson(query.value(7)));
             review.insert(QStringLiteral("createdAt"), query.value(8).toString());
             review.insert(QStringLiteral("decidedAt"), query.value(9).toString());
+            if (!query.value(10).toString().isEmpty()) {
+                review.insert(QStringLiteral("lastError"), parsedJson(query.value(10)));
+            }
             QSqlQuery items(database);
             items.prepare(QStringLiteral("SELECT ordinal, command_type, payload_json, result_json FROM change_set_items WHERE change_set_id=? ORDER BY ordinal"));
             items.addBindValue(changeSetId);

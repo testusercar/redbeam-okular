@@ -420,7 +420,17 @@ static QString redbeamCanonicalProductType(const QString &type)
     if (normalized == QStringLiteral("baffle cassette") || normalized == QStringLiteral("baffle cassettes") || normalized == QStringLiteral("cassette") || normalized == QStringLiteral("cassettes")) {
         return QStringLiteral("Baffle Cassette");
     }
+    // Typed fallback for real hybrid systems (44 Wall Street validation §1):
+    // without this case a Custom Assembly scope silently calculated as Baffle.
+    if (normalized == QStringLiteral("custom assembly") || normalized == QStringLiteral("custom-assembly") || normalized == QStringLiteral("custom_assembly") || normalized == QStringLiteral("custom")) {
+        return QStringLiteral("Custom Assembly");
+    }
     return QStringLiteral("Baffle");
+}
+
+static bool redbeamIsCustomAssemblyScope(const QString &type)
+{
+    return redbeamCanonicalProductType(type) == QStringLiteral("Custom Assembly");
 }
 
 static bool redbeamIsPanelScope(const RedbeamScopeDefinition &scope)
@@ -3404,6 +3414,12 @@ static QString redbeamLayoutPreflightBlockerForPage(Okular::Document *document, 
 static RedbeamScopeLayoutResult redbeamComputeLayoutsForScope(Okular::Document *document, const QString &scopeId, const RedbeamScopeDefinition &scope, const QString &documentPath)
 {
     RedbeamScopeLayoutResult result;
+    if (redbeamIsCustomAssemblyScope(scope.type)) {
+        // Custom assemblies never machine-calculate. Returning no area pages
+        // keeps them out of layout painting and completeness gates instead of
+        // silently running the Baffle calculator on them.
+        return result;
+    }
     result.areaPages = redbeamScopedAreaPages(document, scopeId);
     result.layouts.reserve(result.areaPages.size());
     for (int pageIndex : std::as_const(result.areaPages)) {
@@ -3636,6 +3652,11 @@ static QStringList redbeamMissingRequiredLayoutFields(const RedbeamScopeDefiniti
         }
     };
 
+    if (productType == QStringLiteral("Custom Assembly")) {
+        // Custom assemblies are quantified manually; no layout dimensions are
+        // required and none would produce a machine calculation.
+        return missing;
+    }
     if (productType == QStringLiteral("Panels")) {
         requireMeasure(i18n("Panel W"), QStringLiteral("panelWidth"), QStringLiteral("panelWidthUnit"));
         requireMeasure(i18n("Panel L"), QStringLiteral("panelLength"), QStringLiteral("panelLengthUnit"));
@@ -5362,6 +5383,13 @@ QJsonObject RedbeamScopePanel::scopeCalculationStatus(const QString &scopeId) co
     const RedbeamScopeDefinition scope = m_store->scopeById(scopeId);
     if (scope.id.isEmpty()) {
         status[QStringLiteral("message")] = i18n("Scope was not found.");
+        return status;
+    }
+
+    if (redbeamIsCustomAssemblyScope(scope.type)) {
+        status[QStringLiteral("available")] = true;
+        status[QStringLiteral("manualCalculation")] = true;
+        status[QStringLiteral("message")] = i18n("Custom Assembly scopes are quantified manually; REDBEAM does not machine-calculate them.");
         return status;
     }
 
