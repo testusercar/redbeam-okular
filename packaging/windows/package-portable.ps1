@@ -161,6 +161,13 @@ foreach ($fileName in @('qt.conf', 'prefix.bat', 'prefix.ps1')) {
     }
 }
 
+# Ship the REDBEAM brand icon at the package root; the installer uses it for
+# shortcuts and the Apps-list entry.
+$brandIcon = Join-Path $PSScriptRoot 'redbeam.ico'
+if (Test-Path -LiteralPath $brandIcon -PathType Leaf) {
+    Copy-Item -LiteralPath $brandIcon -Destination (Join-Path $stageRoot 'redbeam.ico') -Force
+}
+
 # Remove development metadata and caches that are not needed in a portable app.
 $directoryNamesToRemove = @(
     '.cache', '.git', '.hg', '.svn', '__pycache__',
@@ -230,6 +237,7 @@ $runtimeExeAllowlist = @(
     'ktelnetservice6.exe',
     'kwriteconfig6.exe',
     'okular.exe',
+    'redbeam-takeoff-worker.exe',
     'snoretoast.exe',
     'solid-hardware6.exe',
     'update-mime-database.exe'

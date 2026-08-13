@@ -4,22 +4,29 @@
     Install a Redbeam Okular portable ZIP for the current Windows user.
 
 .DESCRIPTION
-    Expands a Redbeam Okular portable ZIP into a per-user install directory and
-    optionally creates a Desktop shortcut. Existing application files in the
-    install directory are replaced only after the ZIP has been extracted to a
-    temporary directory successfully.
+    Expands a Redbeam Okular portable ZIP into a per-user install directory,
+    creates Desktop and Start Menu shortcuts, and registers the install in the
+    current user's Apps list so it uninstalls like a normal application.
+    Existing application files in the install directory are replaced only
+    after the ZIP has been extracted to a temporary directory successfully.
+
+    Run with -Uninstall to remove the shortcuts, the Apps-list entry, and the
+    install directory.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Install')]
 param(
-    [Parameter(Mandatory = $true)]
+    [Parameter(Mandatory = $true, ParameterSetName = 'Install')]
     [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
     [string]$ZipPath,
 
     [Parameter(Mandatory = $false)]
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\RedbeamOkular'),
 
-    [Parameter(Mandatory = $false)]
-    [switch]$NoShortcut
+    [Parameter(Mandatory = $false, ParameterSetName = 'Install')]
+    [switch]$NoShortcut,
+
+    [Parameter(Mandatory = $true, ParameterSetName = 'Uninstall')]
+    [switch]$Uninstall
 )
 
 Set-StrictMode -Version Latest
@@ -30,8 +37,36 @@ function Resolve-FullPath {
     return [System.IO.Path]::GetFullPath(($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)))
 }
 
-$zipFullPath = Resolve-FullPath $ZipPath
 $installFullPath = Resolve-FullPath $InstallDir
+$uninstallRegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RedbeamOkular'
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'REDBEAM Okular.lnk'
+$legacyDesktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Redbeam Okular.lnk'
+$startMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'REDBEAM Okular.lnk'
+
+if ($Uninstall) {
+    foreach ($shortcut in @($desktopShortcut, $legacyDesktopShortcut, $startMenuShortcut)) {
+        if (Test-Path -LiteralPath $shortcut) {
+            Remove-Item -LiteralPath $shortcut -Force
+            Write-Host "Removed shortcut $shortcut"
+        }
+    }
+    if (Test-Path -LiteralPath $uninstallRegistryPath) {
+        Remove-Item -LiteralPath $uninstallRegistryPath -Recurse -Force
+        Write-Host 'Removed the Apps-list registration.'
+    }
+    if (Test-Path -LiteralPath $installFullPath) {
+        # This script usually runs from inside the install directory, so the
+        # directory removal is handed to a detached shell that waits for this
+        # process to exit first.
+        $removal = "timeout /t 2 /nobreak >nul & rmdir /s /q `"$installFullPath`""
+        Start-Process -FilePath $env:ComSpec -ArgumentList '/c', $removal -WindowStyle Hidden
+        Write-Host "Removing $installFullPath ..."
+    }
+    Write-Host 'REDBEAM Okular has been uninstalled for the current user.'
+    return
+}
+
+$zipFullPath = Resolve-FullPath $ZipPath
 $installParent = Split-Path -Parent $installFullPath
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("redbeam-okular-install-$([System.Guid]::NewGuid().ToString('N'))")
 $tempInstall = "$installFullPath.new-$([System.Guid]::NewGuid().ToString('N'))"
@@ -124,29 +159,51 @@ try {
         $launcher = Join-Path $installFullPath 'bin\okular.exe'
     }
 
-    if (-not $NoShortcut) {
-        $desktop = [Environment]::GetFolderPath('DesktopDirectory')
-        if (-not $desktop) {
-            throw 'Could not resolve the Desktop folder for the current user.'
-        }
-
-        $shortcutPath = Join-Path $desktop 'Redbeam Okular.lnk'
-        $shell = New-Object -ComObject WScript.Shell
-        $shortcut = $shell.CreateShortcut($shortcutPath)
-        $shortcut.TargetPath = $launcher
-        $shortcut.WorkingDirectory = $installFullPath
-
-        $iconPath = Join-Path $installFullPath 'bin\okular.exe'
-        if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
-            $shortcut.IconLocation = "$iconPath,0"
-        }
-
-        $shortcut.Description = 'Redbeam Okular'
-        $shortcut.Save()
-        Write-Host "Created shortcut $shortcutPath"
+    # Keep a copy of this installer inside the install so the Apps-list
+    # uninstall entry has something durable to run.
+    $installedScript = Join-Path $installFullPath 'install-redbeam.ps1'
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath -PathType Leaf)) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $installedScript -Force
     }
 
-    Write-Host "Installed Redbeam Okular to $installFullPath"
+    $brandIcon = Join-Path $installFullPath 'redbeam.ico'
+    $shortcutIcon = if (Test-Path -LiteralPath $brandIcon -PathType Leaf) { $brandIcon } else { (Join-Path $installFullPath 'bin\okular.exe') + ',0' }
+
+    if (-not $NoShortcut) {
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($shortcutPath in @($desktopShortcut, $startMenuShortcut)) {
+            $shortcut = $shell.CreateShortcut($shortcutPath)
+            $shortcut.TargetPath = $launcher
+            $shortcut.WorkingDirectory = $installFullPath
+            $shortcut.IconLocation = $shortcutIcon
+            $shortcut.Description = 'REDBEAM Okular'
+            $shortcut.Save()
+            Write-Host "Created shortcut $shortcutPath"
+        }
+        if (Test-Path -LiteralPath $legacyDesktopShortcut) {
+            Remove-Item -LiteralPath $legacyDesktopShortcut -Force
+        }
+    }
+
+    # Register in the current user's Apps list so the install behaves like a
+    # normal application (visible in Settings > Apps, clean uninstall).
+    $packageVersion = 'portable'
+    if ((Split-Path -Leaf $zipFullPath) -match '^RedbeamOkular-(?<version>.+)-windows-(?<arch>x64|arm64)\.zip$') {
+        $packageVersion = $Matches['version']
+    }
+    $installedBytes = [long]((Get-ChildItem -LiteralPath $installFullPath -Recurse -File | Measure-Object -Property Length -Sum).Sum)
+    New-Item -Path $uninstallRegistryPath -Force | Out-Null
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'DisplayName' -Value 'REDBEAM Okular'
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'DisplayVersion' -Value $packageVersion
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'Publisher' -Value 'REDBEAM (Okular fork)'
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'InstallLocation' -Value $installFullPath
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'DisplayIcon' -Value $(if (Test-Path -LiteralPath $brandIcon) { $brandIcon } else { Join-Path $installFullPath 'bin\okular.exe' })
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'UninstallString' -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$installedScript`" -Uninstall"
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'NoModify' -Value 1 -Type DWord
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'NoRepair' -Value 1 -Type DWord
+    Set-ItemProperty -Path $uninstallRegistryPath -Name 'EstimatedSize' -Value ([int]($installedBytes / 1KB)) -Type DWord
+
+    Write-Host "Installed REDBEAM Okular $packageVersion to $installFullPath"
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
