@@ -581,20 +581,33 @@ async function renderRawPageRegion(args = {}) {
   const dpi = Math.max(36, Math.min(600, Number(args.dpi || 200)));
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'redbeam-render-'));
   try {
-    const render = spawnSync('pdf-tool', ['to-image', documentPath, '--pages', String(page + 1), '--dpi', String(dpi), '--format', 'png', '-o', tempDir], {
+    const pageImagePath = path.join(tempDir, `page_${page + 1}.png`);
+    // Render with pypdfium2 (same optional stack as the geometry tools) instead of
+    // an external pdf-tool binary. Very large sheets are capped to keep memory sane.
+    const renderScript = [
+      'import json,sys',
+      'import pypdfium2 as pdfium',
+      'args=json.load(sys.stdin)',
+      'doc=pdfium.PdfDocument(args["path"])',
+      'page=doc[args["page"]]',
+      'width_pts=page.get_width()',
+      'scale=args["dpi"]/72.0',
+      'max_px=float(args.get("maxPixelsWide",6000))',
+      'scale=min(scale,max_px/width_pts) if width_pts>0 else scale',
+      'bitmap=page.render(scale=scale)',
+      'img=bitmap.to_pil()',
+      'img.save(args["out"])',
+      'print(json.dumps({"ok":True,"width":img.width,"height":img.height,"scale":scale}))',
+    ].join('\n');
+    const render = spawnSync(PDF_GEOMETRY_PYTHON, ['-c', renderScript], {
+      input: JSON.stringify({ path: documentPath, page, dpi, out: pageImagePath }),
       encoding: 'utf8',
-      shell: process.platform === 'win32',
       maxBuffer: 20 * 1024 * 1024,
       timeout: Number(process.env.REDBEAM_RENDER_TIMEOUT_MS || 120000),
     });
     if (render.error) throw render.error;
-    if (render.status !== 0) throw new Error((render.stderr || render.stdout || `pdf-tool exited with code ${render.status}`).trim());
-    const pageImagePath = path.join(tempDir, `page_${page + 1}.png`);
-    if (!fs.existsSync(pageImagePath)) {
-      const pngs = fs.readdirSync(tempDir).filter(name => name.toLowerCase().endsWith('.png'));
-      if (pngs.length !== 1) throw new Error(`Could not locate rendered page image in ${tempDir}`);
-      fs.renameSync(path.join(tempDir, pngs[0]), pageImagePath);
-    }
+    if (render.status !== 0) throw new Error((render.stderr || render.stdout || `render python exited with code ${render.status}`).trim());
+    if (!fs.existsSync(pageImagePath)) throw new Error(`Could not locate rendered page image in ${tempDir}`);
     const cropPath = path.join(tempDir, `page_${page + 1}_crop.png`);
     const crop = runPythonCropAndAnalyze({ imagePath: pageImagePath, outputPath: cropPath, rect, analyzeLines: args.analyzeLines !== false });
     const imageBase64 = fs.readFileSync(cropPath).toString('base64');
@@ -1786,9 +1799,10 @@ const tools = [
       properties: {
         ...TARGET_PROPERTIES,
         target: { type: 'string', description: 'QAction or named-widget objectName returned by redbeam_list_ui_actions.' },
-        operation: { type: 'string', enum: ['click', 'trigger', 'focus', 'hover', 'clear_hover', 'button_down', 'button_up', 'context_menu', 'set_index', 'set_text', 'activate_index', 'activate_text', 'activate_path', 'expand_all', 'collapse_all'], default: 'click' },
+        operation: { type: 'string', enum: ['click', 'trigger', 'focus', 'hover', 'clear_hover', 'button_down', 'button_up', 'context_menu', 'set_index', 'set_text', 'set_value', 'activate_index', 'activate_text', 'activate_path', 'double_click_path', 'expand_all', 'collapse_all'], default: 'click' },
         index: { type: 'integer', description: 'Tab, stack, combo, list, or page value used by set_index/activate_index.' },
         text: { type: 'string', maxLength: 2000, description: 'Non-secret field text, an exact visible tree-row label, or a path inside the visible project tree root.' },
+        value: { type: 'number', description: 'Numeric value used by set_value on sliders and spin boxes.' },
       },
       additionalProperties: false,
     },
@@ -1835,6 +1849,56 @@ const tools = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'redbeam_start_takeoff_inference',
+    description: 'Start a local ML takeoff-inference job for a scope. The job renders candidate pages and proposes markups for review; automatic acceptance is never allowed. Poll with redbeam_get_job_status and resume with redbeam_resume_takeoff_inference.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TARGET_PROPERTIES,
+        scopeId: { type: 'string', minLength: 1 },
+        estimateId: { type: 'string' },
+        candidatePages: { type: 'array', items: { type: 'integer', minimum: 1 }, description: 'One-based page numbers to analyze.' },
+        documentSha256: { type: 'string' },
+        drawingEvidence: { type: 'object' },
+        modelVersion: { type: 'string' },
+        cacheRoot: { type: 'string' },
+        shadowMode: { type: 'boolean', default: false },
+      },
+      required: ['scopeId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'redbeam_resume_takeoff_inference',
+    description: 'Resume a previously started takeoff-inference job from its cache checkpoint.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TARGET_PROPERTIES,
+        jobId: { type: 'string', minLength: 1 },
+        cacheRoot: { type: 'string' },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'redbeam_cancel_takeoff_inference',
+    description: 'Request cancellation of a running takeoff-inference job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TARGET_PROPERTIES,
+        jobId: { type: 'string', minLength: 1 },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'redbeam_search_text',
@@ -2204,6 +2268,9 @@ async function callTool(name, args) {
     case 'redbeam_send_ui_shortcut': return bridgeToolResult(await bridgeCall('send_ui_shortcut', args));
     case 'redbeam_screenshot_window': return bridgeImageResult(await bridgeCall('screenshot_window', args));
     case 'redbeam_prepare_visual_test': return bridgeToolResult(await bridgeCall('prepare_visual_test', args));
+    case 'redbeam_start_takeoff_inference': return bridgeToolResult(await bridgeCall('start_takeoff_inference', args));
+    case 'redbeam_resume_takeoff_inference': return bridgeToolResult(await bridgeCall('resume_takeoff_inference', args));
+    case 'redbeam_cancel_takeoff_inference': return bridgeToolResult(await bridgeCall('cancel_takeoff_inference', args));
     case 'redbeam_search_text': {
       const textResult = await bridgeCall('search_text', args);
       const queryNorm = normalizeSearchText(args?.query, Boolean(args?.caseSensitive));

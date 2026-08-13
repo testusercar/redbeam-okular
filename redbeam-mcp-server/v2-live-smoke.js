@@ -77,7 +77,7 @@ async function main() {
       capabilities: {},
       clientInfo: { name: 'redbeam-v2-live-smoke', version: '1.0.0' },
     });
-    assert.strictEqual(initialized.serverInfo.version, '0.5.0');
+    assert.strictEqual(initialized.serverInfo.version, require('./package.json').version);
 
     const listed = await client.request('tools/list');
     assert.strictEqual(listed.tools.length, tools.length);
