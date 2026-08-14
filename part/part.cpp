@@ -1082,7 +1082,7 @@ private:
                 bool shown = false;
                 if (entry.isGroup()) {
                     QString groupCrumb = entry.label;
-                    groupCrumb.remove(QLatin1Char('…'));
+                    groupCrumb.remove(QChar(0x2026)); // drop the ellipsis; '…' overflows a Latin-1 literal
                     groupCrumb = crumb.isEmpty() ? groupCrumb.trimmed() : crumb + QStringLiteral(" › ") + groupCrumb.trimmed();
                     for (const CommandPaletteEntry &child : entry.children) {
                         shown = appendMatching(child, groupCrumb) || shown;
@@ -1180,7 +1180,7 @@ private:
     void pushLevel(const CommandPaletteEntry &group)
     {
         QString title = group.label;
-        title.remove(QLatin1Char('…'));
+        title.remove(QChar(0x2026)); // drop the ellipsis; '…' overflows a Latin-1 literal
         m_levels.append(Level{title.trimmed(), group.children});
         resetFilterForLevel();
     }
