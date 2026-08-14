@@ -3051,6 +3051,14 @@ void Part::redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes)
         if (!RedbeamAnnotationAdapter::isManaged(annotation)) {
             continue;
         }
+        // Calibration references persist in the calibrations table, never as
+        // markup rows (CreateMarkup rejects the kind). Counting them here made
+        // every calibrated, marked-up page report a false legacy conflict on
+        // each open: the PDF side was always one annotation ahead of the
+        // markup projection.
+        if (RedbeamAnnotationAdapter::kind(annotation) == QLatin1String("calibration_reference")) {
+            continue;
+        }
         const QString id = RedbeamAnnotationAdapter::markupId(annotation, m_redbeamProjectSession->projectId());
         if (id.isEmpty()) {
             continue;
@@ -3096,6 +3104,9 @@ void Part::redbeamSynchronizePageMarkups(int pageNumber, bool allowDeletes)
 
     for (Okular::Annotation *annotation : page->annotations()) {
         if (!RedbeamAnnotationAdapter::isManaged(annotation)) continue;
+        // Same exclusion as the snapshot above: never import a calibration
+        // reference as a markup row.
+        if (RedbeamAnnotationAdapter::kind(annotation) == QLatin1String("calibration_reference")) continue;
         const QString id = RedbeamAnnotationAdapter::markupId(annotation, m_redbeamProjectSession->projectId());
         if (id.isEmpty()) continue;
         RedbeamCommand command;
