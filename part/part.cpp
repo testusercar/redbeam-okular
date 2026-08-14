@@ -147,6 +147,7 @@
 #include "presentationwidget.h"
 #include "propertiesdialog.h"
 #include "redbeamautomationbridge.h"
+#include "redbeamperflog.h"
 #include "redbeamscalecontext.h"
 #include "redbeamscopehud.h"
 #include "redbeamscopepanel.h"
@@ -161,6 +162,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -641,6 +643,32 @@ struct CommandPaletteEntry {
     QString keywords;
     QString section;
     QIcon icon;
+    // Non-action entries: run `invoke` on Enter, or drill into `children`
+    // (shown as a nested palette level; also reachable through root search
+    // as "Parent › Child" rows).
+    std::function<void()> invoke;
+    QList<CommandPaletteEntry> children;
+    QString toolTip;
+    bool enabled = true;
+
+    bool isGroup() const
+    {
+        return !children.isEmpty();
+    }
+    bool isEnabled() const
+    {
+        return action ? action->isEnabled() : enabled;
+    }
+    QString effectiveToolTip() const
+    {
+        if (!toolTip.isEmpty()) {
+            return toolTip;
+        }
+        if (action) {
+            return action->toolTip().isEmpty() ? action->whatsThis() : action->toolTip();
+        }
+        return QString();
+    }
 };
 
 QString commandPaletteSection(const QAction *action)
@@ -712,9 +740,10 @@ QIcon commandPaletteIcon(const QAction *action, const QString &section)
         {QStringLiteral("view_zoom_out"), QStringLiteral("zoom-out")},
         {QStringLiteral("first_page"), QStringLiteral("arrow-up")},
         {QStringLiteral("last_page"), QStringLiteral("arrow-down")},
-        {QStringLiteral("previous_page"), QStringLiteral("arrow-up")},
-        {QStringLiteral("next_page"), QStringLiteral("arrow-down")},
+        {QStringLiteral("go_previous"), QStringLiteral("arrow-up")},
+        {QStringLiteral("go_next"), QStringLiteral("arrow-down")},
         {QStringLiteral("redbeam_manual_calibration"), QStringLiteral("ruler")},
+        {QStringLiteral("redbeam_apply_scale_series"), QStringLiteral("ruler")},
         {QStringLiteral("redbeam_tool_pan"), QStringLiteral("move")},
         {QStringLiteral("redbeam_tool_area"), QStringLiteral("polygon")},
         {QStringLiteral("redbeam_tool_linear"), QStringLiteral("direction")},
@@ -883,7 +912,9 @@ public:
 
     void setEntries(QList<CommandPaletteEntry> entries)
     {
-        m_entries = std::move(entries);
+        m_levels.clear();
+        m_levels.append(Level{QString(), std::move(entries)});
+        updatePlaceholder();
     }
 
     void showCentered(QWidget *anchor)
@@ -961,8 +992,18 @@ protected:
                 moveSelection(-8);
                 return true;
             case Qt::Key_Escape:
-                hide();
+                if (m_levels.size() > 1) {
+                    popLevel();
+                } else {
+                    hide();
+                }
                 return true;
+            case Qt::Key_Backspace:
+                if (m_filterEdit->text().isEmpty() && m_levels.size() > 1) {
+                    popLevel();
+                    return true;
+                }
+                break;
             default:
                 break;
             }
@@ -983,19 +1024,29 @@ private:
         const QStringList needles = m_filterEdit->text().simplified().toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
 
         m_results->clear();
-        QString currentSection;
-        for (const CommandPaletteEntry &entry : m_entries) {
-            bool matches = true;
+        m_visibleEntries.clear();
+        if (m_levels.isEmpty()) {
+            return;
+        }
+        const Level level = m_levels.constLast();
+
+        if (m_levels.size() > 1 && needles.isEmpty()) {
+            auto *back = new QListWidgetItem(i18nc("@item:inlist command palette", "‹ Back"), m_results);
+            back->setIcon(RedbeamIcons::icon(QStringLiteral("arrow-up")));
+            back->setData(Qt::UserRole, BackRow);
+        }
+
+        auto matches = [&needles](const QString &keywords) {
             for (const QString &needle : needles) {
-                if (!entry.keywords.contains(needle)) {
-                    matches = false;
-                    break;
+                if (!keywords.contains(needle)) {
+                    return false;
                 }
             }
-            if (!matches) {
-                continue;
-            }
+            return true;
+        };
 
+        QString currentSection;
+        auto appendRow = [this, &currentSection](const CommandPaletteEntry &entry) {
             if (entry.section != currentSection) {
                 currentSection = entry.section;
                 auto *section = new QListWidgetItem(currentSection, m_results);
@@ -1005,16 +1056,59 @@ private:
 
             auto *item = new QListWidgetItem(entry.label, m_results);
             item->setIcon(entry.icon);
-            item->setData(Qt::UserRole + 1, entry.shortcut);
-            item->setData(Qt::UserRole, QVariant::fromValue<quintptr>(reinterpret_cast<quintptr>(entry.action)));
-            item->setToolTip(entry.action->toolTip().isEmpty() ? entry.action->whatsThis() : entry.action->toolTip());
-            if (!entry.action->isEnabled()) {
+            item->setData(Qt::UserRole + 1, entry.isGroup() && entry.shortcut.isEmpty() ? QStringLiteral("›") : entry.shortcut);
+            item->setData(Qt::UserRole, m_visibleEntries.size());
+            const QString toolTip = entry.effectiveToolTip();
+            if (!toolTip.isEmpty()) {
+                item->setToolTip(toolTip);
+            }
+            if (!entry.isEnabled()) {
                 item->setFlags(item->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
+            }
+            m_visibleEntries.append(entry);
+        };
+
+        if (needles.isEmpty()) {
+            // Browse mode: only the current level, so option-heavy groups stay
+            // collapsed behind their parent entry.
+            for (const CommandPaletteEntry &entry : level.entries) {
+                appendRow(entry);
+            }
+        } else {
+            // Search mode: also descend into groups so nested options remain
+            // one query away, shown as "Parent › Child".
+            std::function<bool(const CommandPaletteEntry &, const QString &)> appendMatching = [&](const CommandPaletteEntry &entry, const QString &crumb) -> bool {
+                const QString shownLabel = crumb.isEmpty() ? entry.label : crumb + QStringLiteral(" › ") + entry.label;
+                bool shown = false;
+                if (entry.isGroup()) {
+                    QString groupCrumb = entry.label;
+                    groupCrumb.remove(QLatin1Char('…'));
+                    groupCrumb = crumb.isEmpty() ? groupCrumb.trimmed() : crumb + QStringLiteral(" › ") + groupCrumb.trimmed();
+                    for (const CommandPaletteEntry &child : entry.children) {
+                        shown = appendMatching(child, groupCrumb) || shown;
+                    }
+                    if (!shown && matches(entry.keywords)) {
+                        CommandPaletteEntry copy = entry;
+                        copy.label = shownLabel;
+                        appendRow(copy);
+                        shown = true;
+                    }
+                } else if (matches(entry.keywords)) {
+                    CommandPaletteEntry copy = entry;
+                    copy.label = shownLabel;
+                    appendRow(copy);
+                    shown = true;
+                }
+                return shown;
+            };
+            for (const CommandPaletteEntry &entry : level.entries) {
+                appendMatching(entry, QString());
             }
         }
 
         if (m_results->count() == 0) {
             auto *emptyItem = new QListWidgetItem(i18nc("@item:inlist", "No matching actions"), m_results);
+            emptyItem->setData(Qt::UserRole, -1);
             emptyItem->setFlags(emptyItem->flags() & ~Qt::ItemIsEnabled & ~Qt::ItemIsSelectable);
             return;
         }
@@ -1057,16 +1151,77 @@ private:
             return;
         }
 
-        QAction *action = reinterpret_cast<QAction *>(item->data(Qt::UserRole).value<quintptr>());
-        if (!action || !action->isEnabled()) {
+        const int index = item->data(Qt::UserRole).toInt();
+        if (index == BackRow) {
+            popLevel();
+            return;
+        }
+        if (index < 0 || index >= m_visibleEntries.size()) {
+            return;
+        }
+        const CommandPaletteEntry entry = m_visibleEntries.at(index);
+        if (!entry.isEnabled()) {
+            return;
+        }
+        if (entry.isGroup()) {
+            pushLevel(entry);
             return;
         }
 
         hide();
-        QTimer::singleShot(0, action, &QAction::trigger);
+        if (entry.action) {
+            QTimer::singleShot(0, entry.action, &QAction::trigger);
+        } else if (entry.invoke) {
+            const std::function<void()> invoke = entry.invoke;
+            QTimer::singleShot(0, this, [invoke]() { invoke(); });
+        }
     }
 
-    QList<CommandPaletteEntry> m_entries;
+    void pushLevel(const CommandPaletteEntry &group)
+    {
+        QString title = group.label;
+        title.remove(QLatin1Char('…'));
+        m_levels.append(Level{title.trimmed(), group.children});
+        resetFilterForLevel();
+    }
+
+    void popLevel()
+    {
+        if (m_levels.size() <= 1) {
+            return;
+        }
+        m_levels.removeLast();
+        resetFilterForLevel();
+    }
+
+    void resetFilterForLevel()
+    {
+        updatePlaceholder();
+        if (m_filterEdit->text().isEmpty()) {
+            updateResults();
+        } else {
+            m_filterEdit->clear(); // textChanged refreshes the results
+        }
+        m_filterEdit->setFocus(Qt::ShortcutFocusReason);
+    }
+
+    void updatePlaceholder()
+    {
+        if (m_levels.size() > 1 && !m_levels.constLast().title.isEmpty()) {
+            m_filterEdit->setPlaceholderText(i18nc("@info:placeholder command palette submenu; %1 is the group name", "%1 — type to filter, Backspace to go back", m_levels.constLast().title));
+        } else {
+            m_filterEdit->setPlaceholderText(i18nc("@info:placeholder", "Search actions or run a command"));
+        }
+    }
+
+    struct Level {
+        QString title;
+        QList<CommandPaletteEntry> entries;
+    };
+    static constexpr int BackRow = -2;
+
+    QList<Level> m_levels;
+    QList<CommandPaletteEntry> m_visibleEntries;
     QPointer<QWidget> m_backdrop;
     QLineEdit *m_filterEdit = nullptr;
     QListWidget *m_results = nullptr;
@@ -1932,7 +2087,7 @@ void Part::setupViewerActions()
     });
 
     QAction *redbeamApplyScaleSeries = ac->addAction(QStringLiteral("redbeam_apply_scale_series"));
-    redbeamApplyScaleSeries->setText(i18n("Set Scale on All Matching Sheets"));
+    redbeamApplyScaleSeries->setText(i18n("Apply Scale to Series Pages"));
     redbeamApplyScaleSeries->setIcon(RedbeamIcons::icon(QStringLiteral("ruler")));
     redbeamApplyScaleSeries->setToolTip(i18n("Apply the current page's scale calibration to every sheet in the same series (for example A-4xx)."));
     ac->setDefaultShortcut(redbeamApplyScaleSeries, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
@@ -2332,6 +2487,7 @@ void Part::attachRedbeamProject(RedbeamProjectSession *session,
     m_redbeamProjectDocumentId = documentId;
     m_redbeamProjectWindowId = windowId;
     m_redbeamProjectWindowRole = role;
+    m_redbeamPageCalibrationCacheValid = false;
     if (m_redbeamScopeStore) {
         m_redbeamScopeStore->attachProjectSession(session);
     }
@@ -2346,6 +2502,9 @@ void Part::attachRedbeamProject(RedbeamProjectSession *session,
 
     if (session) {
         connect(session, &RedbeamProjectSession::projectChanged, this, [this](const QString &entityType, const QString &) {
+            if (entityType == QLatin1String("calibration") || entityType == QLatin1String("page")) {
+                m_redbeamPageCalibrationCacheValid = false;
+            }
             if (entityType == QLatin1String("markup") || entityType == QLatin1String("scope") || entityType == QLatin1String("calibration")
                 || entityType == QLatin1String("change_set")) {
                 if (m_pageView) {
@@ -2477,6 +2636,29 @@ void Part::applyRedbeamApplicationSetting(const QString &settingId, const QVaria
     if (m_pageView && settingId == QLatin1String("accessibility.reducedMotion")) {
         m_pageView->setRedbeamReducedMotion(value.toBool());
     }
+    // View layout settings must go through the page view's own actions: the
+    // config reload below does not relayout pages, so mirroring the value to
+    // okularpartrc alone would only take effect on the next document open.
+    if (settingId == QLatin1String("input.viewMode")) {
+        static const QHash<QString, QString> viewModeActionNames{
+            {QStringLiteral("single"), QStringLiteral("view_render_mode_single")},
+            {QStringLiteral("facing"), QStringLiteral("view_render_mode_facing")},
+            {QStringLiteral("facingFirst"), QStringLiteral("view_render_mode_facing_center_first")},
+            {QStringLiteral("overview"), QStringLiteral("view_render_mode_overview")},
+        };
+        if (QAction *modeAction = actionCollection()->action(viewModeActionNames.value(value.toString()))) {
+            if (!modeAction->isChecked()) {
+                modeAction->trigger();
+            }
+        }
+    }
+    if (settingId == QLatin1String("input.continuousPages")) {
+        if (QAction *continuousAction = actionCollection()->action(QStringLiteral("view_continuous"))) {
+            if (continuousAction->isChecked() != value.toBool()) {
+                continuousAction->trigger();
+            }
+        }
+    }
     if (m_redbeamScopePanel && settingId == QLatin1String("appearance.dimPageContent")) {
         m_redbeamScopePanel->refreshScopeViews();
     }
@@ -2593,6 +2775,7 @@ void Part::redbeamSynchronizeProjectPages()
         return;
     }
     m_redbeamPageSyncRetryPending = false;
+    m_redbeamPageCalibrationCacheValid = false;
     if (!m_redbeamTextIndexTimer) {
         m_redbeamTextIndexTimer = new QTimer(this);
         // Drip pace: one page per tick keeps the UI and the automation bridge
@@ -2651,6 +2834,13 @@ void Part::redbeamProcessNextTextIndex()
     if (m_redbeamAutomationBridge && m_redbeamAutomationBridge->takeoffRenderActive()) {
         return;
     }
+    // Text extraction is synchronous on this thread and can take hundreds of
+    // milliseconds on a dense sheet; while the user is scrolling, yield the
+    // tick so the canvas never fights the indexer for the UI thread.
+    if (m_pageView && m_pageView->redbeamUserScrolledRecently(750)) {
+        return;
+    }
+    RB_PERF_SCOPE("part.textIndexTick", 30);
     const int pageNumber = m_redbeamTextIndexQueue.takeFirst();
     const Okular::Page *page = m_document->page(pageNumber);
     if (page && !page->hasTextPage()) {
@@ -2674,10 +2864,14 @@ void Part::redbeamProcessNextTextIndex()
     }
     if (!m_redbeamTextIndexJobId.isEmpty() && m_redbeamTextIndexTotal > 0) {
         const int completed = m_redbeamTextIndexTotal - m_redbeamTextIndexQueue.size();
-        m_redbeamProjectSession->jobs()->update(m_redbeamTextIndexJobId,
-                                                QStringLiteral("running"),
-                                                static_cast<double>(completed) / m_redbeamTextIndexTotal,
-                                                {{QStringLiteral("indexedPages"), completed}});
+        // A progress write per tick doubled the SQLite traffic of the drip;
+        // batch it. The empty-queue branch above records exact completion.
+        if (completed % 8 == 0 || m_redbeamTextIndexQueue.isEmpty()) {
+            m_redbeamProjectSession->jobs()->update(m_redbeamTextIndexJobId,
+                                                    QStringLiteral("running"),
+                                                    static_cast<double>(completed) / m_redbeamTextIndexTotal,
+                                                    {{QStringLiteral("indexedPages"), completed}});
+        }
     }
 }
 
@@ -2703,22 +2897,34 @@ double Part::redbeamProjectCalibrationForPage(int pageNumber, QString *pageIdVal
     if (!m_redbeamProjectSession || m_redbeamProjectDocumentId.isEmpty()) {
         return 0.0;
     }
-    const RedbeamQueryResult navigation = m_redbeamProjectSession->queries()->execute(
-        {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), m_redbeamProjectDocumentId}}});
-    if (!navigation.ok) {
+    // This runs on every page crossing while scrolling; one cached
+    // DocumentNavigation query replaces a whole-document SQL round-trip plus
+    // JSON scan per call. Calibration and page-sync writers invalidate.
+    if (!m_redbeamPageCalibrationCacheValid) {
+        const RedbeamQueryResult navigation = m_redbeamProjectSession->queries()->execute(
+            {RedbeamQueryType::DocumentNavigation, {{QStringLiteral("documentId"), m_redbeamProjectDocumentId}}});
+        if (!navigation.ok) {
+            return 0.0;
+        }
+        m_redbeamPageCalibrationCache.clear();
+        const QJsonArray pages = navigation.data.value(QStringLiteral("pages")).toArray();
+        for (const QJsonValue &value : pages) {
+            const QJsonObject page = value.toObject();
+            const int cachedPageNumber = page.value(QStringLiteral("pageNumber")).toInt(-1);
+            if (cachedPageNumber >= 0) {
+                m_redbeamPageCalibrationCache.insert(cachedPageNumber, {page.value(QStringLiteral("id")).toString(), page.value(QStringLiteral("feetPerPdfPoint")).toDouble()});
+            }
+        }
+        m_redbeamPageCalibrationCacheValid = true;
+    }
+    const auto cached = m_redbeamPageCalibrationCache.constFind(pageNumber);
+    if (cached == m_redbeamPageCalibrationCache.constEnd()) {
         return 0.0;
     }
-    const QJsonArray pages = navigation.data.value(QStringLiteral("pages")).toArray();
-    for (const QJsonValue &value : pages) {
-        const QJsonObject page = value.toObject();
-        if (page.value(QStringLiteral("pageNumber")).toInt(-1) == pageNumber) {
-            if (pageIdValue) {
-                *pageIdValue = page.value(QStringLiteral("id")).toString();
-            }
-            return page.value(QStringLiteral("feetPerPdfPoint")).toDouble();
-        }
+    if (pageIdValue) {
+        *pageIdValue = cached->first;
     }
-    return 0.0;
+    return cached->second;
 }
 
 void Part::redbeamPersistProjectCalibration(int pageNumber, double feetPerPdfPoint, const QString &source, RedbeamCommandOrigin origin)
@@ -2747,6 +2953,7 @@ void Part::redbeamPersistProjectCalibration(int pageNumber, double feetPerPdfPoi
     if (!saved.ok) {
         qWarning() << "REDBEAM could not persist project calibration:" << saved.errorCode << saved.errorMessage;
     }
+    m_redbeamPageCalibrationCacheValid = false;
 }
 
 void Part::redbeamImportLegacyCalibrations()
@@ -3278,6 +3485,7 @@ void Part::notifySetup(const QList<Okular::Page *> & /*pages*/, int setupFlags)
         return;
     }
 
+    m_redbeamSheetSeriesCountsValid = false;
     updateRedbeamScopeDocumentContext();
     if (m_redbeamProjectSession && m_redbeamProjectDocumentId.isEmpty()) {
         m_redbeamProjectDocumentId = m_redbeamProjectSession->documentIdForPath(realUrl().toLocalFile());
@@ -3415,8 +3623,61 @@ void Part::slotRedbeamApplyScaleToSeries()
     }
 }
 
+int Part::redbeamSheetSeriesPageCount(const QString &series) const
+{
+    if (!m_document || series.isEmpty()) {
+        return 0;
+    }
+    if (!m_redbeamSheetSeriesCountsValid) {
+        m_redbeamSheetSeriesCounts.clear();
+        for (uint index = 0; index < m_document->pages(); ++index) {
+            ++m_redbeamSheetSeriesCounts[redbeamPartSheetSeries(redbeamPartPageDisplayLabel(m_document, static_cast<int>(index)))];
+        }
+        m_redbeamSheetSeriesCountsValid = true;
+    }
+    return m_redbeamSheetSeriesCounts.value(series, 0);
+}
+
+// Keeps the "Apply Scale to Series Pages" command honest about what it would
+// do from the current sheet: which series, how many other sheets, and whether
+// there is a calibration to copy at all.
+void Part::updateRedbeamScaleSeriesAction()
+{
+    QAction *seriesAction = actionCollection() ? actionCollection()->action(QStringLiteral("redbeam_apply_scale_series")) : nullptr;
+    if (!seriesAction) {
+        return;
+    }
+    const QString genericText = i18n("Apply Scale to Series Pages");
+    if (!m_document || m_document->pages() == 0) {
+        seriesAction->setText(genericText);
+        seriesAction->setEnabled(false);
+        return;
+    }
+
+    const int pageNumber = static_cast<int>(m_document->currentPage());
+    bool codeLike = false;
+    const QString series = redbeamPartSheetSeries(redbeamPartPageDisplayLabel(m_document, pageNumber), &codeLike);
+    const int others = qMax(0, redbeamSheetSeriesPageCount(series) - 1);
+    const bool calibrated = redbeamEffectiveCalibrationForPage(pageNumber) > 0.0;
+
+    if (codeLike && others > 0) {
+        seriesAction->setText(i18nc("@action; %1 sheet series code, %2 number of other sheets", "Apply Scale to All %1 Sheets (%2)", series, others));
+    } else {
+        seriesAction->setText(genericText);
+    }
+    seriesAction->setEnabled(calibrated && others > 0);
+    if (!calibrated) {
+        seriesAction->setToolTip(i18n("Set a scale on this sheet first, then apply it to the rest of its series."));
+    } else if (others <= 0) {
+        seriesAction->setToolTip(i18n("No other sheet shares this sheet's series code."));
+    } else {
+        seriesAction->setToolTip(i18np("Copy this sheet's scale to the %1 other sheet in series %2.", "Copy this sheet's scale to the %1 other sheets in series %2.", others, series));
+    }
+}
+
 void Part::updateRedbeamScalePresetCombo()
 {
+    updateRedbeamScaleSeriesAction();
     if (!m_redbeamScalePresetCombo) {
         return;
     }
@@ -3486,7 +3747,13 @@ void Part::notifyViewportChanged(bool /*smoothMove*/)
 void Part::notifyCurrentPageChanged(int previous, int current)
 {
     Q_UNUSED(previous)
-    redbeamIndexAvailablePageText(current);
+    RB_PERF_SCOPE("part.currentPageChanged", 4);
+    // Page crossings fire on every scroll tick in continuous mode. Indexing
+    // does a synchronous full-page text extraction plus an FTS write, so while
+    // the user is scrolling leave the page to the background indexer instead.
+    if (!m_pageView || !m_pageView->redbeamUserScrolledRecently(750)) {
+        redbeamIndexAvailablePageText(current);
+    }
     updateRedbeamScalePresetCombo();
 }
 
@@ -4635,10 +4902,38 @@ void Part::slotShowCommandPalette()
         };
 
         appendPageEntry(actionCollection()->action(QStringLiteral("redbeam_manual_calibration")), i18nc("@item:inlist command palette", "Set scale for this page…"));
+
+        // One "Set Scale…" entry that drills into the preset list on Enter;
+        // the presets stay reachable from root search as "Set Scale › …".
+        CommandPaletteEntry scaleGroup;
+        scaleGroup.label = i18nc("@item:inlist command palette", "Set Scale…");
+        scaleGroup.section = pageSection;
+        scaleGroup.icon = RedbeamIcons::icon(QStringLiteral("ruler"));
+        scaleGroup.toolTip = i18n("Apply a drawing scale preset to the current page.");
+        QStringList scaleGroupKeywords{QStringLiteral("set scale preset drawing")};
+        const QString presetSection = i18nc("@title:group command palette", "Scale Presets");
         for (QAction *action : actions) {
-            if (action && action->property("redbeamScalePresetAction").toBool()) {
-                appendPageEntry(action);
+            if (!action || !action->property("redbeamScalePresetAction").toBool()) {
+                continue;
             }
+            CommandPaletteEntry presetEntry;
+            presetEntry.action = action;
+            QString presetLabel = commandPaletteLabel(action);
+            const int prefixSplit = presetLabel.indexOf(QLatin1String(": "));
+            if (prefixSplit >= 0) {
+                presetLabel = presetLabel.mid(prefixSplit + 2);
+            }
+            presetEntry.label = presetLabel;
+            presetEntry.shortcut = commandPaletteShortcut(action);
+            presetEntry.section = presetSection;
+            presetEntry.icon = commandPaletteIcon(action, takeoffSection);
+            presetEntry.keywords = QStringList{presetLabel, QStringLiteral("scale preset")}.join(QLatin1Char(' ')).toLower();
+            scaleGroup.children.append(presetEntry);
+            scaleGroupKeywords.append(presetLabel);
+        }
+        scaleGroup.keywords = scaleGroupKeywords.join(QLatin1Char(' ')).toLower();
+        if (!scaleGroup.children.isEmpty()) {
+            pageEntries.append(scaleGroup);
         }
 
         int copySourcePage = -1;
@@ -4691,9 +4986,9 @@ void Part::slotShowCommandPalette()
         if (!isCommandPaletteAction(action) || action == m_commandPalette) {
             continue;
         }
-        // The page context section above already lists the per-page scale
-        // commands; keep the regular list free of duplicates.
-        if (hasPageContext && (action->property("redbeamScalePresetAction").toBool() || action->objectName() == QLatin1String("redbeam_manual_calibration"))) {
+        // Scale presets only ever appear behind the "Set Scale…" drill-down;
+        // the page context section already lists the other per-page commands.
+        if (action->property("redbeamScalePresetAction").toBool() || (hasPageContext && action->objectName() == QLatin1String("redbeam_manual_calibration"))) {
             continue;
         }
 
@@ -4724,7 +5019,100 @@ void Part::slotShowCommandPalette()
         entry.section = documentSection;
     }
 
+    // Every application setting is reachable behind one drill-down entry:
+    // booleans toggle in place, choices drill one level deeper, and value or
+    // action settings jump to their row in the settings page. Root search
+    // descends into the group, so "smooth" still finds Smooth Scrolling.
+    CommandPaletteEntry settingsGroup;
+    settingsGroup.label = i18nc("@item:inlist command palette", "Change Setting…");
+    settingsGroup.section = i18nc("@title:group command palette", "Settings");
+    settingsGroup.icon = RedbeamIcons::icon(QStringLiteral("settings"));
+    settingsGroup.toolTip = i18n("Browse and change any application setting.");
+    if (RedbeamSettingsService *settingsService = RedbeamSettingsService::instance()) {
+        QHash<QString, QString> categoryTitles;
+        const QList<RedbeamSettingsCategory> serviceCategories = settingsService->categories();
+        for (const RedbeamSettingsCategory &category : serviceCategories) {
+            categoryTitles.insert(category.id, category.title);
+        }
+        QStringList groupKeywords{QStringLiteral("settings preferences options configure change setting")};
+        const QList<RedbeamSettingDescriptor> serviceDescriptors = settingsService->descriptors();
+        for (const RedbeamSettingDescriptor &descriptor : serviceDescriptors) {
+            const QString categoryTitle = categoryTitles.value(descriptor.categoryId, descriptor.categoryId);
+            const QString settingId = descriptor.id;
+            const QString categoryId = descriptor.categoryId;
+            const QString settingTitle = descriptor.title;
+            CommandPaletteEntry settingEntry;
+            settingEntry.section = categoryTitle;
+            settingEntry.icon = RedbeamIcons::icon(QStringLiteral("settings"));
+            settingEntry.toolTip = descriptor.description;
+            QStringList keywords{settingTitle, categoryTitle, settingId};
+            keywords += descriptor.searchAliases;
+
+            switch (descriptor.type) {
+            case RedbeamSettingType::Boolean: {
+                const bool currentValue = settingsService->value(settingId).toBool();
+                settingEntry.label = i18nc("@item:inlist command palette; %1 setting, %2 current state", "%1 — %2", settingTitle, currentValue ? i18n("On") : i18n("Off"));
+                keywords << QStringLiteral("toggle") << QStringLiteral("on") << QStringLiteral("off");
+                settingEntry.invoke = [this, settingId, settingTitle, currentValue]() {
+                    QString error;
+                    if (RedbeamSettingsService::instance()->setValue(settingId, !currentValue, &error)) {
+                        displayInfoMessage(i18n("%1 is now %2.", settingTitle, !currentValue ? i18n("on") : i18n("off")), KMessageWidget::Information, 2500);
+                    } else if (!error.isEmpty()) {
+                        displayInfoMessage(error, KMessageWidget::Error, 3500);
+                    }
+                };
+                break;
+            }
+            case RedbeamSettingType::Choice: {
+                const QString currentValue = settingsService->value(settingId).toString();
+                QString currentLabel;
+                for (const RedbeamSettingChoice &choice : descriptor.choices) {
+                    if (choice.value == currentValue) {
+                        currentLabel = choice.label;
+                    }
+                }
+                settingEntry.label = currentLabel.isEmpty() ? settingTitle : i18nc("@item:inlist command palette; %1 setting, %2 current choice", "%1 — %2", settingTitle, currentLabel);
+                for (const RedbeamSettingChoice &choice : descriptor.choices) {
+                    CommandPaletteEntry choiceEntry;
+                    choiceEntry.label = choice.value == currentValue ? i18nc("@item:inlist command palette current choice", "%1 ✓", choice.label) : choice.label;
+                    choiceEntry.section = settingTitle;
+                    choiceEntry.icon = settingEntry.icon;
+                    choiceEntry.keywords = QStringList{choice.label, settingTitle}.join(QLatin1Char(' ')).toLower();
+                    const QString choiceValue = choice.value;
+                    const QString choiceLabel = choice.label;
+                    choiceEntry.invoke = [this, settingId, settingTitle, choiceValue, choiceLabel]() {
+                        QString error;
+                        if (RedbeamSettingsService::instance()->setValue(settingId, choiceValue, &error)) {
+                            displayInfoMessage(i18n("%1 set to %2.", settingTitle, choiceLabel), KMessageWidget::Information, 2500);
+                        } else if (!error.isEmpty()) {
+                            displayInfoMessage(error, KMessageWidget::Error, 3500);
+                        }
+                    };
+                    settingEntry.children.append(choiceEntry);
+                    keywords << choice.label;
+                }
+                break;
+            }
+            default:
+                settingEntry.label = settingTitle + QStringLiteral("…");
+                settingEntry.invoke = [this, categoryId, settingId]() {
+                    openRedbeamSettingsRoute(categoryId, settingId);
+                };
+                break;
+            }
+
+            settingEntry.keywords = keywords.join(QLatin1Char(' ')).toLower();
+            settingsGroup.children.append(settingEntry);
+            groupKeywords << settingTitle;
+            groupKeywords += descriptor.searchAliases;
+        }
+        settingsGroup.keywords = groupKeywords.join(QLatin1Char(' ')).toLower();
+    }
+
     QList<CommandPaletteEntry> allEntries = std::move(pageEntries);
+    if (!settingsGroup.children.isEmpty()) {
+        allEntries.append(settingsGroup);
+    }
     allEntries += entries;
 
     QWidget *anchor = widget() ? widget()->window() : nullptr;

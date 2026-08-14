@@ -1658,6 +1658,10 @@ struct RedbeamComputedLayout {
     bool showConnectors = true;
     QString panelGranularity = QStringLiteral("full");
     QPainterPath rawScopeAreaPath;
+    // Union of the per-group install regions (areas minus cutouts). Unlike
+    // rawScopeAreaPath it excludes cutout voids, so overflow that lands in a
+    // cutout still counts as visible exterior overage.
+    QPainterPath installRegionPath;
     QList<RedbeamPanelCell> panelCells;
     QList<RedbeamBafflePiece> pieces;
     QList<RedbeamBafflePiece> railPieces;
@@ -1689,13 +1693,13 @@ static bool redbeamShouldShowOverflowSegment(const RedbeamComputedLayout &layout
     if (segment.length() <= 0.5) {
         return false;
     }
-    if (!layout.rawScopeAreaPath.isEmpty()) {
-        // Suppress overage that falls back inside any same-scope raw area. That covers
-        // cutout voids and adjacent same-scope areas, preventing random-looking internal
-        // tails/overlaps while still showing true exterior stock overage.
-        if (layout.rawScopeAreaPath.contains(segment.pointAt(0.5))) {
-            return false;
-        }
+    // Suppress overage only when it falls back inside the installable region
+    // (areas minus cutouts): tails into adjacent same-scope areas stay hidden,
+    // but stock that runs over a cutout void is real exterior overage the
+    // estimator needs to see.
+    const QPainterPath &insidePath = layout.installRegionPath.isEmpty() ? layout.rawScopeAreaPath : layout.installRegionPath;
+    if (!insidePath.isEmpty() && insidePath.contains(segment.pointAt(0.5))) {
+        return false;
     }
     return true;
 }
@@ -1708,7 +1712,12 @@ static QPainterPath redbeamPanelOverflowPath(const RedbeamComputedLayout &layout
     }
 
     QPainterPath overflowPath = consumedStockPath;
-    if (!layout.rawScopeAreaPath.isEmpty()) {
+    // Subtract the installable region (areas minus cutouts) rather than the
+    // raw area union: a panel overhanging into a cutout void is overflow the
+    // preview must show, not installed coverage.
+    if (!layout.installRegionPath.isEmpty()) {
+        overflowPath = overflowPath.subtracted(layout.installRegionPath);
+    } else if (!layout.rawScopeAreaPath.isEmpty()) {
         overflowPath = overflowPath.subtracted(layout.rawScopeAreaPath);
     } else if (!cell.clippedPath.isEmpty()) {
         overflowPath = overflowPath.subtracted(cell.clippedPath);
@@ -3227,6 +3236,7 @@ static bool redbeamComputeLayoutForScope(Okular::Document *document, const QStri
                         .arg(layoutGroups.size())
                         .arg(directionGroupDiagnostics.join(QStringLiteral(" | "))));
 
+    QPainterPath scopeInstallRegionPath;
     for (const LayoutGroup &group : std::as_const(layoutGroups)) {
         QPainterPath regionPath = group.rawAreaPath;
         for (const ScopedAnnotationRef &ref : cutoutRefs) {
@@ -3241,6 +3251,7 @@ static bool redbeamComputeLayoutForScope(Okular::Document *document, const QStri
         if (regionPath.isEmpty()) {
             continue;
         }
+        scopeInstallRegionPath = scopeInstallRegionPath.isEmpty() ? regionPath : scopeInstallRegionPath.united(regionPath);
 
         const QLineF directionLine = redbeamDirectionLineForTargetPage(document, *group.directionRef, pageWidth, pageHeight);
         if (directionLine.length() <= 0.0) {
@@ -3318,13 +3329,17 @@ static bool redbeamComputeLayoutForScope(Okular::Document *document, const QStri
     layout->perimeterTrimLengthFeet = perimeterTrimLengthFeet;
     layout->railLengthFeet = railLengthFeet;
     layout->railSpacingFeet = railSpacingFeet;
-    layout->showOverflowPreview = scope.parameters.value(QStringLiteral("showOverflowPreview")).toString() == QStringLiteral("true");
+    layout->showOverflowPreview = scope.parameters.value(QStringLiteral("showOverflowPreview")).toString() != QStringLiteral("false");
     layout->dimPageContent = RedbeamSettingsService::instance()->value(QStringLiteral("appearance.dimPageContent")).toBool();
-    layout->showJoiners = scope.parameters.value(QStringLiteral("showJoiners")).toString() != QStringLiteral("false") && productType != QStringLiteral("Panels") && productType != QStringLiteral("Planks");
-    layout->showEndCaps = scope.parameters.value(QStringLiteral("showEndCaps")).toString() != QStringLiteral("false") && productType != QStringLiteral("Panels") && productType != QStringLiteral("Planks");
-    layout->showConnectors = scope.parameters.value(QStringLiteral("showConnectors")).toString() != QStringLiteral("false") && productType != QStringLiteral("Panels") && productType != QStringLiteral("Planks");
+    // The stored parameters decide; per-type behavior lives in the creation
+    // defaults. Hard product gates here made the end-cap/joiner toggles
+    // unreachable no-ops for Panels and Planks.
+    layout->showJoiners = scope.parameters.value(QStringLiteral("showJoiners")).toString() != QStringLiteral("false");
+    layout->showEndCaps = scope.parameters.value(QStringLiteral("showEndCaps")).toString() != QStringLiteral("false");
+    layout->showConnectors = scope.parameters.value(QStringLiteral("showConnectors")).toString() != QStringLiteral("false");
     layout->panelGranularity = redbeamPanelGranularityForIndex(redbeamPanelGranularityIndex(panelGranularity));
     layout->rawScopeAreaPath = rawScopeAreaPath;
+    layout->installRegionPath = scopeInstallRegionPath;
     layout->panelCells = panelCells;
     layout->pieces = pieces;
     layout->railPieces = railPieces;
@@ -3850,7 +3865,9 @@ static QJsonObject redbeamDefaultScopeParametersForType(const QString &type)
     QJsonObject params;
     params[QStringLiteral("scopeColor")] = QStringLiteral("#2d9cdb");
     params[QStringLiteral("layoutPreviewActive")] = QStringLiteral("false");
-    params[QStringLiteral("showOverflowPreview")] = QStringLiteral("false");
+    // Overflow overage is core takeoff information; it defaults visible and
+    // the per-scope toggle can hide it.
+    params[QStringLiteral("showOverflowPreview")] = QStringLiteral("true");
     params[QStringLiteral("yieldGranularity")] = QStringLiteral("full");
     params[QStringLiteral("alignSeams")] = QStringLiteral("false");
 
@@ -3881,7 +3898,6 @@ static QJsonObject redbeamDefaultScopeParametersForType(const QString &type)
         params[QStringLiteral("perimeterTrimLengthUnit")] = QStringLiteral("ft");
         params[QStringLiteral("panelGranularity")] = QStringLiteral("full");
         params[QStringLiteral("alignSeams")] = QStringLiteral("true");
-        params[QStringLiteral("showOverflowPreview")] = QStringLiteral("false");
         params[QStringLiteral("showJoiners")] = QStringLiteral("false");
         params[QStringLiteral("showEndCaps")] = QStringLiteral("false");
         params[QStringLiteral("showConnectors")] = QStringLiteral("false");
@@ -6426,7 +6442,10 @@ void RedbeamScopePanel::bakeLayout()
     int bakedCount = 0;
     for (const RedbeamComputedLayout &computed : std::as_const(layouts)) {
     const auto addLineAnnotation = [&](const QLineF &segment, const QColor &color, double opacity, const QString &kindLabel, const QString &prefix) {
-        if (segment.length() <= 4.0) {
+        // Guard only against degenerate segments. The old 4 pt cutoff silently
+        // discarded every baked overflow piece at architectural scales, where
+        // a 1-2 ft overage is under 1.5 pt on the sheet.
+        if (segment.length() <= 0.75) {
             return;
         }
         auto *annotation = new Okular::LineAnnotation();
@@ -6890,6 +6909,11 @@ void RedbeamScopePanel::rerunActiveLayoutPreviews()
                         appendPanelSeam(piece.fullSegment.p1(), piece.fullSegment, edgeColor, 0.68);
                     } else {
                         appendLine(leadingOverflow, baseColor, overflowOpacity, lineWidth, false, physicalWidth);
+                        if (plankScope) {
+                            // A bare hairline read as "missing"; give plank
+                            // overflow the same body edges as installed runs.
+                            appendComponentEdges(leadingOverflow, edgeColor, 0.60, 1.15);
+                        }
                     }
                 }
                 if (redbeamShouldShowOverflowSegment(computed, trailingOverflow)) {
@@ -6898,6 +6922,9 @@ void RedbeamScopePanel::rerunActiveLayoutPreviews()
                         appendPanelSeam(piece.fullSegment.p2(), piece.fullSegment, edgeColor, 0.68);
                     } else {
                         appendLine(trailingOverflow, baseColor, overflowOpacity, lineWidth, false, physicalWidth);
+                        if (plankScope) {
+                            appendComponentEdges(trailingOverflow, edgeColor, 0.60, 1.15);
+                        }
                     }
                 }
             }
@@ -7114,16 +7141,16 @@ QWidget *RedbeamScopePanel::buildScopePage(const RedbeamScopeDefinition &scope)
     };
     addVisibilityToggle(i18n("Overflow"),
                         QStringLiteral("showOverflowPreview"),
-                        scope.parameters.value(QStringLiteral("showOverflowPreview")).toString() == QStringLiteral("true"),
+                        scope.parameters.value(QStringLiteral("showOverflowPreview")).toString() != QStringLiteral("false"),
                         isPanelScope ? i18n("Show clipped portions of the fixed rectangular panel grid outside the boundary using translucent dashed previews.")
                                      : i18n("Show outside-boundary overage for partial pieces using a translucent version of the same color."),
                         0,
                         0);
-    if (!isPanelScope && !isPlankScope) {
-        addVisibilityToggle(i18n("Joiners"), QStringLiteral("showJoiners"), scope.parameters.value(QStringLiteral("showJoiners")).toString() != QStringLiteral("false"), i18n("Show or hide joiner markers in the live layout preview."), 1, 0);
-        addVisibilityToggle(i18n("Caps"), QStringLiteral("showEndCaps"), scope.parameters.value(QStringLiteral("showEndCaps")).toString() != QStringLiteral("false"), i18n("Show or hide end-cap markers in the live layout preview."), 1, 1);
-        addVisibilityToggle(isCassetteScope ? i18n("Backing") : i18n("Connectors"), QStringLiteral("showConnectors"), scope.parameters.value(QStringLiteral("showConnectors")).toString() != QStringLiteral("false"), i18n("Show or hide connector/backing-rail markers in the live layout preview."), 2, 0);
-    }
+    // Every product type gets the marker toggles; the layout engine honors the
+    // stored parameters for all of them, only the creation defaults differ.
+    addVisibilityToggle(i18n("Joiners"), QStringLiteral("showJoiners"), scope.parameters.value(QStringLiteral("showJoiners")).toString() != QStringLiteral("false"), i18n("Show or hide joiner markers in the live layout preview."), 1, 0);
+    addVisibilityToggle(i18n("Caps"), QStringLiteral("showEndCaps"), scope.parameters.value(QStringLiteral("showEndCaps")).toString() != QStringLiteral("false"), i18n("Show or hide end-cap markers in the live layout preview."), 1, 1);
+    addVisibilityToggle(isCassetteScope ? i18n("Backing") : i18n("Connectors"), QStringLiteral("showConnectors"), scope.parameters.value(QStringLiteral("showConnectors")).toString() != QStringLiteral("false"), i18n("Show or hide connector/backing-rail markers in the live layout preview."), 2, 0);
     form->addRow(QString(), displayRow);
 
     if (!isPanelScope) {

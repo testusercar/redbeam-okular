@@ -226,6 +226,8 @@ private:
     QWidget *m_toolShelf = nullptr;
     QSpinBox *m_pageField = nullptr;
     QLabel *m_pageCountLabel = nullptr;
+    QToolButton *m_previousPageButton = nullptr;
+    QToolButton *m_nextPageButton = nullptr;
     QToolButton *m_scaleButton = nullptr;
     QMenu *m_scaleMenu = nullptr;
     QLabel *m_zoomLabel = nullptr;

@@ -120,6 +120,9 @@ public:
     void reparseConfig();
     void setRedbeamInputDeviceMode(const QString &mode);
     void setRedbeamReducedMotion(bool reduced);
+    /// True when the user scrolled within the last @p withinMs milliseconds;
+    /// background work uses this to stay off the UI thread while it matters.
+    bool redbeamUserScrolledRecently(int withinMs) const;
 
     KActionCollection *actionCollection() const;
     QAction *toggleFormsAction() const;

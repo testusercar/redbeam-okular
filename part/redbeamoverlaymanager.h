@@ -61,7 +61,9 @@ void setDocumentOverlay(const Okular::Document *document,
                         const QList<DotOverlay> &dots,
                         const QList<PolygonOverlay> &polygons = {},
                         const QList<const Okular::Page *> &dimmedPages = {});
-void paint(QPainter *painter, const Okular::Page *page, int scaledWidth, int scaledHeight, const QRect &scaledCrop);
+/// @p limits is the damaged rect in cropped-page paint coordinates; primitives
+/// outside it are culled. Pass a null rect to draw everything.
+void paint(QPainter *painter, const Okular::Page *page, int scaledWidth, int scaledHeight, const QRect &scaledCrop, const QRect &limits = QRect());
 }
 
 #endif

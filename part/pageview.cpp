@@ -84,6 +84,7 @@
 #include "gui/priorities.h"
 #include "okmenutitle.h"
 #include "pageviewannotator.h"
+#include "redbeamperflog.h"
 #include "pageviewmouseannotation.h"
 #include "pageviewutils.h"
 #include "toggleactionmenu.h"
@@ -234,6 +235,11 @@ public:
     // drag scroll
     QPoint dragScrollVector;
     QTimer dragScrollTimer;
+
+    // coalesces link-hover hit tests while the viewport is scrolling
+    QTimer scrollCursorUpdateTimer;
+    // stamps user scroll activity so idle-only background work can yield
+    QElapsedTimer lastScrollActivity;
 
     // left click depress
     QTimer leftClickTimer;
@@ -964,6 +970,11 @@ void PageView::reparseConfig()
     // We just update the viewport, this shouldn't be that bad
     // since it's just a repaint of pixmaps we already have
     viewport()->update();
+}
+
+bool PageView::redbeamUserScrolledRecently(int withinMs) const
+{
+    return d->lastScrollActivity.isValid() && d->lastScrollActivity.elapsed() < withinMs;
 }
 
 KActionCollection *PageView::actionCollection() const
@@ -1968,6 +1979,7 @@ bool PageView::nativeGestureEvent(QNativeGestureEvent *event)
 
 void PageView::paintEvent(QPaintEvent *pe)
 {
+    RB_PERF_SCOPE("pageview.paint", 8);
     const QPoint areaPos = contentAreaPosition();
     // create the rect into contents from the clipped screen rect
     QRect viewportRect = viewport()->rect();
@@ -3671,7 +3683,16 @@ void PageView::scrollContentsBy(int dx, int dy)
         viewport()->update(rect);
     }
 
-    updateCursor();
+    // The cursor shape only matters once the content stops moving under it;
+    // hit-testing object rects on every scroll tick made scrolling stutter.
+    d->lastScrollActivity.start();
+    if (!d->scrollCursorUpdateTimer.isSingleShot()) {
+        // first use: configure once (singleShot doubles as the init marker)
+        d->scrollCursorUpdateTimer.setSingleShot(true);
+        d->scrollCursorUpdateTimer.setInterval(120);
+        connect(&d->scrollCursorUpdateTimer, &QTimer::timeout, this, [this]() { updateCursor(); });
+    }
+    d->scrollCursorUpdateTimer.start();
 }
 // END widget events
 
@@ -5184,6 +5205,7 @@ static void slotRequestPreloadPixmap(PageView *pageView, const PageViewItem *i, 
 
 void PageView::slotRequestVisiblePixmaps(int newValue)
 {
+    RB_PERF_SCOPE("pageview.requestVisiblePixmaps", 4);
     // if requests are blocked (because raised by an unwanted event), exit
     if (d->blockPixmapsRequest) {
         return;

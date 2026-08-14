@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QHash>
 #include <QSettings>
 #include <QSizeF>
 #include <QStandardPaths>
@@ -223,8 +224,20 @@ QString calibrationSettingsPrefix(const QString &documentPath)
     if (normalizedPath.isEmpty()) {
         return QStringLiteral("Redbeam/PageCalibration/global");
     }
+    // Called on every calibration read, which happens per page crossing while
+    // scrolling; memoize the hash per document path (UI thread only).
+    static QHash<QString, QString> prefixCache;
+    const auto cached = prefixCache.constFind(normalizedPath);
+    if (cached != prefixCache.constEnd()) {
+        return *cached;
+    }
     const QString hash = QString::fromLatin1(QCryptographicHash::hash(normalizedPath.toUtf8(), QCryptographicHash::Sha1).toHex());
-    return QStringLiteral("Redbeam/PageCalibration/%1").arg(hash);
+    const QString prefix = QStringLiteral("Redbeam/PageCalibration/%1").arg(hash);
+    if (prefixCache.size() > 256) {
+        prefixCache.clear();
+    }
+    prefixCache.insert(normalizedPath, prefix);
+    return prefix;
 }
 
 QString calibrationPageSettingsKey(const QString &documentPath, int pageNumber)

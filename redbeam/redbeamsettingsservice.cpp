@@ -36,6 +36,7 @@ LegacyBinding legacyBinding(const QString &id)
         {QStringLiteral("appearance.scrollbars"), {QStringLiteral("okularpartrc"), QStringLiteral("PageView"), QStringLiteral("ShowScrollBars")}},
         {QStringLiteral("input.smoothScrolling"), {QStringLiteral("okularpartrc"), QStringLiteral("PageView"), QStringLiteral("SmoothScrolling")}},
         {QStringLiteral("input.continuousPages"), {QStringLiteral("okularpartrc"), QStringLiteral("PageView"), QStringLiteral("ViewContinuous")}},
+        {QStringLiteral("input.viewMode"), {QStringLiteral("okularpartrc"), QStringLiteral("PageView"), QStringLiteral("ViewMode")}},
         {QStringLiteral("input.defaultZoom"), {QStringLiteral("okularpartrc"), QStringLiteral("Zoom"), QStringLiteral("CustomZoomFactor")}},
         {QStringLiteral("input.pageOverlap"), {QStringLiteral("okularpartrc"), QStringLiteral("PageView"), QStringLiteral("ScrollOverlap")}},
         {QStringLiteral("input.linkThumbnails"), {QStringLiteral("okularpartrc"), QStringLiteral("Nav Panel"), QStringLiteral("SyncThumbnailsViewport")}},
@@ -156,6 +157,19 @@ void RedbeamSettingsService::buildRegistry()
         {QStringLiteral("input.deviceMode"), QStringLiteral("input"), QStringLiteral("Pointer"), QStringLiteral("Pointer input mode"), QStringLiteral("Tune gestures explicitly for a mouse or touchpad. New installations default to Mouse."), {QStringLiteral("trackpad"), QStringLiteral("touch pad"), QStringLiteral("mouse")}, RedbeamSettingType::Choice, QStringLiteral("mouse"), choices({{"mouse", "Mouse"}, {"touchpad", "Touchpad"}}), 0, 0, 1, false},
         booleanSetting("input.smoothScrolling", "input", "Navigation", "Smooth scrolling", "Animate document scrolling between positions.", true, {"scroll animation"}),
         booleanSetting("input.continuousPages", "input", "Navigation", "Continuous-page mode", "Lay drawing pages out in one continuously scrollable document.", true, {"continuous view", "page mode"}),
+        {QStringLiteral("input.viewMode"),
+         QStringLiteral("input"),
+         QStringLiteral("Navigation"),
+         QStringLiteral("Page layout"),
+         QStringLiteral("Show one page at a time or lay out multiple pages. Single page keeps fewer pages loaded on large drawing sets."),
+         {QStringLiteral("single page"), QStringLiteral("facing"), QStringLiteral("overview"), QStringLiteral("view mode")},
+         RedbeamSettingType::Choice,
+         QStringLiteral("single"),
+         choices({{"single", "Single page"}, {"facing", "Facing pages"}, {"facingFirst", "Facing pages, centered first"}, {"overview", "Overview grid"}}),
+         0,
+         0,
+         1,
+         false},
         {QStringLiteral("input.defaultZoom"), QStringLiteral("input"), QStringLiteral("Navigation"), QStringLiteral("Default zoom"), QStringLiteral("Default zoom percentage used when a document does not have saved view state."), {QStringLiteral("magnification"), QStringLiteral("scale")}, RedbeamSettingType::Integer, 100, {}, 10, 500, 5, false},
         {QStringLiteral("input.pageOverlap"), QStringLiteral("input"), QStringLiteral("Navigation"), QStringLiteral("Page overlap"), QStringLiteral("Percentage of the previous view retained when moving by a screenful."), {QStringLiteral("scroll overlap")}, RedbeamSettingType::Integer, 10, {}, 0, 50, 1, false},
         booleanSetting("input.linkThumbnails", "input", "Navigation", "Link thumbnails to the current page", "Keep the thumbnail strip aligned with the page visible on the canvas.", true, {"thumbnail sync", "page linking"}),
@@ -544,6 +558,13 @@ void RedbeamSettingsService::mirrorLegacyValue(const QString &settingId, const Q
     } else if (settingId == QLatin1String("advanced.printScaling")) {
         const QString text = value.toString();
         legacy = text == QLatin1String("fitPrintable") ? 0 : text == QLatin1String("fitPage") ? 1 : 2;
+    } else if (settingId == QLatin1String("input.viewMode")) {
+        // Okular stores the ViewMode enum by name.
+        const QString text = value.toString();
+        legacy = text == QLatin1String("facing")            ? QStringLiteral("Facing")
+                 : text == QLatin1String("facingFirst")     ? QStringLiteral("FacingFirstCentered")
+                 : text == QLatin1String("overview")        ? QStringLiteral("Summary")
+                                                            : QStringLiteral("Single");
     }
     group.writeEntry(binding.key, legacy);
     config->sync();

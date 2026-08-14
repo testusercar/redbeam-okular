@@ -87,7 +87,7 @@ void setDocumentOverlay(const Okular::Document *document, const QList<LineOverla
     }
 }
 
-void paint(QPainter *painter, const Okular::Page *page, int scaledWidth, int scaledHeight, const QRect &scaledCrop)
+void paint(QPainter *painter, const Okular::Page *page, int scaledWidth, int scaledHeight, const QRect &scaledCrop, const QRect &limits)
 {
     if (!painter || !page || !s_pageOverlays.exists()) {
         return;
@@ -108,12 +108,21 @@ void paint(QPainter *painter, const Okular::Page *page, int scaledWidth, int sca
         painter->drawRect(QRectF(0, 0, scaledCrop.width(), scaledCrop.height()));
     }
 
+    // A markup-heavy page carries thousands of overlay primitives while the
+    // paint runs once per damaged rect; cull everything outside the damaged
+    // rect so panning only pays for what the rect actually shows.
+    const bool hasClip = limits.isValid() && !limits.isNull();
+    const QRectF clipBounds = hasClip ? QRectF(limits).adjusted(-32, -32, 32, 32) : QRectF();
+
     painter->setCompositionMode(QPainter::CompositionMode_SourceOver);
     for (const PolygonOverlay &polygon : it->polygons) {
         QPolygonF scaledPolygon;
         scaledPolygon.reserve(polygon.normalizedPolygon.size());
         for (const QPointF &point : polygon.normalizedPolygon) {
             scaledPolygon << QPointF(point.x() * scaledWidth - scaledCrop.left(), point.y() * scaledHeight - scaledCrop.top());
+        }
+        if (hasClip && !clipBounds.intersects(scaledPolygon.boundingRect())) {
+            continue;
         }
         QColor fill = polygon.fillColor.isValid() ? polygon.fillColor : QColor(QStringLiteral("#2d9cdb"));
         fill.setAlphaF(qBound<qreal>(0.0, polygon.fillOpacity, 1.0));
@@ -130,6 +139,11 @@ void paint(QPainter *painter, const Okular::Page *page, int scaledWidth, int sca
 
     painter->setCompositionMode(QPainter::CompositionMode_Multiply);
     for (const LineOverlay &line : it->lines) {
+        const QPointF start(line.normalizedSegment.x1() * scaledWidth - scaledCrop.left(), line.normalizedSegment.y1() * scaledHeight - scaledCrop.top());
+        const QPointF end(line.normalizedSegment.x2() * scaledWidth - scaledCrop.left(), line.normalizedSegment.y2() * scaledHeight - scaledCrop.top());
+        if (hasClip && !clipBounds.intersects(QRectF(start, end).normalized().adjusted(-8, -8, 8, 8))) {
+            continue;
+        }
         QColor color = line.color.isValid() ? line.color : QColor(QStringLiteral("#00a651"));
         color.setAlphaF(qBound<qreal>(0.0, line.opacity, 1.0));
         qreal widthPixels = line.width;
@@ -144,19 +158,28 @@ void paint(QPainter *painter, const Okular::Page *page, int scaledWidth, int sca
         }
         painter->setPen(pen);
         painter->setBrush(Qt::NoBrush);
-        painter->drawLine(QPointF(line.normalizedSegment.x1() * scaledWidth - scaledCrop.left(), line.normalizedSegment.y1() * scaledHeight - scaledCrop.top()),
-                          QPointF(line.normalizedSegment.x2() * scaledWidth - scaledCrop.left(), line.normalizedSegment.y2() * scaledHeight - scaledCrop.top()));
+        painter->drawLine(start, end);
     }
 
     painter->setCompositionMode(QPainter::CompositionMode_SourceOver);
-    painter->setPen(Qt::NoPen);
     for (const DotOverlay &dot : it->dots) {
+        const QPointF center(dot.normalizedCenter.x() * scaledWidth - scaledCrop.left(), dot.normalizedCenter.y() * scaledHeight - scaledCrop.top());
+        if (hasClip && !clipBounds.contains(center)) {
+            continue;
+        }
         QColor color = dot.color.isValid() ? dot.color : QColor(QStringLiteral("#ff2a2a"));
         color.setAlphaF(qBound<qreal>(0.0, dot.opacity, 1.0));
+        // End caps, joiners, and connectors must stay visible at every zoom:
+        // the radius scales with the rendered page the same way line widths
+        // do. The old cap at 1.0 left a <=2 px dot that the zoom-scaled piece
+        // line swallowed entirely.
+        const qreal zoomScale = qBound<qreal>(0.5, qMin(scaledWidth, scaledHeight) / 1800.0, 6.0);
+        const qreal r = qMax<qreal>(2.0, dot.radiusPixels * zoomScale);
+        // A contrast ring keeps the dot readable over a same-hue piece line.
+        QColor ring = color.lightness() < 140 ? QColor(Qt::white) : QColor(Qt::black);
+        ring.setAlphaF(qBound<qreal>(0.0, dot.opacity * 0.9, 1.0));
+        painter->setPen(QPen(ring, qMax<qreal>(1.0, r * 0.3)));
         painter->setBrush(color);
-        const QPointF center(dot.normalizedCenter.x() * scaledWidth - scaledCrop.left(), dot.normalizedCenter.y() * scaledHeight - scaledCrop.top());
-        const qreal zoomScale = qBound<qreal>(0.35, qMin<qreal>(1.0, qMin(scaledWidth, scaledHeight) / 1800.0), 1.0);
-        const qreal r = qMax<qreal>(1.0, dot.radiusPixels * zoomScale);
         switch (dot.shape) {
         case DotShape::Square:
             painter->drawRect(QRectF(center.x() - r, center.y() - r, r * 2.0, r * 2.0));

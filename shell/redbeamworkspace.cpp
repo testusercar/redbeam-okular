@@ -441,7 +441,7 @@ QJsonObject defaultScopeSpecifications(const QString &scopeType)
     QJsonObject specifications{
         {QStringLiteral("scopeColor"), QStringLiteral("#4C8DFF")},
         {QStringLiteral("layoutPreviewActive"), QStringLiteral("false")},
-        {QStringLiteral("showOverflowPreview"), QStringLiteral("false")},
+        {QStringLiteral("showOverflowPreview"), QStringLiteral("true")},
         {QStringLiteral("yieldGranularity"), QStringLiteral("full")},
         {QStringLiteral("alignSeams"), QStringLiteral("false")},
         {QStringLiteral("profileWidthInches"), QString()},
@@ -622,9 +622,11 @@ void fitDetailList(QListWidget *list, int maximumHeight)
     for (int row = 0; row < list->count(); ++row) {
         contentHeight += list->sizeHintForRow(row);
     }
+    // Sections keep a stable, bounded height: fit the content up to the cap,
+    // then let the list scroll internally instead of growing the section and
+    // starving its siblings out of the panel.
     list->setFixedHeight(qMin(maximumHeight, contentHeight + 1));
-    // Long takeoffs routinely exceed the capped height; keep the overflow reachable.
-    list->setVerticalScrollBarPolicy(contentHeight + 1 > maximumHeight ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
+    list->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 }
 
 void prepareNamedInputDialog(QInputDialog *dialog, QWidget *parent, const QString &dialogName)
@@ -1997,13 +1999,16 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
     documentControls->setContentsMargins(6, 0, 0, 0);
     documentControls->setSpacing(2);
     addRailDivider(documentControls, m_documentControls);
-    QToolButton *previousPage = RedbeamDesign::iconButton(QStringLiteral("arrow-left"), i18n("Previous page"), m_documentControls);
-    previousPage->setProperty("scopeTool", true);
-    previousPage->setFixedSize(28, 28);
-    connect(previousPage, &QToolButton::clicked, this, [this] {
-        if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("previous_page"))) action->trigger();
+    // KStandardAction::prior/next register under "go_previous"/"go_next"; the
+    // "previous_page"/"next_page" names never existed, so the lookup silently
+    // returned nullptr and both buttons did nothing.
+    m_previousPageButton = RedbeamDesign::iconButton(QStringLiteral("arrow-left"), i18n("Previous page"), m_documentControls);
+    m_previousPageButton->setProperty("scopeTool", true);
+    m_previousPageButton->setFixedSize(28, 28);
+    connect(m_previousPageButton, &QToolButton::clicked, this, [this] {
+        if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("go_previous"))) action->trigger();
     });
-    documentControls->addWidget(previousPage);
+    documentControls->addWidget(m_previousPageButton);
     m_pageField = new QSpinBox(m_documentControls);
     m_pageField->setFont(redbeamMonoFont());
     m_pageField->setObjectName(QStringLiteral("redbeamBottomPageField"));
@@ -2021,13 +2026,13 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
     m_pageCountLabel->setObjectName(QStringLiteral("redbeamBottomPageCount"));
     m_pageCountLabel->setProperty("secondary", true);
     documentControls->addWidget(m_pageCountLabel);
-    QToolButton *nextPage = RedbeamDesign::iconButton(QStringLiteral("arrow-right"), i18n("Next page"), m_documentControls);
-    nextPage->setProperty("scopeTool", true);
-    nextPage->setFixedSize(28, 28);
-    connect(nextPage, &QToolButton::clicked, this, [this] {
-        if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("next_page"))) action->trigger();
+    m_nextPageButton = RedbeamDesign::iconButton(QStringLiteral("arrow-right"), i18n("Next page"), m_documentControls);
+    m_nextPageButton->setProperty("scopeTool", true);
+    m_nextPageButton->setFixedSize(28, 28);
+    connect(m_nextPageButton, &QToolButton::clicked, this, [this] {
+        if (m_part) if (QAction *action = m_part->actionCollection()->action(QStringLiteral("go_next"))) action->trigger();
     });
-    documentControls->addWidget(nextPage);
+    documentControls->addWidget(m_nextPageButton);
     floating->addWidget(m_documentControls);
 
     m_scaleControls = new QWidget(m_floatingControls);
@@ -2049,8 +2054,15 @@ RedbeamScopeDock::RedbeamScopeDock(QWidget *parent)
         if (!m_part) return;
         if (QAction *manual = m_part->actionCollection()->action(QStringLiteral("redbeam_manual_calibration"))) {
             m_scaleMenu->addAction(manual);
-            m_scaleMenu->addSeparator();
         }
+        // Part keeps this action's text and enabled state in sync with the
+        // current sheet, so the row reads e.g. "Apply Scale to All A-1 Sheets
+        // (12)" and greys out when the page is uncalibrated or alone.
+        QMetaObject::invokeMethod(m_part, "updateRedbeamScaleSeriesAction");
+        if (QAction *series = m_part->actionCollection()->action(QStringLiteral("redbeam_apply_scale_series"))) {
+            m_scaleMenu->addAction(series);
+        }
+        m_scaleMenu->addSeparator();
         m_scaleMenu->addSection(i18n("Page scale presets"));
         for (QAction *action : m_part->actionCollection()->actions()) {
             if (action->property("redbeamScalePresetAction").toBool()) m_scaleMenu->addAction(action);
@@ -2531,6 +2543,8 @@ void RedbeamScopeDock::refreshDocumentControls()
     m_pageField->setMaximum(qMax(1u, pages));
     if (!m_pageField->hasFocus()) m_pageField->setValue(qMax(1u, currentPage));
     m_pageCountLabel->setText(i18n("of %1", pages));
+    if (m_previousPageButton) m_previousPageButton->setEnabled(hasDocument && currentPage > 1);
+    if (m_nextPageButton) m_nextPageButton->setEnabled(hasDocument && currentPage < pages);
 
     double feetPerPdfPoint = 0.0;
     if (hasDocument) {
@@ -2767,12 +2781,22 @@ RedbeamRightWorkspace::RedbeamRightWorkspace(QWidget *parent)
     reviewDetail->setProperty("secondary", true);
     reviewDetail->setWordWrap(true);
     reviewDetail->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    reviewDetail->hide();
-    reviewLayout->addWidget(reviewDetail);
-    connect(m_reviewList, &QListWidget::currentItemChanged, this, [reviewDetail](QListWidgetItem *item, QListWidgetItem *) {
+    // The per-command detail grows one line per proposed command; keep it in a
+    // bounded scroll viewport so long proposals cannot squeeze the estimate
+    // list out of the panel.
+    auto *reviewDetailScroll = new QScrollArea(reviewSection);
+    reviewDetailScroll->setObjectName(QStringLiteral("redbeamReviewDetailScroll"));
+    reviewDetailScroll->setWidgetResizable(true);
+    reviewDetailScroll->setFrameShape(QFrame::NoFrame);
+    reviewDetailScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    reviewDetailScroll->setMaximumHeight(150);
+    reviewDetailScroll->setWidget(reviewDetail);
+    reviewDetailScroll->hide();
+    reviewLayout->addWidget(reviewDetailScroll);
+    connect(m_reviewList, &QListWidget::currentItemChanged, this, [reviewDetail, reviewDetailScroll](QListWidgetItem *item, QListWidgetItem *) {
         const QString detail = item ? item->data(Qt::UserRole + 6).toString() : QString();
         reviewDetail->setText(detail);
-        reviewDetail->setVisible(!detail.isEmpty());
+        reviewDetailScroll->setVisible(!detail.isEmpty());
     });
     auto *reviewActions = new QHBoxLayout;
     reviewActions->setContentsMargins(0, 0, 0, 0);
@@ -3708,7 +3732,7 @@ void RedbeamRightWorkspace::refreshEstimateScope()
         }
     }
     if (!quantitiesAdded) addInactiveListItem(m_scopeQuantityList, i18n("No quantities have been calculated"));
-    fitDetailList(m_scopeQuantityList, 720);
+    fitDetailList(m_scopeQuantityList, 260);
 
     m_scopeMarkupData = result.data.value(QStringLiteral("markups")).toArray();
     rebuildScopeMarkupList();
@@ -4100,14 +4124,13 @@ void RedbeamRightWorkspace::rebuildScopeDefinitionEditor(const QJsonObject &scop
         addSwitch(i18n("Align seams"), QStringLiteral("alignSeams"));
     }
 
-    addSwitch(i18n("Show overflow preview"), QStringLiteral("showOverflowPreview"));
-    if (scopeType == QLatin1String("baffle") || scopeType == QLatin1String("baffle_cassette") || scopeType == QLatin1String("custom_assembly")) {
-        addSwitch(i18n("Show joiners"), QStringLiteral("showJoiners"), true);
-        addSwitch(i18n("Show end caps"), QStringLiteral("showEndCaps"), scopeType != QLatin1String("baffle_cassette"));
-        addSwitch(scopeType == QLatin1String("baffle_cassette") ? i18n("Show backing rails") : i18n("Show connectors"),
-                  QStringLiteral("showConnectors"),
-                  true);
-    }
+    addSwitch(i18n("Show overflow preview"), QStringLiteral("showOverflowPreview"), true);
+    // Marker toggles apply to every product type; only their defaults differ.
+    addSwitch(i18n("Show joiners"), QStringLiteral("showJoiners"), scopeType == QLatin1String("baffle") || scopeType == QLatin1String("baffle_cassette") || scopeType == QLatin1String("custom_assembly"));
+    addSwitch(i18n("Show end caps"), QStringLiteral("showEndCaps"), scopeType == QLatin1String("baffle") || scopeType == QLatin1String("custom_assembly"));
+    addSwitch(scopeType == QLatin1String("baffle_cassette") ? i18n("Show backing rails") : i18n("Show connectors"),
+              QStringLiteral("showConnectors"),
+              scopeType == QLatin1String("baffle") || scopeType == QLatin1String("baffle_cassette") || scopeType == QLatin1String("custom_assembly"));
 }
 
 void RedbeamRightWorkspace::rebuildScopeMarkupList()
@@ -4116,7 +4139,7 @@ void RedbeamRightWorkspace::rebuildScopeMarkupList()
     m_scopeMarkupList->clear();
     if (m_scopeMarkupData.isEmpty()) {
         addInactiveListItem(m_scopeMarkupList, i18n("No markups assigned to this scope"));
-        fitDetailList(m_scopeMarkupList, 1080);
+        fitDetailList(m_scopeMarkupList, 320);
         return;
     }
 
@@ -4243,7 +4266,7 @@ void RedbeamRightWorkspace::rebuildScopeMarkupList()
             m_scopeMarkupList->setItemWidget(item, row);
         }
     }
-    fitDetailList(m_scopeMarkupList, 1080);
+    fitDetailList(m_scopeMarkupList, 320);
 }
 
 void RedbeamRightWorkspace::showEstimateList()
@@ -4456,7 +4479,7 @@ void RedbeamRightWorkspace::refreshArtifacts()
         ++visibleCount;
     }
     if (visibleCount == 0) addInactiveListItem(m_artifactList, i18n("No outputs created for this scope"));
-    fitDetailList(m_artifactList, 420);
+    fitDetailList(m_artifactList, 200);
 }
 
 void RedbeamRightWorkspace::refreshReviews()
@@ -4519,6 +4542,7 @@ void RedbeamRightWorkspace::refreshReviews()
         item->setData(Qt::UserRole + 4, QStringLiteral("legacy_import"));
         item->setData(Qt::UserRole + 5, QString::fromUtf8(QJsonDocument(details).toJson(QJsonDocument::Indented)));
     }
+    fitDetailList(m_reviewList, 190);
     if (QWidget *section = m_reviewList->parentWidget()) {
         section->setVisible(m_reviewList->count() > 0);
     }

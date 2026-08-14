@@ -469,6 +469,14 @@ private:
     QString m_redbeamTextIndexJobId;
     int m_redbeamTextIndexTotal = 0;
     bool m_redbeamPageSyncRetryPending = false;
+    // pageNumber -> (pageId, feetPerPdfPoint); avoids a whole-document SQL
+    // query on every page crossing while scrolling
+    mutable QHash<int, QPair<QString, double>> m_redbeamPageCalibrationCache;
+    mutable bool m_redbeamPageCalibrationCacheValid = false;
+    // sheet series code -> page count; page labels are fixed for the life of
+    // the open document, so the whole-document scan runs once
+    mutable QHash<QString, int> m_redbeamSheetSeriesCounts;
+    mutable bool m_redbeamSheetSeriesCountsValid = false;
 
     // document watcher (and reloader) variables
     KDirWatch *m_watcher;
@@ -585,6 +593,12 @@ private Q_SLOTS:
     void slotRedbeamScalePresetSelected(int index);
     void slotRedbeamApplyScaleToSeries();
     void updateRedbeamScalePresetCombo();
+    void updateRedbeamScaleSeriesAction();
+
+private:
+    int redbeamSheetSeriesPageCount(const QString &series) const;
+
+private Q_SLOTS:
     void slotHandleActivatedSourceReference(const QString &absFileName, int line, int col, bool *handled);
 };
 

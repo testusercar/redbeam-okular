@@ -34,6 +34,7 @@
 #include "settings.h"
 #include "settings_core.h"
 #include "part/redbeamoverlaymanager.h"
+#include "part/redbeamperflog.h"
 
 Q_GLOBAL_STATIC_WITH_ARGS(QPixmap, busyPixmap, (QIcon::fromTheme(QLatin1String("okular")).pixmap(48)))
 
@@ -52,27 +53,63 @@ static bool redbeamAnnotationContentsMatch(const Okular::Annotation *annotation,
     return annotation && annotation->contents().contains(QStringLiteral("Redbeam"), Qt::CaseInsensitive) && annotation->contents().contains(needle, Qt::CaseInsensitive);
 }
 
-static bool redbeamIsCutoutAnnotation(const Okular::Annotation *annotation)
+// Mask classification is queried many times per annotation per paint; the
+// case-insensitive contents scans made it one of the hottest spots in the
+// paint profile. A markup's class never changes once named, so memoize by
+// uniqueName (paint runs on the UI thread only).
+enum RedbeamMaskClassBits : quint8 {
+    RedbeamMaskClassArea = 1u << 0,
+    RedbeamMaskClassCutout = 1u << 1,
+};
+
+static quint8 redbeamComputeMaskClass(const Okular::Annotation *annotation)
+{
+    const QString uniqueName = annotation->uniqueName();
+    quint8 result = 0;
+    if (uniqueName.startsWith(QStringLiteral("redbeam-area-")) || redbeamAnnotationContentsMatch(annotation, QStringLiteral("Area"))) {
+        result |= RedbeamMaskClassArea;
+    }
+    if (uniqueName.startsWith(QStringLiteral("redbeam-cutout-")) || redbeamAnnotationContentsMatch(annotation, QStringLiteral("Cutout"))) {
+        result |= RedbeamMaskClassCutout;
+    }
+    return result;
+}
+
+static quint8 redbeamMaskClass(const Okular::Annotation *annotation)
 {
     if (!annotation) {
-        return false;
+        return 0;
     }
     const QString uniqueName = annotation->uniqueName();
-    return uniqueName.startsWith(QStringLiteral("redbeam-cutout-")) || redbeamAnnotationContentsMatch(annotation, QStringLiteral("Cutout"));
+    if (uniqueName.isEmpty()) {
+        return redbeamComputeMaskClass(annotation);
+    }
+    static QHash<QString, quint8> cache;
+    const auto cached = cache.constFind(uniqueName);
+    if (cached != cache.constEnd()) {
+        return *cached;
+    }
+    const quint8 result = redbeamComputeMaskClass(annotation);
+    if (cache.size() > 8192) {
+        cache.clear();
+    }
+    cache.insert(uniqueName, result);
+    return result;
+}
+
+static bool redbeamIsCutoutAnnotation(const Okular::Annotation *annotation)
+{
+    return redbeamMaskClass(annotation) & RedbeamMaskClassCutout;
 }
 
 static bool redbeamIsAreaMaskAnnotation(const Okular::Annotation *annotation)
 {
-    if (!annotation) {
-        return false;
-    }
-    const QString uniqueName = annotation->uniqueName();
-    return uniqueName.startsWith(QStringLiteral("redbeam-area-")) || redbeamAnnotationContentsMatch(annotation, QStringLiteral("Area"));
+    return redbeamMaskClass(annotation) & RedbeamMaskClassArea;
 }
 
 static bool redbeamIsMaskAnnotation(const Okular::Annotation *annotation)
 {
-    return redbeamIsAreaMaskAnnotation(annotation) || redbeamIsCutoutAnnotation(annotation);
+    return redbeamMaskClass(annotation) != 0;
 }
 
 static QPainterPath redbeamAnnotationPath(const Okular::Annotation *annotation, int scaledWidth, int scaledHeight, const QRect &scaledCrop)
@@ -254,6 +291,99 @@ static QList<Okular::Annotation *> redbeamCombinedAnnotations(const QList<Okular
     return annotations;
 }
 
+// Geometry caching for the markup mask painting. Paths and the boolean ops
+// (cutout union, per-area subtraction) are stable for a given zoom, crop, and
+// annotation set, but the paint runs once per damaged rect — on a page with
+// dozens of markups the rebuild cost dominated the whole paint. All of this
+// runs on the UI thread only.
+struct RedbeamPathCacheEntry {
+    int scaledWidth = 0;
+    int scaledHeight = 0;
+    QRect scaledCrop;
+    Okular::NormalizedRect boundary;
+    QPainterPath path;
+};
+
+static bool redbeamSameNormalizedBoundary(const Okular::NormalizedRect &a, const Okular::NormalizedRect &b)
+{
+    return qAbs(a.left - b.left) < 1e-9 && qAbs(a.top - b.top) < 1e-9 && qAbs(a.right - b.right) < 1e-9 && qAbs(a.bottom - b.bottom) < 1e-9;
+}
+
+static QPainterPath redbeamCachedAnnotationPath(const Okular::Annotation *annotation, int scaledWidth, int scaledHeight, const QRect &scaledCrop)
+{
+    if (!annotation || annotation->uniqueName().isEmpty()) {
+        return redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+    }
+    static QHash<QString, RedbeamPathCacheEntry> cache;
+    const QString uniqueName = annotation->uniqueName();
+    const Okular::NormalizedRect boundary = annotation->transformedBoundingRectangle();
+    const auto cached = cache.constFind(uniqueName);
+    if (cached != cache.constEnd() && cached->scaledWidth == scaledWidth && cached->scaledHeight == scaledHeight && cached->scaledCrop == scaledCrop && redbeamSameNormalizedBoundary(cached->boundary, boundary)) {
+        return cached->path;
+    }
+    if (cache.size() > 4096) {
+        cache.clear();
+    }
+    const RedbeamPathCacheEntry entry{scaledWidth, scaledHeight, scaledCrop, boundary, redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop)};
+    cache.insert(uniqueName, entry);
+    return entry.path;
+}
+
+struct RedbeamMaskGeometryCache {
+    QString signature;
+    QPainterPath cutoutUnion;
+    QHash<QString, QPainterPath> visibleAreaByName;
+};
+
+static QString redbeamMaskSignature(const QList<Okular::Annotation *> &annotations, int scaledWidth, int scaledHeight, const QRect &scaledCrop)
+{
+    QString signature;
+    signature.reserve(64 + annotations.size() * 64);
+    signature += QString::number(scaledWidth);
+    signature += QLatin1Char('x');
+    signature += QString::number(scaledHeight);
+    signature += QLatin1Char('@');
+    signature += QString::number(scaledCrop.x()) + QLatin1Char(',') + QString::number(scaledCrop.y()) + QLatin1Char(',') + QString::number(scaledCrop.width()) + QLatin1Char(',') + QString::number(scaledCrop.height());
+    for (const Okular::Annotation *annotation : annotations) {
+        if (!redbeamIsMaskAnnotation(annotation)) {
+            continue;
+        }
+        const Okular::NormalizedRect boundary = annotation->transformedBoundingRectangle();
+        signature += QLatin1Char('|');
+        signature += annotation->uniqueName();
+        signature += QString::number(boundary.left, 'g', 9) + QLatin1Char(':') + QString::number(boundary.top, 'g', 9) + QLatin1Char(':') + QString::number(boundary.right, 'g', 9) + QLatin1Char(':') + QString::number(boundary.bottom, 'g', 9);
+    }
+    return signature;
+}
+
+static RedbeamMaskGeometryCache &redbeamMaskGeometry(const QList<Okular::Annotation *> &annotations, int scaledWidth, int scaledHeight, const QRect &scaledCrop)
+{
+    static RedbeamMaskGeometryCache cache;
+    const QString signature = redbeamMaskSignature(annotations, scaledWidth, scaledHeight, scaledCrop);
+    if (cache.signature == signature) {
+        return cache;
+    }
+    cache.signature = signature;
+    cache.cutoutUnion = QPainterPath();
+    cache.visibleAreaByName.clear();
+    for (const Okular::Annotation *annotation : annotations) {
+        if (redbeamIsCutoutAnnotation(annotation)) {
+            cache.cutoutUnion = cache.cutoutUnion.united(redbeamCachedAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop));
+        }
+    }
+    for (const Okular::Annotation *annotation : annotations) {
+        if (!redbeamIsAreaMaskAnnotation(annotation)) {
+            continue;
+        }
+        const QPainterPath areaPath = redbeamCachedAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        if (areaPath.isEmpty()) {
+            continue;
+        }
+        cache.visibleAreaByName.insert(annotation->uniqueName(), cache.cutoutUnion.isEmpty() ? areaPath : areaPath.subtracted(cache.cutoutUnion));
+    }
+    return cache;
+}
+
 static void redbeamDrawMaskAnnotations(QPainter *painter,
                                        const QList<Okular::Annotation *> &bufferedAnnotations,
                                        const QList<Okular::Annotation *> &unbufferedAnnotations,
@@ -266,13 +396,7 @@ static void redbeamDrawMaskAnnotations(QPainter *painter,
     }
 
     QList<Okular::Annotation *> annotations = redbeamCombinedAnnotations(bufferedAnnotations, unbufferedAnnotations);
-
-    QPainterPath cutoutPath;
-    for (const auto *annotation : std::as_const(annotations)) {
-        if (redbeamIsCutoutAnnotation(annotation)) {
-            cutoutPath = cutoutPath.united(redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop));
-        }
-    }
+    const RedbeamMaskGeometryCache &geometry = redbeamMaskGeometry(annotations, scaledWidth, scaledHeight, scaledCrop);
 
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing);
@@ -281,11 +405,11 @@ static void redbeamDrawMaskAnnotations(QPainter *painter,
         if (!redbeamIsAreaMaskAnnotation(annotation)) {
             continue;
         }
-        const QPainterPath areaPath = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        const QPainterPath areaPath = redbeamCachedAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
         if (areaPath.isEmpty()) {
             continue;
         }
-        const QPainterPath visibleArea = cutoutPath.isEmpty() ? areaPath : areaPath.subtracted(cutoutPath);
+        const QPainterPath visibleArea = geometry.visibleAreaByName.value(annotation->uniqueName(), areaPath);
         painter->setPen(QPen(annotation->style().color().isValid() ? annotation->style().color() : QColor(QStringLiteral("#007eee")), 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter->setBrush(redbeamMaskFillColor(annotation));
         painter->drawPath(visibleArea);
@@ -297,7 +421,7 @@ static void redbeamDrawMaskAnnotations(QPainter *painter,
         if (!redbeamIsCutoutAnnotation(annotation)) {
             continue;
         }
-        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        const QPainterPath path = redbeamCachedAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
         if (path.isEmpty()) {
             continue;
         }
@@ -310,15 +434,9 @@ static void redbeamDrawMaskAnnotations(QPainter *painter,
         painter->drawPath(path);
     }
 
-    QList<QRectF> placedLabelBoxes;
-    for (const auto *annotation : std::as_const(annotations)) {
-        const QString label = redbeamAnnotationMeasurementLabel(annotation);
-        if (label.isEmpty()) {
-            continue;
-        }
-        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
-        redbeamDrawMeasurementLabel(painter, path, label, &placedLabelBoxes);
-    }
+    // Measurement labels are drawn once, by redbeamDrawMaskAnnotationOutlines,
+    // which runs after the layout overlays; drawing them here as well doubled
+    // the font-metrics and collision work for pixels the second pass repaints.
 
     painter->restore();
 }
@@ -342,7 +460,7 @@ static void redbeamDrawMaskAnnotationOutlines(QPainter *painter,
         if (!redbeamIsAreaMaskAnnotation(annotation)) {
             continue;
         }
-        const QPainterPath areaPath = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        const QPainterPath areaPath = redbeamCachedAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
         if (areaPath.isEmpty()) {
             continue;
         }
@@ -357,7 +475,7 @@ static void redbeamDrawMaskAnnotationOutlines(QPainter *painter,
         if (!redbeamIsCutoutAnnotation(annotation)) {
             continue;
         }
-        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        const QPainterPath path = redbeamCachedAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
         if (path.isEmpty()) {
             continue;
         }
@@ -376,7 +494,7 @@ static void redbeamDrawMaskAnnotationOutlines(QPainter *painter,
         if (label.isEmpty()) {
             continue;
         }
-        const QPainterPath path = redbeamAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
+        const QPainterPath path = redbeamCachedAnnotationPath(annotation, scaledWidth, scaledHeight, scaledCrop);
         redbeamDrawMeasurementLabel(painter, path, label, &placedLabelBoxes);
     }
 
@@ -538,7 +656,15 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
                 }
                 if (intersects) {
                     const Okular::Annotation::SubType type = ann->subType();
-                    if (type == Okular::Annotation::ALine || type == Okular::Annotation::AHighlight || type == Okular::Annotation::AInk /*|| (type == Annotation::AGeom && ann->style().opacity() < 0.99)*/) {
+                    if (redbeamIsMaskAnnotation(ann)) {
+                        // REDBEAM masks are drawn as vector geometry by
+                        // redbeamDrawMaskAnnotations(); both raster loops skip
+                        // them. They still have to travel in one of the lists,
+                        // but keeping them out of bufferedAnnotations avoids
+                        // forcing the whole back-buffer image round-trip on
+                        // every damaged rect of a page carrying a markup mask.
+                        unbufferedAnnotations.append(ann);
+                    } else if (type == Okular::Annotation::ALine || type == Okular::Annotation::AHighlight || type == Okular::Annotation::AInk /*|| (type == Annotation::AGeom && ann->style().opacity() < 0.99)*/) {
                         bufferedAnnotations.append(ann);
                     } else {
                         unbufferedAnnotations.append(ann);
@@ -983,9 +1109,12 @@ void PagePainter::paintCroppedPageOnPainter(QPainter *destPainter,
         }
     }
 
-    redbeamDrawMaskAnnotations(mixedPainter, bufferedAnnotations, unbufferedAnnotations, scaledWidth, scaledHeight, scaledCrop);
-    RedbeamOverlayManager::paint(mixedPainter, page, scaledWidth, scaledHeight, scaledCrop);
-    redbeamDrawMaskAnnotationOutlines(mixedPainter, bufferedAnnotations, unbufferedAnnotations, scaledWidth, scaledHeight, scaledCrop);
+    {
+        RB_PERF_SCOPE("pagepainter.redbeamOverlays", 4);
+        redbeamDrawMaskAnnotations(mixedPainter, bufferedAnnotations, unbufferedAnnotations, scaledWidth, scaledHeight, scaledCrop);
+        RedbeamOverlayManager::paint(mixedPainter, page, scaledWidth, scaledHeight, scaledCrop, limits);
+        redbeamDrawMaskAnnotationOutlines(mixedPainter, bufferedAnnotations, unbufferedAnnotations, scaledWidth, scaledHeight, scaledCrop);
+    }
 
     if (boundingRectOnlyAnn) {
         const QRect annotBoundary = boundingRectOnlyAnn->transformedBoundingRectangle().geometry(scaledWidth, scaledHeight).translated(-scaledCrop.topLeft());

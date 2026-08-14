@@ -5,6 +5,7 @@
 */
 
 #include "pageviewannotator.h"
+#include "redbeamperflog.h"
 
 // qt / kde includes
 #include <KLocalizedString>
@@ -698,7 +699,10 @@ static int redbeamContentDarkness(const QImage &image, int x, int y)
     if (x < 0 || y < 0 || x >= image.width() || y >= image.height()) {
         return 0;
     }
-    const QRgb pixel = image.pixel(x, y);
+    // The snap engine reads hundreds of thousands of pixels per mouse move;
+    // the raster is always Format_ARGB32 (see redbeamCachedRasterImage), so a
+    // scanline read avoids QImage::pixel()'s per-call conversion overhead.
+    const QRgb pixel = reinterpret_cast<const QRgb *>(image.constScanLine(y))[x];
     if (qAlpha(pixel) < 24) {
         return 0;
     }
@@ -720,8 +724,11 @@ static bool redbeamSameNormalizedRect(const Okular::NormalizedRect &a, const Oku
 
 static QImage redbeamCachedRasterImage(const QPixmap *pixmap, const Okular::NormalizedRect &rect)
 {
-    static const QPixmap *cachedPixmap = nullptr;
-    static QSize cachedSize;
+    // Keyed by QPixmap::cacheKey(), never by pointer: tile pixmaps are owned
+    // by the TilesManager and freed during scrolling, so a raw pointer can be
+    // freed and reallocated at the same address and would validate a stale
+    // image (the crash-adjacent pattern from the remediation report).
+    static qint64 cachedKey = 0;
     static Okular::NormalizedRect cachedRect;
     static QImage cachedImage;
 
@@ -729,13 +736,12 @@ static QImage redbeamCachedRasterImage(const QPixmap *pixmap, const Okular::Norm
         return QImage();
     }
 
-    const QSize pixmapSize = pixmap->size();
-    if (cachedPixmap == pixmap && cachedSize == pixmapSize && redbeamSameNormalizedRect(cachedRect, rect) && !cachedImage.isNull()) {
+    const qint64 pixmapKey = pixmap->cacheKey();
+    if (cachedKey == pixmapKey && redbeamSameNormalizedRect(cachedRect, rect) && !cachedImage.isNull()) {
         return cachedImage;
     }
 
-    cachedPixmap = pixmap;
-    cachedSize = pixmapSize;
+    cachedKey = pixmapKey;
     cachedRect = rect;
     cachedImage = pixmap->toImage().convertToFormat(QImage::Format_ARGB32);
     return cachedImage;
@@ -802,6 +808,7 @@ static Okular::NormalizedPoint redbeamSnapToPageContent(const Okular::Page *page
                                                         const char *phase = nullptr,
                                                         bool preferLinear = false)
 {
+    RB_PERF_SCOPE("annotator.snapToContent", 4);
     if (snapped) {
         *snapped = false;
     }
@@ -912,8 +919,8 @@ static Okular::NormalizedPoint redbeamSnapToPageContent(const Okular::Page *page
             const double supportVertical = supportRun(px, py, 0, -1) + supportRun(px, py, 0, 1);
             const double supportDiagonalA = supportRun(px, py, -1, -1) + supportRun(px, py, 1, 1);
             const double supportDiagonalB = supportRun(px, py, 1, -1) + supportRun(px, py, -1, 1);
-            QList<double> directions {horizontal, vertical, diagonalA, diagonalB};
-            std::sort(directions.begin(), directions.end(), std::greater<double>());
+            double directions[4] = {horizontal, vertical, diagonalA, diagonalB};
+            std::sort(std::begin(directions), std::end(directions), std::greater<double>());
             const double cornerness = directions[0] + directions[1] - qAbs(directions[0] - directions[1]) * 0.35;
             const double endpointness = std::max(std::max(qAbs(leftDark - rightDark), qAbs(upDark - downDark)), std::max(qAbs(nwDark - seDark), qAbs(neDark - swDark)));
 
@@ -936,8 +943,8 @@ static Okular::NormalizedPoint redbeamSnapToPageContent(const Okular::Page *page
                 localPeakBonus = 28.0;
             }
 
-            QList<double> supports {supportHorizontal, supportVertical, supportDiagonalA, supportDiagonalB};
-            std::sort(supports.begin(), supports.end(), std::greater<double>());
+            double supports[4] = {supportHorizontal, supportVertical, supportDiagonalA, supportDiagonalB};
+            std::sort(std::begin(supports), std::end(supports), std::greater<double>());
             const double structuralSupport = supports[0] + supports[1] * 1.35;
 
             const bool cornerCandidate = cornerness >= 84.0 && structuralSupport >= 4.0;

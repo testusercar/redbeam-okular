@@ -485,6 +485,12 @@ void ThumbnailList::notifyContentsCleared(int changedFlags)
 
 void ThumbnailList::notifyVisibleRectsChanged()
 {
+    // Fires on every scroll tick; with the panel hidden (the REDBEAM default)
+    // the O(thumbnails × rects) sync is pure waste. The delayed request path
+    // re-syncs when the panel becomes visible again.
+    if (isHidden()) {
+        return;
+    }
     const QList<Okular::VisiblePageRect *> &visibleRects = d->m_document->visiblePageRects();
     QList<ThumbnailWidget *>::const_iterator tIt = d->m_thumbnails.constBegin(), tEnd = d->m_thumbnails.constEnd();
     QList<Okular::VisiblePageRect *>::const_iterator vEnd = visibleRects.end();
